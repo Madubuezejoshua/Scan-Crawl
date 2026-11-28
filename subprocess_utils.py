@@ -260,6 +260,8 @@ def run_bounded_process(
         except Exception as error:
             process.kill()
             process.wait()
+            if process.stdout is not None:
+                process.stdout.close()
             windows_kernel32.CloseHandle(windows_job_handle)
             raise RuntimeError(
                 f"Could not contain subprocess in a Windows job object: {error}"
@@ -268,6 +270,25 @@ def run_bounded_process(
     output_exceeded = threading.Event()
     reader_errors: List[Exception] = []
     job_handle_lock = threading.Lock()
+    posix_pgrp_killed = False
+    posix_kill_lock = threading.Lock()
+
+    def terminate_posix_group() -> None:
+        nonlocal posix_pgrp_killed
+        if os.name != "posix":
+            return
+        kill_process_group = getattr(os, "killpg", None)
+        if kill_process_group is None:
+            return
+        with posix_kill_lock:
+            if posix_pgrp_killed:
+                return
+            posix_pgrp_killed = True
+        try:
+            kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+            kill_process_group(process.pid, kill_sig)
+        except OSError:
+            pass
 
     def terminate_process() -> None:
         nonlocal windows_job_handle
@@ -277,18 +298,20 @@ def run_bounded_process(
                     windows_kernel32.CloseHandle(windows_job_handle)
                     windows_job_handle = None
             return
+        if os.name == "posix":
+            terminate_posix_group()
+            if process.poll() is None:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+            return
         if process.poll() is not None:
             return
         try:
-            kill_process_group = getattr(os, "killpg", None)
-            if kill_process_group is None:
-                process.kill()
-            else:
-                kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
-                kill_process_group(process.pid, kill_sig)
+            process.kill()
         except OSError:
-            if process.poll() is None:
-                process.kill()
+            pass
 
     def drain_output() -> None:
         try:
@@ -337,6 +360,10 @@ def run_bounded_process(
     finally:
         if process.poll() is None:
             terminate_process()
+        # Always tear down the POSIX process group even if the direct child already exited,
+        # matching Windows KILL_ON_JOB_CLOSE semantics and preventing orphaned grandchildren
+        # from holding stdout open or surviving after run_bounded_process() returns.
+        terminate_posix_group()
         if windows_job_handle is not None:
             with job_handle_lock:
                 if windows_job_handle is not None:

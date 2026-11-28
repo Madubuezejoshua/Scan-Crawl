@@ -42,6 +42,8 @@ _SENSITIVE_ROUTE_KEYWORDS = (
     "/keys",
     "/secret",
 )
+_API_VERSION_RE = re.compile(r"(?:^|/)(v\d+(?:\.\d+)?)(?:/|$)", re.IGNORECASE)
+_YAML_BLOCK_SCALAR_MARKERS = frozenset({"|", "|-", "|+", ">", ">-", ">+"})
 
 
 @dataclass(frozen=True)
@@ -73,6 +75,9 @@ class APISpecSummary:
     endpoints: Tuple[DiscoveredEndpoint, ...]
     weak_auth_schemes: Tuple[str, ...] = ()
     internal_servers: Tuple[str, ...] = ()
+    undefined_security_schemes: Tuple[str, ...] = ()
+    deprecated_oauth_flows: Tuple[str, ...] = ()
+    api_versions_detected: Tuple[str, ...] = ()
 
 
 @dataclass
@@ -119,6 +124,17 @@ def _parse_yaml_scalar(raw: str) -> Any:
         return {}
     if val == "[]":
         return []
+    if val.startswith("{") and val.endswith("}"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return {}
+        inline_map: Dict[str, Any] = {}
+        for part in inner.split(","):
+            kv = _split_yaml_key_val(part.strip())
+            if kv is None:
+                return val
+            inline_map[kv[0]] = _parse_yaml_scalar(kv[1])
+        return inline_map
     if val.startswith("[") and val.endswith("]"):
         inner = val[1:-1].strip()
         if not inner:
@@ -150,7 +166,9 @@ def _split_yaml_key_val(text: str) -> Optional[Tuple[str, str]]:
 def parse_safe_yaml_subset(raw_text: str) -> Any:
     """
     Zero-dependency, bounded YAML subset parser for OpenAPI/Swagger documents.
-    Rejects YAML tags (`!`), tabs in indentation, and excessive depth/size.
+    Supports mappings, sequences, inline collections, and literal/folded block
+    scalars (|, >, |-, >-). Rejects YAML tags (!), anchors/aliases (&/*),
+    tabs in indentation, and excessive depth/size.
     """
     lines = raw_text.splitlines()
     if len(lines) > MAX_YAML_LINES:
@@ -172,6 +190,15 @@ def parse_safe_yaml_subset(raw_text: str) -> Any:
     if not tokens:
         raise ValueError("Empty YAML document.")
 
+    def consume_block_scalar(start_idx: int, parent_indent: int, style: str) -> Tuple[str, int]:
+        collected: List[str] = []
+        idx = start_idx
+        while idx < len(tokens) and tokens[idx][0] > parent_indent:
+            collected.append(tokens[idx][1])
+            idx += 1
+        joiner = "\n" if style.startswith("|") else " "
+        return joiner.join(collected), idx
+
     def parse_block(idx: int, min_indent: int, depth: int) -> Tuple[Any, int]:
         if depth > MAX_YAML_DEPTH:
             raise ValueError("YAML nesting depth exceeded.")
@@ -184,7 +211,9 @@ def parse_safe_yaml_subset(raw_text: str) -> Any:
             list_indent = first_indent
             while idx < len(tokens):
                 cur_indent, cur_content = tokens[idx]
-                if cur_indent < list_indent or (cur_indent == list_indent and not (cur_content.startswith("- ") or cur_content == "-")):
+                if cur_indent < list_indent or (
+                    cur_indent == list_indent and not (cur_content.startswith("- ") or cur_content == "-")
+                ):
                     break
                 if cur_indent != list_indent:
                     raise ValueError("Inconsistent YAML list indentation.")
@@ -192,12 +221,18 @@ def parse_safe_yaml_subset(raw_text: str) -> Any:
                 if not rest:
                     child, idx = parse_block(idx + 1, list_indent + 1, depth + 1)
                     items.append(child)
+                elif rest in _YAML_BLOCK_SCALAR_MARKERS:
+                    scalar_text, idx = consume_block_scalar(idx + 1, list_indent, rest)
+                    items.append(scalar_text)
                 else:
                     kv = _split_yaml_key_val(rest)
-                    if kv is not None:
+                    if kv is not None and not (rest.startswith("{") and rest.endswith("}")):
                         item_dict: Dict[str, Any] = {}
                         key, val_str = kv
-                        if val_str:
+                        if val_str in _YAML_BLOCK_SCALAR_MARKERS:
+                            scalar_text, idx = consume_block_scalar(idx + 1, list_indent + 1, val_str)
+                            item_dict[key] = scalar_text
+                        elif val_str:
                             item_dict[key] = _parse_yaml_scalar(val_str)
                             idx += 1
                         else:
@@ -212,7 +247,10 @@ def parse_safe_yaml_subset(raw_text: str) -> Any:
                             if sub_kv is None:
                                 raise ValueError("Invalid YAML mapping entry inside list item.")
                             s_key, s_val = sub_kv
-                            if s_val:
+                            if s_val in _YAML_BLOCK_SCALAR_MARKERS:
+                                scalar_text, idx = consume_block_scalar(idx + 1, sub_indent, s_val)
+                                item_dict[s_key] = scalar_text
+                            elif s_val:
                                 item_dict[s_key] = _parse_yaml_scalar(s_val)
                                 idx += 1
                             else:
@@ -236,7 +274,10 @@ def parse_safe_yaml_subset(raw_text: str) -> Any:
             if kv is None:
                 raise ValueError(f"Expected YAML key: value mapping near {cur_content!r}.")
             key, val_str = kv
-            if val_str:
+            if val_str in _YAML_BLOCK_SCALAR_MARKERS:
+                scalar_text, idx = consume_block_scalar(idx + 1, map_indent, val_str)
+                mapping[key] = scalar_text
+            elif val_str:
                 mapping[key] = _parse_yaml_scalar(val_str)
                 idx += 1
             else:
@@ -299,6 +340,43 @@ def safe_parse_api_spec(raw_text: str, *, content_type: str = "", url: str = "")
         return None, "malformed_yaml"
 
 
+def _security_allows_anonymous(security_value: Any) -> bool:
+    """
+    Per OpenAPI 3.0.x §4.7.10 / Swagger 2.0, authentication is not enforced
+    (anonymous access allowed) when security is absent, empty ([]), or includes
+    an empty Security Requirement Object ({}) such as `security: [{}]` or
+    `security: [{"bearerAuth": []}, {}]`.
+    """
+    if not isinstance(security_value, list) or len(security_value) == 0:
+        return True
+    for requirement in security_value:
+        if isinstance(requirement, dict) and len(requirement) == 0:
+            return True
+    return False
+
+
+def _collect_referenced_schemes(security_value: Any) -> Set[str]:
+    names: Set[str] = set()
+    if not isinstance(security_value, list):
+        return names
+    for requirement in security_value:
+        if isinstance(requirement, dict):
+            for scheme_name in requirement.keys():
+                if isinstance(scheme_name, str) and scheme_name.strip():
+                    names.add(scheme_name.strip())
+    return names
+
+
+def _join_base_path(base_path: str, route_path: str) -> str:
+    clean_base = (base_path or "").strip()
+    if not clean_base or clean_base == "/":
+        return route_path
+    clean_base = "/" + clean_base.strip("/")
+    if route_path.startswith(clean_base + "/") or route_path == clean_base:
+        return route_path
+    return f"{clean_base}/{route_path.lstrip('/')}"
+
+
 def _extract_spec_summary(spec_url: str, spec_format: str, doc: Dict[str, Any]) -> Optional[APISpecSummary]:
     openapi_ver = doc.get("openapi")
     swagger_ver = doc.get("swagger")
@@ -314,24 +392,44 @@ def _extract_spec_summary(spec_url: str, spec_format: str, doc: Dict[str, Any]) 
     info = doc.get("info") if isinstance(doc.get("info"), dict) else {}
     title = str(info.get("title") or "Untitled API")[:128]
 
-    global_security = isinstance(doc.get("security"), list) and len(doc["security"]) > 0
+    global_security_raw = doc.get("security")
+    global_allows_anonymous = _security_allows_anonymous(global_security_raw)
     insecure_servers: List[str] = []
     internal_servers: List[str] = []
     weak_auth_schemes: List[str] = []
+    deprecated_oauth_flows: List[str] = []
+    versions_found: List[str] = []
+    seen_versions: Set[str] = set()
+
+    def record_versions(text: str) -> None:
+        for match in _API_VERSION_RE.finditer(text):
+            ver = match.group(1).lower()
+            if ver not in seen_versions:
+                seen_versions.add(ver)
+                versions_found.append(ver)
 
     if isinstance(doc.get("servers"), list):
         for srv in doc["servers"]:
             if isinstance(srv, dict) and isinstance(srv.get("url"), str):
                 srv_url = srv["url"].strip()
+                record_versions(srv_url)
                 if srv_url.lower().startswith("http://"):
                     insecure_servers.append(srv_url[:200])
                 if _INTERNAL_SERVER_RE.match(srv_url):
                     internal_servers.append(srv_url[:200])
+
     raw_host = str(doc.get("host") or "").strip()
+    swagger_base_path = str(doc.get("basePath") or "").strip() if has_swagger_ver else ""
+    if swagger_base_path:
+        record_versions(swagger_base_path)
     if raw_host and _INTERNAL_SERVER_RE.match(f"http://{raw_host}/"):
         internal_servers.append(raw_host[:200])
     if isinstance(doc.get("schemes"), list) and "http" in [str(s).lower() for s in doc["schemes"]]:
-        insecure_servers.append(f"http://{raw_host}" if raw_host else "http://(schemes)")
+        if raw_host:
+            suffix = swagger_base_path if swagger_base_path and swagger_base_path != "/" else ""
+            insecure_servers.append(f"http://{raw_host}{suffix}"[:200])
+        else:
+            insecure_servers.append("http://(schemes)")
 
     schemes_map: Dict[str, Any] = {}
     components = doc.get("components")
@@ -350,6 +448,19 @@ def _extract_spec_summary(spec_url: str, spec_format: str, doc: Dict[str, Any]) 
             weak_auth_schemes.append(f"{scheme_name}: apiKey passed in query ({param_name})")
         elif (s_type == "http" and s_scheme == "basic") or s_type == "basic":
             weak_auth_schemes.append(f"{scheme_name}: HTTP Basic authentication")
+        elif s_type == "oauth2":
+            # OpenAPI 3.x flows object
+            flows = scheme_def.get("flows")
+            if isinstance(flows, dict):
+                for deprecated_flow in ("implicit", "password"):
+                    if deprecated_flow in flows:
+                        deprecated_oauth_flows.append(f"{scheme_name}: OAuth2 {deprecated_flow} flow")
+            # Swagger 2.0 flow string
+            s_flow = str(scheme_def.get("flow") or "").strip().lower()
+            if s_flow in ("implicit", "password"):
+                deprecated_oauth_flows.append(f"{scheme_name}: OAuth2 {s_flow} flow")
+
+    referenced_schemes: Set[str] = _collect_referenced_schemes(global_security_raw)
 
     endpoints: List[DiscoveredEndpoint] = []
     unauth_routes: List[str] = []
@@ -358,6 +469,9 @@ def _extract_spec_summary(spec_url: str, spec_format: str, doc: Dict[str, Any]) 
     for raw_path, path_item in paths.items():
         if not isinstance(raw_path, str) or not isinstance(path_item, dict):
             continue
+        full_path = _join_base_path(swagger_base_path, raw_path) if has_swagger_ver else raw_path
+        record_versions(full_path)
+
         methods: List[str] = []
         op_has_unauth = False
         for key, op in path_item.items():
@@ -367,29 +481,32 @@ def _extract_spec_summary(spec_url: str, spec_format: str, doc: Dict[str, Any]) 
             if isinstance(op, dict):
                 if "security" in op:
                     op_sec = op["security"]
-                    if not isinstance(op_sec, list) or len(op_sec) == 0:
+                    referenced_schemes.update(_collect_referenced_schemes(op_sec))
+                    if _security_allows_anonymous(op_sec):
                         op_has_unauth = True
-                elif not global_security:
+                elif global_allows_anonymous:
                     op_has_unauth = True
         if not methods:
             continue
 
         methods_tuple = tuple(sorted(set(methods)))
-        lower_path = raw_path.lower()
+        lower_path = full_path.lower()
         is_sensitive = any(keyword in lower_path for keyword in _SENSITIVE_ROUTE_KEYWORDS)
         auth_declared = not op_has_unauth
         endpoints.append(
             DiscoveredEndpoint(
-                path=raw_path[:200],
+                path=full_path[:200],
                 methods=methods_tuple,
                 auth_declared=auth_declared,
                 is_sensitive_name=is_sensitive,
             )
         )
         if not auth_declared:
-            unauth_routes.append(f"{','.join(methods_tuple)} {raw_path[:140]}")
+            unauth_routes.append(f"{','.join(methods_tuple)} {full_path[:140]}")
         if is_sensitive:
-            sensitive_routes.append(f"{','.join(methods_tuple)} {raw_path[:140]}")
+            sensitive_routes.append(f"{','.join(methods_tuple)} {full_path[:140]}")
+
+    undefined_schemes = sorted(name for name in referenced_schemes if name not in schemes_map)
 
     return APISpecSummary(
         spec_url=spec_url,
@@ -403,6 +520,9 @@ def _extract_spec_summary(spec_url: str, spec_format: str, doc: Dict[str, Any]) 
         endpoints=tuple(endpoints[:100]),
         weak_auth_schemes=tuple(dict.fromkeys(weak_auth_schemes[:15])),
         internal_servers=tuple(dict.fromkeys(internal_servers[:10])),
+        undefined_security_schemes=tuple(undefined_schemes[:15]),
+        deprecated_oauth_flows=tuple(dict.fromkeys(deprecated_oauth_flows[:15])),
+        api_versions_detected=tuple(versions_found[:10]),
     )
 
 

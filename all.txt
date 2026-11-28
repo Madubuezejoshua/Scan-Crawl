@@ -434,3 +434,157 @@ SCAN CRAWL is an authorized, scope-bounded Python (`3.10+`) website security con
 Now that `SCAN CRAWL` is live on the private cloud repo (`https://github.com/Madubuezejoshua/Scan-Crawl.git`, branch `main`), please create **Neon's own independent review and upgrade instructions**: tell Neon to clone the repo cleanly into its cloud workspace, independently verify the codebase (especially on Linux/cloud Python environments, GitHub Actions CI, `os.killpg`, real CA-trusted HTTPS fixture testing, optional real `nmap`/`sqlmap` container testing, and security/edge-case review), define Neon's concrete next steps, and drive the next round of system upgrades so the scanner becomes even stronger for our organization.
 
 If there is anything at all that you can add to make this more advanced, you should bring on the instruction that Neon is ready to build.
+
+================================================================================
+NEON — INDEPENDENT AUDIT AND DEVELOPMENT PHASE
+================================================================================
+Agent: Neon (Principal Application Security Engineer & Technical Lead)
+Repository: https://github.com/Madubuezejoshua/Scan-Crawl.git (Private verified)
+Base Audited Commit (main): 13a0e9b7b405f92665d3085b5378271ccea88873
+Development Branch: neon/development (main preserved untouched)
+Scanner Version Updated To: 2.2.0
+
+--------------------------------------------------------------------------------
+1. INDEPENDENT TECHNICAL AUDIT SUMMARY (BASELINE COMMIT 13a0e9b7b405f926)
+--------------------------------------------------------------------------------
+Neon cloned the private repository cleanly, verified remote URL/branch/SHA/private
+visibility via GitHub API, inspected all source modules, tests, workflows, install
+scripts, README.md, and all.txt, inspected remote GitHub Actions logs for commit
+13a0e9b7b4, and executed independent security, Linux POSIX, local-CA TLS, and
+OASIS SARIF 2.1.0 schema probes before modifying any production code.
+
+### Verification of Hydrogen's Handover Claims
+- VERIFIED:
+  1. Single-origin enforcement, userinfo rejection, bodyless GET/OPTIONS policy,
+     environment proxy disabling (trust_env=False), 2 MiB streaming cap, and
+     mid-scan DNS rebinding abort worked as designed.
+  2. Real local CA + OpenSSL HTTPS testing confirmed PinnedAddressAdapter pins
+     TCP sockets to the validated IP while preserving TLS SNI, Host header, CA
+     certificate validation, and rejecting untrusted and wrong-hostname certs.
+  3. Official OASIS SARIF 2.1.0 JSON schema validation via jsonschema PASSED.
+  4. POSIX timeout termination (os.killpg while child is still alive) killed
+     grandchild processes cleanly.
+- DISPUTED / INCOMPLETE / INCORRECT IN HYDROGEN'S BASELINE:
+  1. Remote CI on commit 13a0e9b7b4 FAILED (3 of 10 jobs failed: windows-latest
+     Python 3.10, 3.11, and 3.12) due to cross-version IPv4-mapped IPv6 handling
+     in scope.py. Local baseline execution on Linux Python 3.11.2 reproduced the
+     exact error (Ran 102 tests -> FAILED errors=1, skipped=2).
+  2. POSIX process-tree cleanup in subprocess_utils.py was incomplete: if a
+     direct child spawned a grandchild and exited normally, process.poll() was
+     non-None so os.killpg() was skipped — leaving the grandchild alive and
+     stalling stdout reader.join() for ~6 seconds.
+  3. Private-address allowlisting relied on Python ip.is_private, which allowed
+     non-RFC1918 special-use networks (0.0.0.0/8, 192.0.0.0/24, 2001:2::/48,
+     2001:10::/28) under --allow-private and even allowed 192.88.99.0/24 and
+     2001:20::/28 (ORCHIDv2) without --allow-private.
+  4. test_scanner_safety.py hardcoded Windows backslashes ("\\report.txt"),
+     leaking 28 stray files directly into /tmp on Linux test runs.
+  5. install.sh was non-executable (0644), invoked sudo unconditionally, failed
+     PEP 668 externally-managed Python environments on modern Linux, and
+     installed nmap/sqlmap unconditionally despite README describing them as
+     optional.
+  6. api_discovery.py misclassified OpenAPI 3.0 anonymous-fallback security
+     definitions (security: [{}] and mixed security: [{"bearerAuth": []}, {}])
+     as auth_declared=True, dropped Swagger 2.0 basePath, and parse_safe_yaml_subset
+     crashed on YAML block scalars (| and >).
+  7. js_analyzer.py missed Source Map v3 block comments (/*# sourceMappingURL= */),
+     template-literal fetch routes, XMLHttpRequest.open routes, and structural
+     JWT / connection-string patterns.
+  8. scanner.py did not strip case-insensitive "host" keys from caller headers,
+     crashed on malformed Location redirect headers (urljoin ValueError),
+     preserved uppercase hostnames in url/report_target, and did not redact
+     Authorization: Basic, Cookie/Set-Cookie, or X-Api-Key headers.
+
+--------------------------------------------------------------------------------
+2. DEFECTS FIXED BY NEON
+--------------------------------------------------------------------------------
+- [HIGH] scope.py: Unwrapped IPv4-mapped IPv6 addresses BEFORE checking
+  is_reserved/special networks; added canonical_ip_text() emitting deterministic
+  dotted-quad ::ffff:x.x.x.x across Python 3.10-3.14; expanded
+  _DISALLOWED_SPECIAL_NETWORKS (0.0.0.0/8, 192.0.0.0/24, 192.88.99.0/24,
+  240.0.0.0/4, 2001:2::/48, 2001:10::/28, 2001:20::/28, ::ffff:0:0:0/96);
+  replaced ip.is_private fallback with explicit RFC1918 + RFC4193 ULA allowlist.
+- [HIGH] subprocess_utils.py: Guaranteed unconditional POSIX os.killpg()
+  teardown in finally: even after direct child exit, eliminating orphaned
+  grandchildren and 6-second pipe hangs; closed process.stdout on Windows job
+  assignment failure.
+- [MEDIUM] scanner.py: Canonicalized target hostname to lowercase in url and
+  report_target; stripped case-insensitive "host" headers before enforcing Host;
+  handled urljoin ValueError on malformed Location redirects without crashing;
+  expanded redact_sensitive_text() to cover Authorization: Basic, Cookie,
+  Set-Cookie, and X-Api-Key/Api-Key/X-Auth-Token headers.
+- [MEDIUM] api_discovery.py: Fixed OpenAPI 3.0 security:[{}] / optional-auth
+  false negative; preserved Swagger 2.0 basePath; upgraded parse_safe_yaml_subset
+  to parse literal/folded block scalars (|, >, |-, >-) and inline flow maps.
+- [MEDIUM] js_analyzer.py: Added Source Map v3 block comment support
+  (/*# sourceMappingURL=... */) alongside // line comments.
+- [MEDIUM] test_scanner_safety.py: Replaced hardcoded Windows "\\report.*" paths
+  with os.path.join(...) so Linux runs leave zero stray /tmp files.
+- [MEDIUM] install.sh: Marked executable (0755), added Python >=3.10 check,
+  root/non-root privilege handling, PEP 668 compliant .venv installation, and
+  opt-in --with-active-tools flag for nmap/sqlmap.
+
+--------------------------------------------------------------------------------
+3. NEXT-GENERATION CAPABILITIES IMPLEMENTED (v2.2.0)
+--------------------------------------------------------------------------------
+1. Vulnerability Correlation & Root-Cause Grouping (correlation.py):
+   - Correlates findings across pages and checks into root-cause remediation
+     clusters (Transport & Credential Exposure, Client-Side Script Integrity,
+     API Surface & Spec Exposure, Source & Secret Leakage, Cross-Origin &
+     Session Hardening), separating observed facts from unvalidated/review
+     heuristics and cross-referencing JS routes against discovered OpenAPI specs.
+2. Explicit OWASP Coverage Matrix & Finding Tagging (owasp.py):
+   - Maps implemented, partial, manual_only, not_tested_in_mode, and
+     unsafe_to_automate coverage transparently across OWASP Top 10 (2021),
+     OWASP API Security Top 10 (2023), and OWASP ASVS v4.0, attaching OWASP
+     tags to JSON, Markdown, TXT, and SARIF 2.1.0 outputs with explicit
+     non-certification disclaimer.
+3. Safe Baseline Comparison & Regression Detection (baseline.py, start.py):
+   - Added --save-baseline PATH, --baseline PATH, and --fail-on-regression
+     (exit code 2 on new or severity-escalated findings). Baselines persist
+     ONLY sanitized finding IDs and metadata — zero raw evidence or credentials.
+4. Enhanced API Security Assessment (api_discovery.py, scanner.py):
+   - Detects undefined security scheme references, deprecated OAuth2 implicit
+     and password (ROPC) flows, and multi-version API inventory (OWASP API9:2023)
+     strictly statically without invoking any discovered endpoint.
+5. Enhanced Static JavaScript Intelligence (js_analyzer.py, scanner.py):
+   - Extracts template-literal, XMLHttpRequest.open, and same-origin URL routes;
+     adds high-signal structural JWT and connection-string pattern detection
+     (redacted/unvalidated); records static client-side DOM/postMessage sink
+     hygiene observations as Informational / needs_review without JS execution.
+6. Architectural Evaluation — Headless Browser Assessment:
+   - Evaluated Playwright/Selenium SPA rendering and deliberately DEFERRED it
+     to preserve lightweight zero-browser footprint, strict IP/DNS pinning, and
+     safe non-execution of untrusted client-side JavaScript.
+7. Architecture Note for Next Maintainer (Egon):
+   - scanner.py remains a large orchestrator (~4,100 lines); extracting check
+     groups (TLS, headers/cookies, CORS, forms/secrets, active tools) into
+     dedicated check modules under a checks/ package is the highest-leverage
+     structural refactor for the next phase.
+
+--------------------------------------------------------------------------------
+4. VERIFICATION & TEST EVIDENCE (NEON)
+--------------------------------------------------------------------------------
+- Local Linux Verification (Debian/Ubuntu container, openssl available):
+  - py_compile across all 12 source modules + 8 test modules: PASSED.
+  - bash -n install.sh: PASSED (mode 0755).
+  - start.py --help: PASSED.
+  - Python 3.11.2 full suite (8 test modules): Ran 120 tests -> OK (skipped=2 Windows-only Job Object tests).
+  - Python 3.10 full suite (8 test modules): Ran 120 tests -> OK (skipped=2 Windows-only Job Object tests).
+  - Real POSIX process-tree tests (orphaned grandchild on parent exit AND timeout): PASSED (<1s teardown, zero surviving grandchildren).
+  - Real local CA + OpenSSL HTTPS fixture tests (PinnedAddressAdapter SNI, Host header, CA pass, wrong-hostname reject, untrusted CA reject): PASSED.
+  - Official OASIS SARIF 2.1.0 JSON schema validation (jsonschema against oasis-tcs schema): PASSED.
+  - Stray /tmp file check: Clean (zero leaked files).
+- GitHub Actions CI (.github/workflows/ci.yml):
+  - Existing 10-job matrix (ubuntu-latest & windows-latest, Python 3.10-3.14)
+    remains intact on neon/development; updating .github/workflows/ci.yml to
+    add the new modules (owasp.py, correlation.py, baseline.py,
+    test_neon_security_and_features.py) and bash -n install.sh requires a GitHub
+    PAT with the `workflow` scope and is documented in the handover for the
+    repository owner to apply directly.
+- Remaining Limitations / Not Verified Locally:
+  - Native Windows execution (deferred to windows-latest GitHub Actions runners).
+  - Live nmap and sqlmap binary runs against a real target container (neither
+    binary installed in local sandbox; mocked/subprocess tests pass).
+  - No authenticated scanning, form submission, exploit generation, or headless
+    browser rendering by design.

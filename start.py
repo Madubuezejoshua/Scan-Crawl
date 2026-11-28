@@ -220,6 +220,21 @@ def build_argument_parser() -> argparse.ArgumentParser:
         help="Optional assessor/team identifier recorded in reports",
     )
     parser.add_argument(
+        "--baseline",
+        default=None,
+        help="Path to a sanitized baseline JSON file to compare current findings against",
+    )
+    parser.add_argument(
+        "--save-baseline",
+        default=None,
+        help="Write a sanitized baseline JSON snapshot (no raw evidence/secrets) to this path",
+    )
+    parser.add_argument(
+        "--fail-on-regression",
+        action="store_true",
+        help="Exit with code 2 if new or severity-escalated findings appear relative to --baseline",
+    )
+    parser.add_argument(
         "--no-banner",
         action="store_true",
         help="Suppress the startup ASCII banner (useful for CI logs)",
@@ -256,6 +271,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raise ValueError("--max-requests must be an integer between 1 and 100.")
         if not (1 <= args.timeout <= 600):
             raise ValueError("--timeout must be an integer between 1 and 600.")
+        if args.fail_on_regression and not args.baseline:
+            raise ValueError("--fail-on-regression requires --baseline PATH.")
     except ValueError as e:
         print(f"Error: {e}")
         return 1
@@ -294,6 +311,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             crawl_max_pages=args.max_pages,
             enable_js_analysis=not args.no_js_analysis,
             enable_api_discovery=not args.no_api_discovery,
+            baseline_path=args.baseline,
+            save_baseline_path=args.save_baseline,
         )
         scanner.execute_full_scan()
     except KeyboardInterrupt:
@@ -311,6 +330,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(
             f"Policy threshold triggered (--fail-on={args.fail_on}): "
             f"one or more findings met or exceeded {args.fail_on}.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.fail_on_regression and scanner.baseline_diff and scanner.baseline_diff.get("has_regressions"):
+        counts = scanner.baseline_diff.get("counts") or {}
+        print(
+            f"Baseline regression detected (--fail-on-regression): "
+            f"new={counts.get('new', 0)}, escalated={counts.get('escalated', 0)}.",
             file=sys.stderr,
         )
         return 2

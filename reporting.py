@@ -4,9 +4,10 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from findings import Confidence, Finding, FindingCategory, Severity, ValidationStatus
+from owasp import classify_finding_owasp
 
 SCANNER_NAME = "Pentestee"
-SCANNER_VERSION = "2.1.0"
+SCANNER_VERSION = "2.2.0"
 SARIF_SCHEMA_URI = (
     "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/"
     "sarif-2.1/schema/sarif-schema-2.1.0.json"
@@ -82,6 +83,9 @@ def build_scan_summary(
     omitted_findings_count: int = 0,
     coverage: Optional[Dict[str, Any]] = None,
     scan_limitations: Optional[Sequence[str]] = None,
+    correlation: Optional[Dict[str, Any]] = None,
+    owasp_coverage: Optional[Dict[str, Any]] = None,
+    baseline_diff: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build an aggregate summary dictionary suitable for JSON, Markdown, and TXT reports."""
     severity_counts = {severity.value: 0 for severity in reversed(list(Severity))}
@@ -105,7 +109,7 @@ def build_scan_summary(
     if coverage:
         merged_coverage.update(coverage)
 
-    return {
+    result: Dict[str, Any] = {
         "total_findings": len(structured_findings),
         "highest_severity": highest.value if highest else "None",
         "severity_counts": severity_counts,
@@ -127,6 +131,13 @@ def build_scan_summary(
         "coverage": merged_coverage,
         "scan_limitations": list(scan_limitations or []),
     }
+    if correlation is not None:
+        result["correlation"] = correlation
+    if owasp_coverage is not None:
+        result["owasp_coverage"] = owasp_coverage
+    if baseline_diff is not None:
+        result["baseline_diff"] = baseline_diff
+    return result
 
 
 def format_txt_header(
@@ -163,9 +174,10 @@ def format_txt_footer(
     report_errors: Sequence[str],
     summary: Dict[str, Any],
 ) -> str:
-    """Format the summary, coverage, structured findings, and errors sections for TXT output."""
+    """Format the summary, coverage, correlation, baseline diff, structured findings, and errors for TXT output."""
     ordered = sort_findings(structured_findings)
     sev_counts = summary["severity_counts"]
+    val_counts = summary.get("validation_counts") or {}
     cov = summary.get("coverage") or default_coverage_summary()
     lines: List[str] = [
         "",
@@ -177,6 +189,12 @@ def format_txt_footer(
             f"(Critical={sev_counts['Critical']}, High={sev_counts['High']}, "
             f"Medium={sev_counts['Medium']}, Low={sev_counts['Low']}, "
             f"Informational={sev_counts['Informational']})"
+        ),
+        (
+            f"Validation Breakdown: observed={val_counts.get('observed', 0)}, "
+            f"needs_review={val_counts.get('needs_review', 0)}, "
+            f"unvalidated={val_counts.get('unvalidated', 0)}, "
+            f"tool_reported={val_counts.get('tool_reported', 0)}"
         ),
         f"Highest Severity: {summary['highest_severity']}",
         f"HTTP Requests Used: {summary['http_requests']}",
@@ -208,6 +226,44 @@ def format_txt_footer(
     if summary.get("scan_limitations"):
         lines.append("Scan Limitations: " + "; ".join(summary["scan_limitations"]))
 
+    baseline_diff = summary.get("baseline_diff")
+    if baseline_diff:
+        counts = baseline_diff.get("counts") or {}
+        lines.extend(
+            [
+                "",
+                "=" * 60,
+                "BASELINE COMPARISON:",
+                "=" * 60,
+                (
+                    f"New={counts.get('new', 0)}, Resolved={counts.get('resolved', 0)}, "
+                    f"Unchanged={counts.get('unchanged', 0)}, "
+                    f"SeverityChanged={counts.get('severity_changed', 0)} "
+                    f"(Escalated={counts.get('escalated', 0)}), "
+                    f"Regressions={'YES' if baseline_diff.get('has_regressions') else 'NO'}"
+                ),
+            ]
+        )
+        if baseline_diff.get("target_mismatch"):
+            lines.append(
+                f"Warning: Baseline target ({baseline_diff.get('baseline_target')}) differs from current scan target."
+            )
+        for item in (baseline_diff.get("new_findings") or [])[:15]:
+            lines.append(f"  [NEW] {item['severity']} | {item['title']} ({item.get('affected_url') or '-'})")
+        for item in (baseline_diff.get("resolved_findings") or [])[:15]:
+            lines.append(f"  [RESOLVED] {item['severity']} | {item['title']} ({item.get('affected_url') or '-'})")
+
+    correlation = summary.get("correlation")
+    if correlation and correlation.get("clusters"):
+        lines.extend(["", "=" * 60, "CORRELATED ROOT-CAUSE CLUSTERS:", "=" * 60])
+        for cluster in correlation["clusters"]:
+            lines.append(
+                f"- [{cluster['priority_severity']}] {cluster['title']} "
+                f"({cluster['finding_count']} finding(s): observed={cluster['observed_count']}, "
+                f"unvalidated/review={cluster['unvalidated_count']})"
+            )
+            lines.append(f"  Action: {cluster['remediation_summary']}")
+
     lines.extend(["", "=" * 60, "SUMMARY OF FINDINGS:", "=" * 60])
     if report_findings:
         for index, finding in enumerate(report_findings, 1):
@@ -220,6 +276,7 @@ def format_txt_footer(
     lines.extend(["", "=" * 60, "STRUCTURED FINDINGS:", "=" * 60])
     if ordered:
         for finding in ordered:
+            owasp_tags = classify_finding_owasp(finding)
             lines.append(
                 f"{finding.finding_id} | {finding.severity.value} | "
                 f"{finding.confidence.value} confidence | {finding.title}"
@@ -235,7 +292,8 @@ def format_txt_footer(
             lines.append(f"Remediation: {finding.remediation}")
             lines.append(
                 f"Validation: {finding.validation_status.value}; "
-                f"CWE: {finding.cwe or 'not assigned'}"
+                f"CWE: {finding.cwe or 'not assigned'}; "
+                f"OWASP: {', '.join(owasp_tags) or 'not assigned'}"
             )
             lines.append("")
     else:
@@ -264,12 +322,18 @@ def build_json_report(
 ) -> Dict[str, Any]:
     """Build the JSON report payload while preserving legacy keys."""
     ordered = sort_findings(structured_findings)
+    serialized_findings: List[Dict[str, Any]] = []
+    for finding in ordered:
+        entry = finding.to_dict()
+        entry["owasp_tags"] = list(classify_finding_owasp(finding))
+        serialized_findings.append(entry)
+
     return {
         "scanner_version": SCANNER_VERSION,
         "target": target,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "findings": list(report_findings),
-        "structured_findings": [finding.to_dict() for finding in ordered],
+        "structured_findings": serialized_findings,
         "errors": list(report_errors),
         "active_checks_enabled": summary["active_checks_enabled"],
         "http_requests": summary["http_requests"],
@@ -295,7 +359,13 @@ def build_sarif_report(
 
     for finding in ordered:
         rule_id = _sarif_rule_id(finding)
+        owasp_tags = classify_finding_owasp(finding)
         if rule_id not in rules_by_id:
+            tags = list(
+                dict.fromkeys(
+                    [tag for tag in ("security", finding.category.value, finding.cwe, *owasp_tags) if tag]
+                )
+            )
             rule_entry: Dict[str, Any] = {
                 "id": rule_id,
                 "name": finding.title,
@@ -307,7 +377,8 @@ def build_sarif_report(
                     "category": finding.category.value,
                     "severity": finding.severity.value,
                     "cwe": finding.cwe,
-                    "tags": [tag for tag in ("security", finding.category.value, finding.cwe) if tag],
+                    "owasp": list(owasp_tags),
+                    "tags": tags,
                 },
             }
             if finding.references:
@@ -340,6 +411,7 @@ def build_sarif_report(
                     "confidence": finding.confidence.value,
                     "validation_status": finding.validation_status.value,
                     "cwe": finding.cwe,
+                    "owasp": list(owasp_tags),
                     "http_method": finding.http_method,
                     "evidence": dict(finding.evidence),
                     "expected_behavior": finding.expected_behavior,
@@ -445,6 +517,62 @@ def build_markdown_report(
     if cov.get("crawl_limits_reached"):
         lines.extend(["", "**Crawl & Analysis Limits Reached:** " + ", ".join(cov["crawl_limits_reached"])])
 
+    baseline_diff = summary.get("baseline_diff")
+    if baseline_diff:
+        counts = baseline_diff.get("counts") or {}
+        lines.extend(
+            [
+                "",
+                "## Baseline Comparison",
+                "",
+                "| New | Resolved | Unchanged | Severity Changed | Escalated | Regressions |",
+                "| ---: | ---: | ---: | ---: | ---: | --- |",
+                (
+                    f"| {counts.get('new', 0)} | {counts.get('resolved', 0)} | "
+                    f"{counts.get('unchanged', 0)} | {counts.get('severity_changed', 0)} | "
+                    f"{counts.get('escalated', 0)} | "
+                    f"{'`YES`' if baseline_diff.get('has_regressions') else '`NO`'} |"
+                ),
+            ]
+        )
+        if baseline_diff.get("target_mismatch"):
+            lines.append(
+                f"\n> **Warning:** Baseline target (`{baseline_diff.get('baseline_target')}`) differs from current scan target."
+            )
+        if baseline_diff.get("new_findings"):
+            lines.extend(["", "### New Findings Since Baseline", ""])
+            for item in baseline_diff["new_findings"][:20]:
+                lines.append(
+                    f"- **{_md_cell(item['severity'])}** `{_md_cell(item['finding_id'])}` — "
+                    f"{_md_cell(item['title'])} (`{_md_cell(item.get('affected_url') or '-')}`)"
+                )
+        if baseline_diff.get("resolved_findings"):
+            lines.extend(["", "### Resolved Findings Since Baseline", ""])
+            for item in baseline_diff["resolved_findings"][:20]:
+                lines.append(
+                    f"- **{_md_cell(item['severity'])}** `{_md_cell(item['finding_id'])}` — "
+                    f"{_md_cell(item['title'])}"
+                )
+
+    correlation = summary.get("correlation")
+    if correlation and correlation.get("clusters"):
+        lines.extend(["", "## Correlated Root-Cause Clusters & Remediation Priorities", ""])
+        for cluster in correlation["clusters"]:
+            lines.extend(
+                [
+                    f"### [{cluster['priority_severity']}] {cluster['title']} (`{cluster['cluster_id']}`)",
+                    "",
+                    f"- **Related Findings:** {cluster['finding_count']} "
+                    f"(observed: `{cluster['observed_count']}`, needs review/unvalidated: `{cluster['unvalidated_count']}`)",
+                    f"- **Root Cause:** {cluster['root_cause']}",
+                    f"- **Priority Action:** {cluster['remediation_summary']}",
+                    "",
+                ]
+            )
+        if correlation.get("js_undocumented_api_routes"):
+            routes = ", ".join(f"`{_md_cell(r)}`" for r in correlation["js_undocumented_api_routes"][:15])
+            lines.append(f"- **JS Routes Not Present in Discovered OpenAPI Spec(s):** {routes}")
+
     lines.extend(["", "## Findings", ""])
 
     if not ordered:
@@ -452,27 +580,30 @@ def build_markdown_report(
     else:
         lines.extend(
             [
-                "| ID | Severity | Confidence | Category | CWE | Title | Validation |",
-                "| --- | --- | --- | --- | --- | --- | --- |",
+                "| ID | Severity | Confidence | Category | CWE | OWASP | Title | Validation |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for finding in ordered:
+            owasp_tags = ", ".join(classify_finding_owasp(finding)[:2]) or "-"
             lines.append(
                 f"| `{_md_cell(finding.finding_id)}` | {_md_cell(finding.severity.value)} | "
                 f"{_md_cell(finding.confidence.value)} | `{_md_cell(finding.category.value)}` | "
-                f"{_md_cell(finding.cwe or '-')} | {_md_cell(finding.title)} | "
-                f"`{_md_cell(finding.validation_status.value)}` |"
+                f"{_md_cell(finding.cwe or '-')} | `{_md_cell(owasp_tags)}` | "
+                f"{_md_cell(finding.title)} | `{_md_cell(finding.validation_status.value)}` |"
             )
 
         lines.append("")
         for finding in ordered:
+            owasp_tags = classify_finding_owasp(finding)
             lines.extend(
                 [
                     f"### {finding.finding_id} — {finding.title}",
                     "",
                     f"- **Severity / Confidence:** {finding.severity.value} / {finding.confidence.value}",
                     f"- **Validation:** `{finding.validation_status.value}`"
-                    + (f" | **CWE:** `{finding.cwe}`" if finding.cwe else ""),
+                    + (f" | **CWE:** `{finding.cwe}`" if finding.cwe else "")
+                    + (f" | **OWASP:** `{', '.join(owasp_tags)}`" if owasp_tags else ""),
                 ]
             )
             if finding.affected_url:
@@ -487,6 +618,25 @@ def build_markdown_report(
                     f"- **Evidence:** `{dict(finding.evidence)}`",
                     "",
                 ]
+            )
+
+    owasp_cov = summary.get("owasp_coverage")
+    if owasp_cov and owasp_cov.get("entries"):
+        lines.extend(
+            [
+                "",
+                "## OWASP Coverage Matrix",
+                "",
+                f"> {owasp_cov.get('disclaimer', '')}",
+                "",
+                "| Standard | Code | Category | Automation Status | Findings |",
+                "| --- | --- | --- | --- | ---: |",
+            ]
+        )
+        for row in owasp_cov["entries"]:
+            lines.append(
+                f"| {_md_cell(row['standard'])} | `{_md_cell(row['code'])}` | "
+                f"{_md_cell(row['name'])} | `{_md_cell(row['status'])}` | {row.get('findings_count', 0)} |"
             )
 
     if summary.get("checks"):

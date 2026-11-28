@@ -43,8 +43,8 @@ class ScannerSafetyTests(unittest.TestCase):
             self.scanner.resolved_addresses
         )
         self.temp_dir = tempfile.TemporaryDirectory()
-        self.scanner.report_file = self.temp_dir.name + "\\report.txt"
-        self.scanner.json_report_file = self.temp_dir.name + "\\report.json"
+        self.scanner.report_file = os.path.join(self.temp_dir.name, "report.txt")
+        self.scanner.json_report_file = os.path.join(self.temp_dir.name, "report.json")
 
     def tearDown(self):
         self.scanner.session.close()
@@ -333,7 +333,7 @@ class ScannerSafetyTests(unittest.TestCase):
     def test_nmap_includes_the_target_custom_port(self, validate_scope, tool_available, run_process):
         self.scanner.session.close()
         self.scanner = VulnScanner("https://example.test:8443", authorized=True, active=True)
-        self.scanner.report_file = self.temp_dir.name + "\\report.txt"
+        self.scanner.report_file = os.path.join(self.temp_dir.name, "report.txt")
         self.scanner.resolved_addresses = {"8.8.8.8"}
         self.scanner.scope_policy.approve_initial_addresses({"8.8.8.8"})
         validate_scope.return_value = self.scanner.resolved_addresses
@@ -392,7 +392,7 @@ class ScannerSafetyTests(unittest.TestCase):
     def test_http_hsts_and_csp_frame_ancestors_are_not_false_positives(self):
         self.scanner.session.close()
         self.scanner = VulnScanner("http://example.test", authorized=True)
-        self.scanner.report_file = self.temp_dir.name + "\\report.txt"
+        self.scanner.report_file = os.path.join(self.temp_dir.name, "report.txt")
         response = make_response(
             self.scanner.url,
             headers={"Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'"},
@@ -722,7 +722,7 @@ class ScannerSafetyTests(unittest.TestCase):
     def test_nmap_passes_multiple_ips_separately_and_handles_ipv6(self):
         self.scanner.session.close()
         self.scanner = VulnScanner("https://example.test:8443", authorized=True, active=True)
-        self.scanner.report_file = self.temp_dir.name + "\\report.txt"
+        self.scanner.report_file = os.path.join(self.temp_dir.name, "report.txt")
         self.scanner.resolved_addresses = {"8.8.8.8", "2001:4860:4860::8888"}
         self.scanner.scope_policy.approve_initial_addresses(self.scanner.resolved_addresses)
 

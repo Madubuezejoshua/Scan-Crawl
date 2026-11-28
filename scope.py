@@ -6,16 +6,51 @@ from urllib.parse import SplitResult, urlparse, urlsplit
 IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
 
 _DISALLOWED_SPECIAL_NETWORKS = (
-    ipaddress.ip_network("100.64.0.0/10"),     # Shared Address Space / CGNAT
+    ipaddress.ip_network("0.0.0.0/8"),         # "This network" (RFC 1122; routes to localhost on Linux)
+    ipaddress.ip_network("100.64.0.0/10"),     # Shared Address Space / CGNAT (RFC 6598)
+    ipaddress.ip_network("192.0.0.0/24"),      # IETF Protocol Assignments (RFC 6890)
     ipaddress.ip_network("192.0.2.0/24"),      # TEST-NET-1 documentation
-    ipaddress.ip_network("198.18.0.0/15"),     # Benchmarking
+    ipaddress.ip_network("192.88.99.0/24"),    # Deprecated 6to4 Relay Anycast (RFC 7526)
+    ipaddress.ip_network("198.18.0.0/15"),     # Benchmarking (RFC 2544)
     ipaddress.ip_network("198.51.100.0/24"),   # TEST-NET-2 documentation
     ipaddress.ip_network("203.0.113.0/24"),    # TEST-NET-3 documentation
+    ipaddress.ip_network("240.0.0.0/4"),       # Reserved for future use / limited broadcast
     ipaddress.ip_network("64:ff9b::/96"),      # NAT64 well-known prefix
     ipaddress.ip_network("64:ff9b:1::/48"),    # NAT64 local-use prefix
     ipaddress.ip_network("100::/64"),          # Discard-only prefix
+    ipaddress.ip_network("2001:2::/48"),       # IPv6 Benchmarking (RFC 5180)
+    ipaddress.ip_network("2001:10::/28"),      # Deprecated ORCHID (RFC 4843)
+    ipaddress.ip_network("2001:20::/28"),      # ORCHIDv2 (RFC 7343)
     ipaddress.ip_network("2001:db8::/32"),     # IPv6 documentation prefix
+    ipaddress.ip_network("::ffff:0:0:0/96"),   # IPv4-translated prefix (RFC 2765)
 )
+
+_AUTHORIZED_PRIVATE_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),        # RFC 1918
+    ipaddress.ip_network("172.16.0.0/12"),     # RFC 1918
+    ipaddress.ip_network("192.168.0.0/16"),    # RFC 1918
+    ipaddress.ip_network("fc00::/7"),          # RFC 4193 Unique Local Addresses
+)
+
+
+def canonical_ip_text(ip: IPAddress) -> str:
+    """
+    Format an IP address deterministically across Python 3.10-3.14.
+    In particular, Python <=3.12.10 formats IPv4-mapped IPv6 addresses using
+    hex groups (::ffff:a00:5) while Python >=3.12.11 uses dotted-quad
+    (::ffff:10.0.0.5). Always emit canonical dotted-quad form for ::ffff:0:0/96.
+    """
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return f"::ffff:{ip.ipv4_mapped.compressed}"
+    return ip.compressed.lower()
+
+
+def _is_authorized_private_ip(ip: IPAddress) -> bool:
+    return any(
+        ip in network
+        for network in _AUTHORIZED_PRIVATE_NETWORKS
+        if ip.version == network.version
+    )
 
 
 class ScopeViolation(ValueError):
@@ -114,7 +149,7 @@ class ScopePolicy:
         if "%" in cleaned or "\\" in cleaned:
             raise ScopeViolation(f"Invalid target hostname: {hostname!r}")
         try:
-            return ipaddress.ip_address(cleaned).compressed.lower()
+            return canonical_ip_text(ipaddress.ip_address(cleaned))
         except ValueError:
             trimmed = cleaned.rstrip(".")
             if not trimmed:
@@ -194,6 +229,18 @@ class ScopePolicy:
         return sorted(current)[0]
 
     def _validate_single_ip(self, ip: IPAddress, original: str) -> None:
+        if isinstance(ip, ipaddress.IPv6Address):
+            if ip.sixtofour is not None or ip.teredo is not None:
+                raise ScopeViolation(
+                    f"Target resolves to a blocked IPv6 transition address: {original}"
+                )
+            # Unwrap IPv4-mapped IPv6 addresses BEFORE checking is_reserved/is_private,
+            # because Python <=3.11.9 marks ::ffff:0:0/96 as reserved/private regardless
+            # of the embedded IPv4 address (CVE-2024-4032 / bpo behavior).
+            if ip.ipv4_mapped is not None:
+                self._validate_single_ip(ip.ipv4_mapped, original)
+                return
+
         if (
             ip.is_multicast
             or ip.is_unspecified
@@ -201,25 +248,27 @@ class ScopePolicy:
             or ip.is_loopback
             or ip.is_link_local
             or getattr(ip, "is_site_local", False)
-            or any(ip in network for network in _DISALLOWED_SPECIAL_NETWORKS if ip.version == network.version)
+            or any(
+                ip in network
+                for network in _DISALLOWED_SPECIAL_NETWORKS
+                if ip.version == network.version
+            )
         ):
             raise ScopeViolation(
                 f"Target resolves to a non-routable address: {original}"
             )
 
-        if isinstance(ip, ipaddress.IPv6Address):
-            if ip.sixtofour is not None or ip.teredo is not None:
+        if _is_authorized_private_ip(ip):
+            if not self.allow_private:
                 raise ScopeViolation(
-                    f"Target resolves to a blocked IPv6 transition address: {original}"
+                    f"Target resolves to a non-public address ({original}); "
+                    "use allow_private=True only for an authorized internal assessment."
                 )
-            if ip.ipv4_mapped is not None:
-                self._validate_single_ip(ip.ipv4_mapped, original)
-                return
+            return
 
-        if not ip.is_global and not (self.allow_private and ip.is_private):
+        if not ip.is_global:
             raise ScopeViolation(
-                f"Target resolves to a non-public address ({original}); "
-                "use allow_private=True only for an authorized internal assessment."
+                f"Target resolves to a non-routable address: {original}"
             )
 
     def _validate_addresses(self, addresses: Iterable[str]) -> Set[str]:
@@ -237,7 +286,7 @@ class ScopePolicy:
         for address in addresses:
             value = str(address).strip()
             try:
-                value = ipaddress.ip_address(value).compressed
+                value = canonical_ip_text(ipaddress.ip_address(value))
             except ValueError:
                 pass
             normalized.add(value)

@@ -24,6 +24,8 @@ from api_discovery import (
     DEFAULT_MAX_API_SPECS,
     run_api_discovery,
 )
+from baseline import compare_with_baseline, load_baseline, save_baseline
+from correlation import correlate_findings
 from crawler import (
     CrawlResult,
     DEFAULT_CRAWL_MAX_DEPTH,
@@ -49,6 +51,7 @@ from js_analyzer import (
     JSAnalysisResult,
     run_js_analysis,
 )
+from owasp import build_owasp_coverage_matrix
 from reporting import (
     VALID_REPORT_FORMATS,
     build_json_report,
@@ -59,7 +62,7 @@ from reporting import (
     format_txt_footer,
     format_txt_header,
 )
-from scope import ScopePolicy, ScopeViolation, has_control_chars, has_url_userinfo
+from scope import ScopePolicy, ScopeViolation, canonical_ip_text, has_control_chars, has_url_userinfo
 from subprocess_utils import (
     OutputLimitExceeded,
     WorkspaceLimitExceeded,
@@ -110,6 +113,18 @@ _FRAGMENT_URL_RE = re.compile(
 )
 _BEARER_TOKEN_RE = re.compile(
     r"\b(Bearer\s+)(?!<redacted>)[A-Za-z0-9._~+/=-]{8,}",
+    re.IGNORECASE,
+)
+_BASIC_AUTH_RE = re.compile(
+    r"\b(Basic\s+)(?!<redacted>)[A-Za-z0-9+/=]{6,}",
+    re.IGNORECASE,
+)
+_COOKIE_HEADER_RE = re.compile(
+    r"\b((?:Set-)?Cookie\s*:\s*)(?!<redacted>)[^\r\n]+",
+    re.IGNORECASE,
+)
+_API_KEY_HEADER_RE = re.compile(
+    r"\b((?:X-Api-Key|Api-Key|X-Auth-Token)\s*:\s*)(?!<redacted>)[^\s\r\n,;]+",
     re.IGNORECASE,
 )
 
@@ -301,6 +316,8 @@ class VulnScanner:
         max_js_files: int = DEFAULT_MAX_JS_FILES,
         enable_api_discovery: bool = True,
         max_api_specs: int = DEFAULT_MAX_API_SPECS,
+        baseline_path: Optional[str] = None,
+        save_baseline_path: Optional[str] = None,
     ) -> None:
         if not authorized:
             raise ValueError("Confirm authorization before scanning with authorized=True.")
@@ -381,13 +398,13 @@ class VulnScanner:
         self.domain = self.scope_policy.approved_hostname
         self.origin = self.scope_policy.approved_origin
         self.target_port = self.scope_policy.target_port
-        self.report_target = parsed._replace(query="", fragment="").geturl()
         try:
             target_ip = ipaddress.ip_address(self.scope_policy.approved_hostname)
+            canonical_ip = canonical_ip_text(target_ip)
             host_for_header = (
-                f"[{target_ip.compressed}]"
+                f"[{canonical_ip}]"
                 if target_ip.version == 6
-                else target_ip.compressed
+                else canonical_ip
             )
         except ValueError:
             host_for_header = self.scope_policy.approved_hostname
@@ -396,6 +413,21 @@ class VulnScanner:
             if parsed.port
             else host_for_header
         )
+        canonical_netloc = (
+            f"{host_for_header}:{self.target_port}"
+            if parsed.port
+            else host_for_header
+        )
+        self.url = parsed._replace(
+            scheme=self.origin[0],
+            netloc=canonical_netloc,
+        ).geturl()
+        self.report_target = parsed._replace(
+            scheme=self.origin[0],
+            netloc=canonical_netloc,
+            query="",
+            fragment="",
+        ).geturl()
         self.allow_private = allow_private
         self.active = active
         self.max_requests = max_requests
@@ -412,6 +444,12 @@ class VulnScanner:
         self.output_dir = (output_dir or ".").strip() or "."
         self.authorization_ref = authorization_ref.strip() if authorization_ref else None
         self.assessor = assessor.strip() if assessor else None
+        self.baseline_path = baseline_path.strip() if baseline_path else None
+        self.save_baseline_path = save_baseline_path.strip() if save_baseline_path else None
+        self._baseline_data = load_baseline(self.baseline_path) if self.baseline_path else None
+        self.baseline_diff: Optional[Dict[str, object]] = None
+        self.correlation_summary: Optional[Dict[str, object]] = None
+        self.owasp_coverage: Optional[Dict[str, object]] = None
 
         self.resolved_addresses: Set[str] = set()
         self.http_request_count = 0
@@ -428,7 +466,7 @@ class VulnScanner:
 
         self.session = requests.Session()
         self.session.trust_env = False
-        self.session.headers.update({"User-Agent": "Pentestee-Authorized-Scanner/2.0"})
+        self.session.headers.update({"User-Agent": "Pentestee-Authorized-Scanner/2.2"})
         self.pinned_adapter = PinnedAddressAdapter(
             self.scope_policy.approved_hostname,
             target_scheme=self.origin[0],
@@ -509,7 +547,11 @@ class VulnScanner:
         current_url = url
         history = []
         request_kwargs = dict(kwargs)
-        headers = dict(request_kwargs.get("headers") or {})
+        headers = {
+            k: v
+            for k, v in (request_kwargs.get("headers") or {}).items()
+            if str(k).lower() != "host"
+        }
         headers["Host"] = self.host_header
         request_kwargs["headers"] = headers
         request_kwargs.setdefault("timeout", (5, 10))
@@ -538,13 +580,13 @@ class VulnScanner:
             response = self.session.request(method, current_url, **request_kwargs)
             if response.is_redirect or response.is_permanent_redirect:
                 location = response.headers.get("Location", "")
-                next_url = urljoin(current_url, location)
                 if not location or redirect_count == 3:
                     response.history = history
                     return self._read_limited_response(response)
                 try:
+                    next_url = urljoin(current_url, location)
                     self.scope_policy.validate_url(next_url)
-                except ScopeViolation:
+                except (ScopeViolation, ValueError):
                     response.history = history
                     return self._read_limited_response(response)
                 history.append(response)
@@ -686,7 +728,10 @@ class VulnScanner:
         text = _USERINFO_URL_RE.sub(r"\g<scheme><redacted>@", str(message))
         text = _QUERY_URL_RE.sub(r"\g<base>?<redacted>", text)
         text = _FRAGMENT_URL_RE.sub(r"\g<base>#<redacted>", text)
-        return _BEARER_TOKEN_RE.sub(r"\1<redacted>", text)
+        text = _BEARER_TOKEN_RE.sub(r"\1<redacted>", text)
+        text = _BASIC_AUTH_RE.sub(r"\1<redacted>", text)
+        text = _COOKIE_HEADER_RE.sub(r"\1<redacted>", text)
+        return _API_KEY_HEADER_RE.sub(r"\1<redacted>", text)
 
     def add_error(self, message) -> None:
         safe_message = self.redact_sensitive_text(message)
@@ -3528,6 +3573,39 @@ class VulnScanner:
                     validation_status=ValidationStatus.NEEDS_REVIEW,
                     deduplication_key=f"js_secret:{match.pattern_name}:{safe_src}",
                 )
+
+            if result.client_sink_observations:
+                sink_samples = ", ".join(
+                    f"{self._page_label(src)} ({sink_name})"
+                    for src, sink_name in result.client_sink_observations[:10]
+                )
+                self.record_finding(
+                    title="Client-side JavaScript DOM or postMessage sink patterns observed",
+                    description=(
+                        "Static pattern inspection identified client-side calls such as wildcard postMessage, "
+                        "dynamic eval/Function, or raw HTML insertion sinks. JavaScript was not executed."
+                    ),
+                    category=FindingCategory.CONFIGURATION,
+                    severity=Severity.INFORMATIONAL,
+                    confidence=Confidence.LOW,
+                    cwe="CWE-79",
+                    affected_url=self._page_label(result.client_sink_observations[0][0]),
+                    http_method="GET",
+                    evidence={
+                        "count": str(len(result.client_sink_observations)),
+                        "samples": sink_samples,
+                        "executed": "false",
+                    },
+                    expected_behavior="Client-side code avoids wildcard postMessage target origins and unsanitized HTML/eval sinks.",
+                    observed_behavior=(
+                        f"Static JavaScript scan noted {len(result.client_sink_observations)} sink pattern(s); "
+                        "manual code review is required to confirm whether untrusted data reaches them."
+                    ),
+                    potential_impact="If reachable by untrusted input, unsafe DOM or postMessage sinks may enable DOM-based XSS or message spoofing.",
+                    remediation="Review flagged client sinks, specify explicit postMessage target origins, avoid eval/Function, and enforce a strict CSP.",
+                    validation_status=ValidationStatus.NEEDS_REVIEW,
+                    deduplication_key="js_client_sinks",
+                )
         except FATAL_SCAN_ERRORS:
             self.check_statuses["javascript"] = "aborted"
             raise
@@ -3706,6 +3784,68 @@ class VulnScanner:
                         deduplication_key=f"api_internal_servers:{safe_spec_url}",
                     )
 
+                if spec.undefined_security_schemes:
+                    self.record_finding(
+                        title="API specification references undefined security scheme(s)",
+                        description="One or more operations or global security rules reference a security scheme absent from securitySchemes/securityDefinitions.",
+                        category=FindingCategory.CONFIGURATION,
+                        severity=Severity.LOW,
+                        confidence=Confidence.HIGH,
+                        cwe="CWE-306",
+                        affected_url=safe_spec_url,
+                        http_method="GET",
+                        evidence={"undefined_schemes": ", ".join(spec.undefined_security_schemes)},
+                        expected_behavior="All referenced OpenAPI security schemes are defined in components.securitySchemes or securityDefinitions.",
+                        observed_behavior=(
+                            f"Specification at {safe_spec_url} references undefined security scheme(s): "
+                            f"{', '.join(spec.undefined_security_schemes)}."
+                        ),
+                        potential_impact="Broken security scheme definitions can cause generated API gateways or validators to misconfigure authentication.",
+                        remediation="Define every referenced security scheme and validate the OpenAPI document in CI.",
+                        validation_status=ValidationStatus.OBSERVED,
+                        deduplication_key=f"api_undefined_schemes:{safe_spec_url}",
+                    )
+
+                if spec.deprecated_oauth_flows:
+                    self.record_finding(
+                        title="API specification declares deprecated OAuth2 flow(s)",
+                        description="The specification advertises OAuth2 implicit or resource-owner password flows deprecated by OAuth 2.1 / RFC 9700.",
+                        category=FindingCategory.CONFIGURATION,
+                        severity=Severity.LOW,
+                        confidence=Confidence.HIGH,
+                        cwe="CWE-287",
+                        affected_url=safe_spec_url,
+                        http_method="GET",
+                        evidence={"deprecated_flows": ", ".join(spec.deprecated_oauth_flows)},
+                        expected_behavior="OAuth2 deployments use Authorization Code with PKCE or Client Credentials rather than implicit/password flows.",
+                        observed_behavior=f"OpenAPI securitySchemes declared: {', '.join(spec.deprecated_oauth_flows)}.",
+                        potential_impact="Implicit flows expose access tokens in browser URLs/history; password flows require clients to handle raw user credentials.",
+                        remediation="Migrate OAuth2 clients to Authorization Code + PKCE and remove implicit/password flows.",
+                        validation_status=ValidationStatus.OBSERVED,
+                        deduplication_key=f"api_deprecated_oauth:{safe_spec_url}",
+                    )
+
+                if len(spec.api_versions_detected) >= 2:
+                    self.record_finding(
+                        title="Multiple API versions observed in specification",
+                        description="Static specification inspection found multiple version prefixes (for example v1 and v2) exposed concurrently.",
+                        category=FindingCategory.DISCOVERY,
+                        severity=Severity.INFORMATIONAL,
+                        confidence=Confidence.HIGH,
+                        affected_url=safe_spec_url,
+                        http_method="GET",
+                        evidence={"api_versions": ", ".join(spec.api_versions_detected)},
+                        expected_behavior="Deprecated API versions are inventoried, hardened consistently, and retired on schedule.",
+                        observed_behavior=(
+                            f"Detected multiple API version identifiers ({', '.join(spec.api_versions_detected)}) "
+                            f"in {safe_spec_url}."
+                        ),
+                        potential_impact="Older co-hosted API versions often lag behind current security controls (OWASP API9:2023).",
+                        remediation="Verify whether legacy API versions are still required and ensure consistent authentication and rate limiting.",
+                        validation_status=ValidationStatus.OBSERVED,
+                        deduplication_key=f"api_multi_version:{safe_spec_url}",
+                    )
+
             for malformed in result.malformed_specs:
                 safe_mal = self._page_label(malformed)
                 self.record_finding(
@@ -3870,6 +4010,33 @@ class VulnScanner:
             self.redact_sensitive_text(error) for error in self.errors
         ]
         coverage, scan_limitations = self._build_coverage_and_limitations()
+
+        js_routes = list(self._js_result.api_routes_found) if self._js_result else []
+        api_spec_routes: List[str] = []
+        if self._api_result:
+            for spec in self._api_result.specs_discovered:
+                api_spec_routes.extend(ep.path for ep in spec.endpoints)
+
+        self.correlation_summary = correlate_findings(
+            self.structured_findings,
+            js_api_routes=js_routes,
+            api_spec_routes=api_spec_routes,
+        )
+        self.owasp_coverage = build_owasp_coverage_matrix(
+            active_checks_enabled=self.active,
+            check_statuses=self.check_statuses,
+            findings=self.structured_findings,
+        )
+        self.baseline_diff = (
+            compare_with_baseline(
+                current_findings=self.structured_findings,
+                baseline_data=self._baseline_data,
+                current_target=self.report_target,
+            )
+            if self._baseline_data is not None
+            else None
+        )
+
         summary = build_scan_summary(
             structured_findings=self.structured_findings,
             errors=report_errors,
@@ -3884,6 +4051,9 @@ class VulnScanner:
             omitted_findings_count=self.omitted_findings_count,
             coverage=coverage,
             scan_limitations=scan_limitations,
+            correlation=self.correlation_summary,
+            owasp_coverage=self.owasp_coverage,
+            baseline_diff=self.baseline_diff,
         )
 
         generated_files: List[str] = []
@@ -3950,6 +4120,18 @@ class VulnScanner:
                 generated_files.append(self.markdown_report_file)
             except OSError as err:
                 write_failures.append(f"md ({err})")
+
+        if self.save_baseline_path:
+            try:
+                save_baseline(
+                    self.save_baseline_path,
+                    target=self.report_target,
+                    structured_findings=self.structured_findings,
+                    summary=summary,
+                )
+                generated_files.append(self.save_baseline_path)
+            except OSError as err:
+                write_failures.append(f"baseline ({err})")
 
         if generated_files:
             print(f"\nScan complete.\nReports saved to: {', '.join(generated_files)}")

@@ -14,9 +14,11 @@ DEFAULT_MAX_SOURCE_MAPS = 4
 MAX_JS_FILE_BYTES = 512 * 1024
 MAX_JS_TOTAL_BYTES = 2 * 1024 * 1024
 
+# Supports both line comments (//# sourceMappingURL=...) and Source Map v3 block comments (/*# sourceMappingURL=... */)
 _SOURCE_MAP_COMMENT_RE = re.compile(
-    r"(?m)^\s*//[#@]\s*sourceMappingURL\s*=\s*(\S+)\s*$"
+    r"(?m)(?:^\s*//[#@]\s*sourceMappingURL\s*=\s*(\S+)\s*$|/\*[#@]\s*sourceMappingURL\s*=\s*([^\s*]+)\s*\*/)"
 )
+_TEMPLATE_EXPR_RE = re.compile(r"\$\{[^}]{1,80}\}")
 _API_ROUTE_PATTERNS = (
     re.compile(
         r"""['"]((?:/api|/v[0-9]+|/graphql|/admin|/internal|/debug)[A-Za-z0-9_./{}-]{0,120})['"]"""
@@ -24,20 +26,45 @@ _API_ROUTE_PATTERNS = (
     re.compile(
         r"""\b(?:fetch|axios\.(?:get|post|put|delete|patch))\(\s*['"](/[A-Za-z0-9_./{}-]{1,120})['"]"""
     ),
+    re.compile(
+        r"""\b(?:fetch|axios\.(?:get|post|put|delete|patch))\(\s*`(/[A-Za-z0-9_./{}${-]{1,140})`"""
+    ),
+    re.compile(
+        r"""\.open\(\s*['"](?:GET|POST|PUT|DELETE|PATCH|OPTIONS|HEAD)['"]\s*,\s*['"`](/[A-Za-z0-9_./{}${-]{1,140})['"`]""",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"""\b(?:fetch|axios\.(?:get|post|put|delete|patch))\(\s*['"]https?://[^/'"]+((?:/api|/v[0-9]+|/graphql|/admin|/internal|/debug)[A-Za-z0-9_./{}-]{0,120})['"]""",
+        re.IGNORECASE,
+    ),
 )
 _INTERNAL_ENDPOINT_RE = re.compile(
-    r"""https?://(?:localhost(?::\d+)?|127\.0\.0\.1(?::\d+)?|10\.\d{1,3}\.\d{1,3}\.\d{1,3}(?::\d+)?|192\.168\.\d{1,3}\.\d{1,3}(?::\d+)?|[A-Za-z0-9.-]+\.(?:internal|local|corp|lan|intranet)(?::\d+)?)""",
+    r"""https?://(?:localhost(?::\d+)?|127\.0\.0\.1(?::\d+)?|10\.\d{1,3}\.\d{1,3}\.\d{1,3}(?::\d+)?|192\.168\.\d{1,3}\.\d{1,3}(?::\d+)?|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}(?::\d+)?|[A-Za-z0-9.-]+\.(?:internal|local|corp|lan|intranet)(?::\d+)?)""",
     re.IGNORECASE,
 )
 _DEBUG_ENV_RE = re.compile(
     r"""(?:NODE_ENV\s*[:=]\s*['"]development['"]|\b__DEV__\s*[:=]\s*true\b|\bDEBUG\s*[:=]\s*true\b|process\.env\.[A-Z0-9_]{2,40})"""
+)
+_CLIENT_SINK_PATTERNS = (
+    (
+        "postmessage_wildcard_origin",
+        re.compile(r"""\.postMessage\s*\([^,\n]{1,120},\s*['"]\*['"]\s*\)"""),
+    ),
+    (
+        "dynamic_eval_or_function",
+        re.compile(r"""(?:\beval\s*\(|\bnew\s+Function\s*\()"""),
+    ),
+    (
+        "unsafe_dom_html_sink",
+        re.compile(r"""(?:\.innerHTML\s*=|\bdangerouslySetInnerHTML\b|\bdocument\.write\s*\()"""),
+    ),
 )
 
 JS_SECRET_PATTERNS = (
     (
         "aws_access_key_id",
         "high_signal",
-        re.compile(r"(?P<value>AKIA[0-9A-Z]{16})"),
+        re.compile(r"(?P<value>(?:AKIA|ASIA)[0-9A-Z]{16})"),
     ),
     (
         "github_token",
@@ -62,7 +89,22 @@ JS_SECRET_PATTERNS = (
     (
         "private_key_pem",
         "high_signal",
-        re.compile(r"(?P<value>-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----)"),
+        re.compile(
+            r"(?P<value>-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----)"
+        ),
+    ),
+    (
+        "jwt_token",
+        "high_signal",
+        re.compile(r"(?P<value>eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"),
+    ),
+    (
+        "connection_string_credentials",
+        "high_signal",
+        re.compile(
+            r"(?P<value>(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqps?)://[^\s/'\":@]{1,64}:[^\s/'\"@]{4,128}@[^\s/'\"]+)",
+            re.IGNORECASE,
+        ),
     ),
     (
         "api_key",
@@ -123,6 +165,7 @@ class JSAnalysisResult:
     secret_matches: List[SecretMatchObservation] = field(default_factory=list)
     internal_endpoints: List[Tuple[str, str]] = field(default_factory=list)
     debug_references: List[Tuple[str, str]] = field(default_factory=list)
+    client_sink_observations: List[Tuple[str, str]] = field(default_factory=list)
     skipped_oversized_js: List[str] = field(default_factory=list)
     skipped_external_maps: int = 0
     truncated_reasons: List[str] = field(default_factory=list)
@@ -144,6 +187,11 @@ def _is_javascript_response(response, url: str) -> bool:
     return False
 
 
+def _normalize_extracted_route(raw_route: str) -> str:
+    normalized = _TEMPLATE_EXPR_RE.sub("{param}", raw_route.strip())
+    return normalized[:140]
+
+
 def _inspect_js_text(
     *,
     text: str,
@@ -155,10 +203,14 @@ def _inspect_js_text(
     seen_secrets: Set[Tuple[str, str]],
     seen_internals: Set[Tuple[str, str]],
     seen_debug: Set[Tuple[str, str]],
+    seen_sinks: Optional[Set[Tuple[str, str]]] = None,
 ) -> None:
+    if seen_sinks is None:
+        seen_sinks = set()
+
     for route_re in _API_ROUTE_PATTERNS:
         for match in route_re.finditer(text):
-            route = match.group(1).strip()
+            route = _normalize_extracted_route(match.group(1))
             if route and route not in seen_routes:
                 seen_routes.add(route)
                 result.api_routes_found.append(route)
@@ -203,6 +255,13 @@ def _inspect_js_text(
             seen_debug.add(key)
             result.debug_references.append((source_url, marker))
 
+    for sink_name, sink_re in _CLIENT_SINK_PATTERNS:
+        if sink_re.search(text):
+            key = (source_url, sink_name)
+            if key not in seen_sinks and len(result.client_sink_observations) < 50:
+                seen_sinks.add(key)
+                result.client_sink_observations.append((source_url, sink_name))
+
 
 def _parse_source_map_payload(
     *,
@@ -216,6 +275,7 @@ def _parse_source_map_payload(
     seen_internals: Set[Tuple[str, str]],
     seen_debug: Set[Tuple[str, str]],
     remaining_bytes: int,
+    seen_sinks: Optional[Set[Tuple[str, str]]] = None,
 ) -> int:
     if len(raw_text.encode("utf-8", errors="ignore")) > MAX_JS_FILE_BYTES:
         return 0
@@ -263,6 +323,7 @@ def _parse_source_map_payload(
                 seen_secrets=seen_secrets,
                 seen_internals=seen_internals,
                 seen_debug=seen_debug,
+                seen_sinks=seen_sinks,
             )
     return consumed
 
@@ -292,13 +353,16 @@ def run_js_analysis(
     seen_secrets: Set[Tuple[str, str]] = set()
     seen_internals: Set[Tuple[str, str]] = set()
     seen_debug: Set[Tuple[str, str]] = set()
+    seen_sinks: Set[Tuple[str, str]] = set()
     analyzed_bytes = 0
     candidate_maps: List[Tuple[str, str]] = []
 
     def check_source_map_ref(js_url: str, js_text: str) -> None:
         nonlocal analyzed_bytes
         for match in _SOURCE_MAP_COMMENT_RE.finditer(js_text):
-            raw_ref = match.group(1).strip()
+            raw_ref = (match.group(1) or match.group(2) or "").strip()
+            if not raw_ref:
+                continue
             if raw_ref.startswith("data:application/json"):
                 if ";base64," in raw_ref and len(result.source_maps_analyzed) < max_source_maps:
                     b64_part = raw_ref.split(";base64,", 1)[1]
@@ -317,6 +381,7 @@ def run_js_analysis(
                                 seen_secrets=seen_secrets,
                                 seen_internals=seen_internals,
                                 seen_debug=seen_debug,
+                                seen_sinks=seen_sinks,
                                 remaining_bytes=max(0, max_total_bytes - analyzed_bytes),
                             )
                             analyzed_bytes += consumed
@@ -366,6 +431,7 @@ def run_js_analysis(
                 seen_secrets=seen_secrets,
                 seen_internals=seen_internals,
                 seen_debug=seen_debug,
+                seen_sinks=seen_sinks,
             )
             check_source_map_ref(page_url, script_text)
 
@@ -421,6 +487,7 @@ def run_js_analysis(
             seen_secrets=seen_secrets,
             seen_internals=seen_internals,
             seen_debug=seen_debug,
+            seen_sinks=seen_sinks,
         )
         check_source_map_ref(js_url, js_text)
 
@@ -465,6 +532,7 @@ def run_js_analysis(
             seen_secrets=seen_secrets,
             seen_internals=seen_internals,
             seen_debug=seen_debug,
+            seen_sinks=seen_sinks,
             remaining_bytes=max(0, max_total_bytes - analyzed_bytes),
         )
         analyzed_bytes += map_bytes + consumed
