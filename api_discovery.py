@@ -1,8 +1,9 @@
 from dataclasses import dataclass, field
 import json
+import posixpath
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 try:
     import yaml  # type: ignore
@@ -57,7 +58,7 @@ class DiscoveredEndpoint:
 
 
 _INTERNAL_SERVER_RE = re.compile(
-    r"^https?://(?:localhost(?::\d+)?|127\.0\.0\.1(?::\d+)?|10\.\d{1,3}\.\d{1,3}\.\d{1,3}(?::\d+)?|192\.168\.\d{1,3}\.\d{1,3}(?::\d+)?|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}(?::\d+)?|[^/]+\.(?:internal|local|corp|lan|intranet)(?::\d+)?)(?:/|$)",
+    r"^https?://(?:\[(?:::1|f[cd][0-9a-f:]+|fe[89ab][0-9a-f:]+)\](?::\d+)?|localhost(?::\d+)?|127\.0\.0\.1(?::\d+)?|10\.\d{1,3}\.\d{1,3}\.\d{1,3}(?::\d+)?|192\.168\.\d{1,3}\.\d{1,3}(?::\d+)?|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}(?::\d+)?|[^/]+\.(?:internal|local|corp|lan|intranet)(?::\d+)?)(?:/|$)",
     re.IGNORECASE,
 )
 
@@ -547,8 +548,15 @@ def run_api_discovery(
     candidates: List[str] = []
     seen_candidates: Set[str] = set()
 
+    def _normalize_candidate(raw_url: str) -> str:
+        parts = urlsplit(raw_url)
+        norm_path = posixpath.normpath(parts.path or "/")
+        if not norm_path.startswith("/"):
+            norm_path = "/" + norm_path
+        return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), norm_path, parts.query, ""))
+
     for rel in DEFAULT_API_SPEC_PATHS:
-        candidate = urljoin(base_url, rel)
+        candidate = _normalize_candidate(urljoin(base_url, rel))
         if candidate not in seen_candidates:
             seen_candidates.add(candidate)
             candidates.append(candidate)
@@ -560,7 +568,7 @@ def run_api_discovery(
         if not any(tok in lower_hint for tok in ("openapi", "swagger", "api-docs", ".yaml", ".yml", ".json")):
             continue
         try:
-            candidate = urljoin(base_url, hint)
+            candidate = _normalize_candidate(urljoin(base_url, hint))
             scope_policy.validate_url(candidate)
         except (ScopeViolation, ValueError):
             continue

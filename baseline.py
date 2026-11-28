@@ -124,22 +124,54 @@ def compare_with_baseline(
     """
     baseline_entries = baseline_data.get("findings") or []
     base_by_id: Dict[str, Dict[str, Any]] = {}
-    base_by_sig: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
+    base_by_sig: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = {}
     for entry in baseline_entries:
         fid = entry["finding_id"]
-        base_by_id[fid] = dict(entry)
-        base_by_sig[_fallback_signature(entry)] = dict(entry)
+        entry_copy = dict(entry)
+        base_by_id[fid] = entry_copy
+        base_by_sig.setdefault(_fallback_signature(entry_copy), []).append(entry_copy)
 
     matched_base_ids = set()
     new_findings: List[Dict[str, Any]] = []
     unchanged_findings: List[Dict[str, Any]] = []
     severity_changed: List[Dict[str, Any]] = []
 
-    for finding in sort_findings(current_findings):
+    ordered_current = sort_findings(current_findings)
+    pending_fallback: List[Tuple[Finding, Dict[str, Any]]] = []
+
+    # First pass: exact finding_id matches so fallback never steals an exact match.
+    for finding in ordered_current:
         cur_entry = _baseline_finding_entry(finding)
         prior = base_by_id.get(finding.finding_id)
-        if prior is None:
-            prior = base_by_sig.get(_fallback_signature(cur_entry))
+        if prior is None or prior["finding_id"] in matched_base_ids:
+            pending_fallback.append((finding, cur_entry))
+            continue
+        matched_base_ids.add(prior["finding_id"])
+        old_sev = prior["severity"]
+        new_sev = cur_entry["severity"]
+        if old_sev != new_sev:
+            direction = (
+                "escalated"
+                if _SEVERITY_RANK.get(new_sev, 0) > _SEVERITY_RANK.get(old_sev, 0)
+                else "reduced"
+            )
+            severity_changed.append(
+                {
+                    **cur_entry,
+                    "previous_severity": old_sev,
+                    "direction": direction,
+                }
+            )
+        else:
+            unchanged_findings.append(cur_entry)
+
+    # Second pass: deterministic fallback signature matching for remaining findings.
+    for _finding, cur_entry in pending_fallback:
+        candidates = base_by_sig.get(_fallback_signature(cur_entry)) or []
+        prior = next(
+            (cand for cand in candidates if cand["finding_id"] not in matched_base_ids),
+            None,
+        )
         if prior is None:
             new_findings.append(cur_entry)
             continue

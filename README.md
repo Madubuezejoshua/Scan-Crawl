@@ -1,24 +1,25 @@
 # Pentestee — Authorized Website Security Scanner
 
-A cross-platform Python tool (`SCAN CRAWL`, v2.2.0) for authorized, scope-bounded, first-pass website security configuration assessments.
+A cross-platform Python tool (`SCAN CRAWL`, v2.3.0) for authorized, scope-bounded, first-pass website security configuration assessments.
 
 ## Features
 - **Bounded Same-Origin Crawling**: Discovers same-origin HTML links, resources, forms (without submitting them), same-origin `sitemap.xml` URL seeds, `<base href>` relative origins, and candidate API documentation paths using `GET` requests within configurable depth (`--max-depth`), page (`--max-pages`), and resource caps while detecting duplicate URLs and duplicate content loops and reporting truncation explicitly.
 - **Static JavaScript & Source-Map Intelligence**: Analyzes inline scripts, bounded same-origin `.js` files, and same-origin/inline source maps (supporting both `//# sourceMappingURL=` line comments and `/*# sourceMappingURL=... */` Source Map v3 block comments) statically (never executing JS) for API routes (including template literals, `XMLHttpRequest.open`, and same-origin URLs), high-signal vs heuristic credential-like strings (including JWTs and database connection strings, redacted and never tested), internal development endpoints, debug/environment references, and static client-side DOM/`postMessage` sink review hints.
 - **API & OpenAPI/Swagger Security Assessment**: Inspects common OpenAPI/Swagger endpoints and documentation-only crawl/JS hints using safe JSON and YAML parsing (`PyYAML` when available or a bounded built-in YAML subset parser supporting block scalars `|`/`>` and inline maps/lists) to inventory documented routes, Swagger 2.0 `basePath`, unauthenticated or anonymous-fallback routes (including OpenAPI 3.0 `security: [{}]` and optional-auth arrays), sensitive route names, insecure `http://` servers, internal/non-public server URLs, weak `securitySchemes` (query-string `apiKey`, HTTP `basic`), undefined security scheme references, deprecated OAuth2 `implicit`/`password` flows, and multi-version API inventory without invoking discovered operations.
 - **TLS & Certificate Inspection**: Verifies HTTPS certificates, inspects expiration/validity windows, protocol versions (flagging deprecated SSL/TLS), negotiated ciphers, and records certificate metadata.
-- **Multi-Page Header, Metadata & Cookie Hygiene**: Audits HSTS, CSP (`frame-ancestors`, `'unsafe-inline'`, `'unsafe-eval'`, wildcards), clickjacking protection, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `Server`/`X-Powered-By` banners, cookies across redirects (including RFC 6265bis `__Host-` / `__Secure-` prefix contract checks), and server error/debug trace signatures across inspected pages, grouping repetitive observations with affected URL lists.
-- **CORS & HTTP Method Checks**: Probes `GET`/`OPTIONS` on the target with untrusted and `null` origins, reviews passive CORS headers across crawled pages, and inspects advertised `Allow` / `Access-Control-Allow-Methods` headers for risky verbs such as `TRACE` or `PUT`.
-- **Discovery Files & Passive Form Inspection**: Reviews `/robots.txt`, `/sitemap.xml`, and `/.well-known/security.txt`, and inspects HTML forms passively (reporting cleartext HTTP or `GET` password forms and password-form pages omitting `Cache-Control: no-store` without submitting forms).
+- **Multi-Page Header, Metadata & Cookie Hygiene**: Audits HSTS (including `preload` prerequisites), comma-separated multi-header CSP (`frame-ancestors`, `'unsafe-inline'`, `'unsafe-eval'`, wildcards, and `Content-Security-Policy-Report-Only` context), clickjacking protection, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `Server`/`X-Powered-By` banners, raw `Set-Cookie` headers across every redirect hop (including RFC 6265bis `__Host-` explicit `Path=/` and `__Secure-` prefix contracts), and server error/debug trace signatures across inspected pages, grouping repetitive observations with affected URL lists.
+- **CORS & HTTP Method Checks**: Probes `GET`/`OPTIONS` on the target with untrusted, `null`, and conditional subdomain-prefix origins, checks for missing `Vary: Origin` on dynamically reflected origins (CWE-346), reviews passive CORS headers across crawled pages, and inspects advertised `Allow` / `Access-Control-Allow-Methods` headers for risky verbs such as `TRACE` or `PUT`.
+- **Discovery Files & Passive Form Inspection**: Reviews `/robots.txt`, `/sitemap.xml`, and `/.well-known/security.txt`, and inspects HTML forms passively (reporting cleartext HTTP or `GET` password forms, password-form pages omitting `Cache-Control: no-store`, and same-origin `POST` forms lacking an obvious hidden CSRF token field as `Informational` / `needs_review` without submitting forms).
+- **Passive Application & Operational Intelligence (Zero Extra Requests)**: Reuses already-fetched responses to fingerprint server/framework/CMS technologies, inventory third-party external origins and SRI coverage, detect cross-page security header drift (inconsistent CSP/HSTS/XFO/XCTO/Referrer-Policy/Permissions-Policy across pages), flag cookie-bearing HTML pages missing `Cache-Control: no-store`, and report passive HTTP `RateLimit-*` / `X-RateLimit-*` / `Retry-After` visibility alongside discovered APIs.
 - **DNS, Mixed Content, SRI & Secret Heuristics**: Reports validated IP addresses, checks HTTPS HTML pages for `http://` embedded resources/forms, flags external scripts/stylesheets lacking Subresource Integrity (`integrity`), and scans visible HTML text, inline scripts, and HTML comments for unvalidated credential patterns without storing candidate values.
 - **Vulnerability Correlation & Remediation Prioritization**: Groups related findings into root-cause remediation clusters (transport/credential exposure, client-side script integrity, API attack surface, source/secret leakage, cross-origin/session controls), distinguishes confirmed `observed` facts from `needs_review`/`unvalidated` static heuristics, and cross-references JS-discovered API routes against discovered OpenAPI specifications.
 - **Explicit OWASP Coverage Matrix**: Maps findings and automated vs manual coverage transparently across OWASP Top 10 (2021), OWASP API Security Top 10 (2023), and OWASP ASVS v4.0 (`implemented`, `partial`, `manual_only`, `not_tested_in_mode`, `unsafe_to_automate`) — explicitly noting this is not a compliance certification.
-- **Safe Baseline Comparison & Regression Detection**: Save sanitized baselines (`--save-baseline`, storing finding IDs/metadata only — zero raw evidence or credentials) and compare subsequent scans (`--baseline`, `--fail-on-regression`) to track new, resolved, unchanged, and severity-escalated findings in CI.
+- **Scan Profiles, Local Config, Finding Lifecycle & Scan History**: Supports named scan profiles (`standard`, `quick`, `deep`, `ci`, `api-focused`) and local JSON configuration files (`--config`, which strictly forbid setting `authorized`), finding lifecycle & risk-acceptance triage (`--triage-file`) with mandatory reasons, automatic expiry/reopening, and native SARIF 2.1.0 `suppressions`, sanitized baseline diffs (`--save-baseline`, `--baseline`, `--fail-on-regression`), and sanitized per-target local scan history (`--history-dir`, bounded to 50 runs, zero raw evidence/credentials) tracking resolved and reopened findings across runs.
 - **Opt-In Active Checks (`--active`)**:
   - **Port Discovery**: Runs `nmap -n -sV` (with IPv4/IPv6 batching) on validated IPs and approved ports (`80, 443, 8080, 8000, 3000, 5000` plus target port), or a Python socket fallback (also checking `22` and `3306`).
   - **SQL Injection Indicator (`sqlmap`)**: Runs bounded `sqlmap` only for IP-literal targets (`--batch --level=1 --risk=1 --ignore-redirects`).
   - **Built-in Path Check**: Sends same-origin `GET` requests for 9 common administrative/sensitive paths. External `dirb` is deliberately not launched because its redirect traffic cannot be constrained to the approved origin.
-- **Structured Findings & Enterprise Reporting**: Emits stable finding IDs, independent severity/confidence levels, validation status, CWE & OWASP mappings, redacted evidence, crawl/JS/API coverage metrics, correlation clusters, OWASP coverage matrix, baseline diffs, explicit scan limitations, and **TXT**, **JSON**, **SARIF 2.1.0**, and **Markdown** reports with CI gating (`--fail-on`, `--fail-on-regression`).
+- **Structured Findings & Enterprise Reporting**: Emits stable finding IDs, independent severity/confidence levels, validation status, lifecycle/triage state, CWE & OWASP mappings, redacted evidence, crawl/JS/API/application-intelligence coverage metrics, correlation clusters, OWASP coverage matrix, baseline diffs, scan history trends, explicit scan limitations, and **TXT**, **JSON**, **SARIF 2.1.0** (with native `suppressions` for active risk acceptances), and **Markdown** reports with accepted-risk-aware CI gating (`--fail-on`, `--fail-on-regression`).
 
 ## Installation
 
@@ -70,29 +71,35 @@ python start.py https://your-authorized-host.example \
   --authorized --no-banner --output-dir ./reports --format all \
   --save-baseline ./baselines/prod-baseline.json
 
-# Compare a subsequent scan against the baseline and fail CI on new/escalated regressions
+# Compare a subsequent scan against the baseline with profile, triage ledger, and history tracking
 python start.py https://your-authorized-host.example \
-  --authorized --no-banner --output-dir ./reports --format all \
+  --authorized --profile ci --output-dir ./reports --format all \
   --baseline ./baselines/prod-baseline.json \
+  --triage-file ./security/triage.json \
+  --history-dir ./security/history \
   --fail-on-regression --fail-on high \
   --authorization-ref CHG-12345 --assessor appsec-ci
 ```
 
 ### CLI Options
-- `--authorized`: Required confirmation that you have permission to assess the target.
+- `--authorized`: Required confirmation that you have permission to assess the target (cannot be set via `--config`).
+- `--profile NAME`: Select a reusable scan preset: `standard` (default), `quick`, `deep`, `ci`, or `api-focused`. Precedence is always `CLI > --config > --profile > defaults`, while all hard safety ceilings remain enforced.
+- `--config PATH`: Load non-authorization scan settings from a local JSON file (max 256 KiB, rejects unknown keys and strictly forbids `authorized`).
 - `--active`: Opt into Nmap/socket port checks, SQLMap (IP-literal targets only), and built-in path checks.
 - `--allow-private`: Opt into explicit RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and RFC4193 ULA (`fc00::/7`) private destinations (loopback, link-local, multicast, unspecified, `0.0.0.0/8`, IANA special-use/benchmarking/ORCHID/CGNAT/NAT64/6to4/Teredo, and embedded non-routable IPv4-mapped IPv6 addresses remain strictly blocked).
 - `--output-dir DIR`: Output directory for generated reports (default: `.`).
-- `--format LIST`: Comma-separated subset of `txt,json,sarif,md` or `all` (default: `txt,json`).
-- `--fail-on LEVEL`: Exit with status `2` if any finding meets or exceeds `informational`, `low`, `medium`, `high`, or `critical` (default: `none`).
+- `--format LIST`: Comma-separated subset of `txt,json,sarif,md` or `all` (default from profile: `txt,json`).
+- `--fail-on LEVEL`: Exit with status `2` if any active (non-accepted-risk) finding meets or exceeds `informational`, `low`, `medium`, `high`, or `critical` (default: `none`).
 - `--baseline PATH`: Compare current findings against a sanitized baseline JSON file.
 - `--save-baseline PATH`: Save a sanitized baseline JSON snapshot (no raw evidence or credentials).
-- `--fail-on-regression`: Exit with status `2` if new or severity-escalated findings appear relative to `--baseline`.
-- `--max-requests N`: Cap built-in HTTP requests per scan (`1`–`100`, default: `40`).
-- `--timeout SECONDS`: Cap overall scan wall-clock time (`1`–`600`, default: `600`).
+- `--fail-on-regression`: Exit with status `2` if active new or severity-escalated findings appear relative to `--baseline`.
+- `--triage-file PATH`: Load a local JSON triage/risk-acceptance ledger (`entries` list with `finding_id`, `status`, `reason`, optional `owner`, `ticket`, and ISO-8601 `expires_at`). Active `accepted_risk` entries emit SARIF 2.1.0 `suppressions` and are excluded from CI gate failure counts; expired risk acceptances automatically transition to `reopened`.
+- `--history-dir DIR`: Persist sanitized per-target scan history JSON snapshots (bounded to 50 runs/target, zero raw evidence or credentials) to track resolved and reopened findings across runs.
+- `--max-requests N`: Cap built-in HTTP requests per scan (`1`–`100`, default from profile: `40`).
+- `--timeout SECONDS`: Cap overall scan wall-clock time (`1`–`600`, default from profile: `600`).
 - `--no-crawl`: Disable same-origin multi-page crawling and inspect only the landing page.
-- `--max-depth N`: Maximum same-origin crawl depth (`0`–`5`, default: `2`).
-- `--max-pages N`: Maximum crawled HTML pages (`1`–`30`, default: `8`).
+- `--max-depth N`: Maximum same-origin crawl depth (`0`–`5`, default from profile: `2`).
+- `--max-pages N`: Maximum crawled HTML pages (`1`–`30`, default from profile: `8`).
 - `--no-js-analysis`: Disable static JavaScript and source-map analysis.
 - `--no-api-discovery`: Disable static OpenAPI/Swagger API discovery.
 - `--authorization-ref TEXT`: Optional ticket/change authorization reference recorded in reports.
@@ -121,7 +128,7 @@ Reports are written as `report_<safe-host>_<port>.{txt,json,sarif,md}` inside `-
 
 Run the local test suite (controlled local/loopback/local-CA fixtures only):
 ```bash
-python -m unittest -v test_start test_subprocess_utils test_scope test_findings test_reporting test_scanner_safety test_task2_capabilities test_neon_security_and_features
+python -m unittest -v test_start test_subprocess_utils test_scope test_findings test_reporting test_scanner_safety test_task2_capabilities test_neon_security_and_features test_neon_task2_upgrades
 ```
 
 **Disclaimer:** Use only on systems you own or have explicit permission to assess. A clean first-pass scan does not prove an application is secure.

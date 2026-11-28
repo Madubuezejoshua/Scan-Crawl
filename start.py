@@ -3,10 +3,11 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Optional, Sequence, Tuple
+from typing import Dict, Optional, Sequence, Set, Tuple
 from urllib.parse import urlparse
 
 from findings import Severity
+from profiles import SCAN_PROFILES, load_scan_config, resolve_effective_settings
 from reporting import VALID_REPORT_FORMATS
 from scope import has_control_chars, has_url_userinfo
 
@@ -126,11 +127,20 @@ def parse_report_formats(raw_value: str) -> Tuple[str, ...]:
     return tuple(dict.fromkeys(tokens))
 
 
-def exceeds_fail_threshold(findings: Sequence, fail_on: str) -> bool:
+def exceeds_fail_threshold(
+    findings: Sequence,
+    fail_on: str,
+    *,
+    suppressed_finding_ids: Optional[Set[str]] = None,
+) -> bool:
     threshold = _FAIL_ON_THRESHOLDS[fail_on]
     if threshold is None:
         return False
-    return any(finding.severity.rank() >= threshold.rank() for finding in findings)
+    suppressed = suppressed_finding_ids or set()
+    return any(
+        finding.finding_id not in suppressed and finding.severity.rank() >= threshold.rank()
+        for finding in findings
+    )
 
 
 def build_argument_parser() -> argparse.ArgumentParser:
@@ -149,65 +159,80 @@ def build_argument_parser() -> argparse.ArgumentParser:
         help="Enable active Nmap, SQLMap, and directory checks (authorized targets only)",
     )
     parser.add_argument(
+        "--profile",
+        default=None,
+        choices=tuple(sorted(SCAN_PROFILES.keys())),
+        help="Named scan preset (quick, standard, deep, ci, api-focused)",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to a local JSON scan configuration file (cannot enable --authorized)",
+    )
+    parser.add_argument(
         "--allow-private",
         action="store_true",
+        default=None,
         help="Allow RFC1918/private IP targets for authorized internal assessments",
     )
     parser.add_argument(
         "--no-crawl",
         action="store_true",
+        default=None,
         help="Disable bounded same-origin HTML crawling (inspect landing URL only)",
     )
     parser.add_argument(
         "--max-depth",
         type=int,
-        default=2,
-        help="Maximum same-origin crawl link depth (0-5, default: 2)",
+        default=None,
+        help="Maximum same-origin crawl link depth (0-5, default from profile: 2)",
     )
     parser.add_argument(
         "--max-pages",
         type=int,
-        default=8,
-        help="Maximum same-origin pages to fetch and inspect (1-30, default: 8)",
+        default=None,
+        help="Maximum same-origin pages to fetch and inspect (1-30, default from profile: 8)",
     )
     parser.add_argument(
         "--no-js-analysis",
         action="store_true",
+        default=None,
         help="Disable static JavaScript and source-map analysis",
     )
     parser.add_argument(
         "--no-api-discovery",
         action="store_true",
+        default=None,
         help="Disable OpenAPI/Swagger specification discovery",
     )
     parser.add_argument(
         "--output-dir",
-        default=".",
+        default=None,
         help="Directory where generated reports are written (default: current directory)",
     )
     parser.add_argument(
         "--format",
         dest="report_format",
-        default="txt,json",
-        help="Comma-separated report formats: txt, json, sarif, md, or all (default: txt,json)",
+        default=None,
+        help="Comma-separated report formats: txt, json, sarif, md, or all (default from profile: txt,json)",
     )
     parser.add_argument(
         "--fail-on",
-        default="none",
+        default=None,
         choices=tuple(_FAIL_ON_THRESHOLDS.keys()),
-        help="Exit with code 2 if any finding meets or exceeds this severity (for CI gates)",
+        help="Exit with code 2 if any active finding meets or exceeds this severity (for CI gates)",
     )
     parser.add_argument(
         "--max-requests",
         type=int,
-        default=40,
-        help="Maximum built-in HTTP requests per scan (1-100, default: 40)",
+        default=None,
+        help="Maximum built-in HTTP requests per scan (1-100, default from profile: 40)",
     )
     parser.add_argument(
         "--timeout",
         type=int,
-        default=600,
-        help="Maximum scan wall-clock timeout in seconds (1-600, default: 600)",
+        default=None,
+        help="Maximum scan wall-clock timeout in seconds (1-600, default from profile: 600)",
     )
     parser.add_argument(
         "--authorization-ref",
@@ -230,13 +255,25 @@ def build_argument_parser() -> argparse.ArgumentParser:
         help="Write a sanitized baseline JSON snapshot (no raw evidence/secrets) to this path",
     )
     parser.add_argument(
+        "--triage-file",
+        default=None,
+        help="Path to a local JSON finding triage/risk-acceptance ledger (with optional expiry dates)",
+    )
+    parser.add_argument(
+        "--history-dir",
+        default=None,
+        help="Directory to persist sanitized per-target scan history and lifecycle trends",
+    )
+    parser.add_argument(
         "--fail-on-regression",
         action="store_true",
+        default=None,
         help="Exit with code 2 if new or severity-escalated findings appear relative to --baseline",
     )
     parser.add_argument(
         "--no-banner",
         action="store_true",
+        default=None,
         help="Suppress the startup ASCII banner (useful for CI logs)",
     )
     return parser
@@ -246,7 +283,62 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_argument_parser()
     args = parser.parse_args(argv)
 
-    if not args.no_banner:
+    try:
+        config_data = load_scan_config(args.config) if args.config else {}
+        cli_overrides: Dict[str, object] = {}
+        if args.profile is not None:
+            cli_overrides["profile"] = args.profile
+        if args.allow_private:
+            cli_overrides["allow_private"] = True
+        if args.active:
+            cli_overrides["active"] = True
+        if args.no_crawl:
+            cli_overrides["enable_crawl"] = False
+        if args.max_depth is not None:
+            cli_overrides["max_depth"] = args.max_depth
+        if args.max_pages is not None:
+            cli_overrides["max_pages"] = args.max_pages
+        if args.no_js_analysis:
+            cli_overrides["enable_js_analysis"] = False
+        if args.no_api_discovery:
+            cli_overrides["enable_api_discovery"] = False
+        if args.output_dir is not None:
+            cli_overrides["output_dir"] = args.output_dir
+        if args.report_format is not None:
+            cli_overrides["report_formats"] = parse_report_formats(args.report_format)
+        if args.fail_on is not None:
+            cli_overrides["fail_on"] = args.fail_on
+        if args.max_requests is not None:
+            cli_overrides["max_requests"] = args.max_requests
+        if args.timeout is not None:
+            cli_overrides["timeout"] = args.timeout
+        if args.authorization_ref is not None:
+            cli_overrides["authorization_ref"] = args.authorization_ref
+        if args.assessor is not None:
+            cli_overrides["assessor"] = args.assessor
+        if args.baseline is not None:
+            cli_overrides["baseline"] = args.baseline
+        if args.save_baseline is not None:
+            cli_overrides["save_baseline"] = args.save_baseline
+        if args.triage_file is not None:
+            cli_overrides["triage_file"] = args.triage_file
+        if args.history_dir is not None:
+            cli_overrides["history_dir"] = args.history_dir
+        if args.fail_on_regression:
+            cli_overrides["fail_on_regression"] = True
+        if args.no_banner:
+            cli_overrides["no_banner"] = True
+
+        settings = resolve_effective_settings(
+            profile_name=args.profile,
+            config_data=config_data,
+            cli_overrides=cli_overrides,
+        )
+    except ValueError as e:
+        print(f"Error: {e}")
+        return 1
+
+    if not settings["no_banner"]:
         display_startup_banner()
 
     url = args.url
@@ -262,16 +354,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         url = normalize_url(url)
-        formats = parse_report_formats(args.report_format)
-        if not (0 <= args.max_depth <= 5):
-            raise ValueError("--max-depth must be an integer between 0 and 5.")
-        if not (1 <= args.max_pages <= 30):
-            raise ValueError("--max-pages must be an integer between 1 and 30.")
-        if not (1 <= args.max_requests <= 100):
-            raise ValueError("--max-requests must be an integer between 1 and 100.")
-        if not (1 <= args.timeout <= 600):
-            raise ValueError("--timeout must be an integer between 1 and 600.")
-        if args.fail_on_regression and not args.baseline:
+        formats = tuple(settings["report_formats"])
+        if settings["fail_on_regression"] and not settings["baseline"]:
             raise ValueError("--fail-on-regression requires --baseline PATH.")
     except ValueError as e:
         print(f"Error: {e}")
@@ -280,16 +364,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     report_url = urlparse(url)._replace(query="", fragment="").geturl()
     crawl_summary = (
         "disabled (--no-crawl)"
-        if args.no_crawl
-        else f"enabled (max_depth={args.max_depth}, max_pages={args.max_pages})"
+        if not settings["enable_crawl"]
+        else f"enabled (max_depth={settings['max_depth']}, max_pages={settings['max_pages']})"
     )
     print(f"\nStarting scan for: {report_url}")
     print(
-        f"Configuration: crawl={crawl_summary}, "
-        f"js_analysis={'disabled' if args.no_js_analysis else 'enabled'}, "
-        f"api_discovery={'disabled' if args.no_api_discovery else 'enabled'}, "
-        f"active={'enabled' if args.active else 'disabled'}, "
-        f"max_requests={args.max_requests}, timeout={args.timeout}s\n"
+        f"Configuration: profile={settings['profile']}, crawl={crawl_summary}, "
+        f"js_analysis={'enabled' if settings['enable_js_analysis'] else 'disabled'}, "
+        f"api_discovery={'enabled' if settings['enable_api_discovery'] else 'disabled'}, "
+        f"active={'enabled' if settings['active'] else 'disabled'}, "
+        f"max_requests={settings['max_requests']}, timeout={settings['timeout']}s\n"
     )
 
     try:
@@ -298,21 +382,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         scanner = VulnScanner(
             url,
             authorized=args.authorized,
-            allow_private=args.allow_private,
-            active=args.active,
-            output_dir=args.output_dir,
+            allow_private=bool(settings["allow_private"]),
+            active=bool(settings["active"]),
+            output_dir=str(settings["output_dir"]),
             report_formats=formats,
-            max_requests=args.max_requests,
-            max_scan_seconds=args.timeout,
-            authorization_ref=args.authorization_ref,
-            assessor=args.assessor,
-            enable_crawl=not args.no_crawl,
-            crawl_max_depth=args.max_depth,
-            crawl_max_pages=args.max_pages,
-            enable_js_analysis=not args.no_js_analysis,
-            enable_api_discovery=not args.no_api_discovery,
-            baseline_path=args.baseline,
-            save_baseline_path=args.save_baseline,
+            max_requests=int(settings["max_requests"]),
+            max_scan_seconds=int(settings["timeout"]),
+            authorization_ref=settings["authorization_ref"],
+            assessor=settings["assessor"],
+            enable_crawl=bool(settings["enable_crawl"]),
+            crawl_max_depth=int(settings["max_depth"]),
+            crawl_max_pages=int(settings["max_pages"]),
+            enable_js_analysis=bool(settings["enable_js_analysis"]),
+            max_js_files=int(settings["max_js_files"]),
+            enable_api_discovery=bool(settings["enable_api_discovery"]),
+            max_api_specs=int(settings["max_api_specs"]),
+            baseline_path=settings["baseline"],
+            save_baseline_path=settings["save_baseline"],
+            profile=str(settings["profile"]),
+            triage_file=settings["triage_file"],
+            history_dir=settings["history_dir"],
         )
         scanner.execute_full_scan()
     except KeyboardInterrupt:
@@ -326,21 +415,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"An error occurred: {e}")
         return 1
 
-    if exceeds_fail_threshold(scanner.structured_findings, args.fail_on):
+    lifecycle_summary = getattr(scanner, "lifecycle_summary", None) or {}
+    suppressed_ids = set(lifecycle_summary.get("accepted_risk_ids") or ())
+
+    if exceeds_fail_threshold(
+        scanner.structured_findings,
+        str(settings["fail_on"]),
+        suppressed_finding_ids=suppressed_ids,
+    ):
         print(
-            f"Policy threshold triggered (--fail-on={args.fail_on}): "
-            f"one or more findings met or exceeded {args.fail_on}.",
+            f"Policy threshold triggered (--fail-on={settings['fail_on']}): "
+            f"one or more active findings met or exceeded {settings['fail_on']}.",
             file=sys.stderr,
         )
         return 2
-    if args.fail_on_regression and scanner.baseline_diff and scanner.baseline_diff.get("has_regressions"):
-        counts = scanner.baseline_diff.get("counts") or {}
-        print(
-            f"Baseline regression detected (--fail-on-regression): "
-            f"new={counts.get('new', 0)}, escalated={counts.get('escalated', 0)}.",
-            file=sys.stderr,
-        )
-        return 2
+    baseline_diff = getattr(scanner, "baseline_diff", None)
+    if settings["fail_on_regression"] and baseline_diff and baseline_diff.get("has_regressions"):
+        active_new = [
+            item
+            for item in (baseline_diff.get("new_findings") or [])
+            if item.get("finding_id") not in suppressed_ids
+        ]
+        active_escalated = [
+            item
+            for item in (baseline_diff.get("severity_changed") or [])
+            if item.get("direction") == "escalated" and item.get("finding_id") not in suppressed_ids
+        ]
+        if active_new or active_escalated:
+            print(
+                f"Baseline regression detected (--fail-on-regression): "
+                f"new={len(active_new)}, escalated={len(active_escalated)}.",
+                file=sys.stderr,
+            )
+            return 2
     return 0
 
 

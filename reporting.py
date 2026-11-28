@@ -7,7 +7,7 @@ from findings import Confidence, Finding, FindingCategory, Severity, ValidationS
 from owasp import classify_finding_owasp
 
 SCANNER_NAME = "Pentestee"
-SCANNER_VERSION = "2.2.0"
+SCANNER_VERSION = "2.3.0"
 SARIF_SCHEMA_URI = (
     "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/"
     "sarif-2.1/schema/sarif-schema-2.1.0.json"
@@ -86,6 +86,10 @@ def build_scan_summary(
     correlation: Optional[Dict[str, Any]] = None,
     owasp_coverage: Optional[Dict[str, Any]] = None,
     baseline_diff: Optional[Dict[str, Any]] = None,
+    profile: Optional[str] = None,
+    lifecycle: Optional[Dict[str, Any]] = None,
+    app_intelligence: Optional[Dict[str, Any]] = None,
+    history: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build an aggregate summary dictionary suitable for JSON, Markdown, and TXT reports."""
     severity_counts = {severity.value: 0 for severity in reversed(list(Severity))}
@@ -127,6 +131,7 @@ def build_scan_summary(
         "aborted_reason": aborted_reason,
         "authorization_ref": authorization_ref,
         "assessor": assessor,
+        "profile": profile or "standard",
         "checks": dict(check_statuses or {}),
         "coverage": merged_coverage,
         "scan_limitations": list(scan_limitations or []),
@@ -137,6 +142,12 @@ def build_scan_summary(
         result["owasp_coverage"] = owasp_coverage
     if baseline_diff is not None:
         result["baseline_diff"] = baseline_diff
+    if lifecycle is not None:
+        result["lifecycle"] = lifecycle
+    if app_intelligence is not None:
+        result["app_intelligence"] = app_intelligence
+    if history is not None:
+        result["history"] = history
     return result
 
 
@@ -223,8 +234,70 @@ def format_txt_footer(
         lines.append(f"Check Statuses: {checks_text}")
     if summary.get("aborted_reason"):
         lines.append(f"Scan Aborted Early: {summary['aborted_reason']}")
+    if summary.get("profile"):
+        lines.append(f"Scan Profile: {summary['profile']}")
     if summary.get("scan_limitations"):
         lines.append("Scan Limitations: " + "; ".join(summary["scan_limitations"]))
+
+    lifecycle = summary.get("lifecycle")
+    if lifecycle:
+        lcounts = lifecycle.get("status_counts") or {}
+        lines.extend(
+            [
+                "",
+                "=" * 60,
+                "FINDING LIFECYCLE & TRIAGE SUMMARY:",
+                "=" * 60,
+                (
+                    f"Active={lifecycle.get('active_finding_count', 0)}, "
+                    f"Detected={lcounts.get('detected', 0)}, "
+                    f"NeedsReview={lcounts.get('needs_review', 0)}, "
+                    f"Validated={lcounts.get('validated', 0)}, "
+                    f"AcceptedRisk={lcounts.get('accepted_risk', 0)}, "
+                    f"Reopened={lcounts.get('reopened', 0)}, "
+                    f"Resolved={lcounts.get('resolved', 0)}"
+                ),
+            ]
+        )
+        if lifecycle.get("expired_acceptances"):
+            lines.append(
+                f"Warning: {len(lifecycle['expired_acceptances'])} risk acceptance(s) have expired and were reopened!"
+            )
+
+    history = summary.get("history")
+    if history:
+        lines.append(
+            f"Scan History: runs={history.get('total_runs', 0)}, "
+            f"trend={history.get('trend', 'unknown')}, "
+            f"delta_findings={history.get('delta_total_findings', 0):+d}"
+        )
+
+    app_intel = summary.get("app_intelligence")
+    if app_intel:
+        techs = app_intel.get("technologies") or []
+        tp = app_intel.get("third_party_inventory") or {}
+        lines.extend(["", "=" * 60, "APPLICATION & DEPENDENCY INTELLIGENCE:", "=" * 60])
+        if techs:
+            tech_labels = [
+                f"{t['name']}" + (f"/{t['version']}" if t.get("version") else "") + f" ({t['category']})"
+                for t in techs[:15]
+            ]
+            lines.append("Observed Technologies (passive): " + ", ".join(tech_labels))
+        else:
+            lines.append("Observed Technologies (passive): none fingerprinted")
+        sri_cov = tp.get("sri_coverage_percent")
+        sri_text = f"{sri_cov:.1f}%" if isinstance(sri_cov, (int, float)) else "n/a"
+        lines.append(
+            f"Third-Party Origins: {tp.get('external_origin_count', 0)} external origin(s); "
+            f"SRI Coverage: {tp.get('sri_protected_assets', 0)}/{tp.get('sri_external_assets', 0)} ({sri_text})"
+        )
+        rl_hdrs = app_intel.get("rate_limit_headers_observed") or []
+        lines.append(
+            "Rate-Limit Headers Observed: " + (", ".join(rl_hdrs) if rl_hdrs else "none observed")
+        )
+        if app_intel.get("header_inconsistencies"):
+            hdr_names = [item["header"] for item in app_intel["header_inconsistencies"]]
+            lines.append("Inconsistent Security Headers Across Pages: " + ", ".join(hdr_names))
 
     baseline_diff = summary.get("baseline_diff")
     if baseline_diff:
@@ -322,10 +395,18 @@ def build_json_report(
 ) -> Dict[str, Any]:
     """Build the JSON report payload while preserving legacy keys."""
     ordered = sort_findings(structured_findings)
+    finding_states = ((summary.get("lifecycle") or {}).get("finding_states") or {})
     serialized_findings: List[Dict[str, Any]] = []
     for finding in ordered:
         entry = finding.to_dict()
         entry["owasp_tags"] = list(classify_finding_owasp(finding))
+        state = finding_states.get(finding.finding_id)
+        if state:
+            entry["lifecycle_status"] = state.get("status")
+            entry["first_seen"] = state.get("first_seen")
+            entry["run_count"] = state.get("run_count")
+            if state.get("suppression"):
+                entry["suppression"] = state["suppression"]
         serialized_findings.append(entry)
 
     return {
@@ -387,39 +468,57 @@ def build_sarif_report(
             rules_by_id[rule_id] = rule_entry
 
         uri = finding.affected_url or target
-        results.append(
-            {
-                "ruleId": rule_id,
-                "ruleIndex": rule_indices[rule_id],
-                "level": _sarif_level(finding.severity),
-                "message": {
-                    "text": f"{finding.title}: {finding.observed_behavior}",
-                },
-                "locations": [
-                    {
-                        "physicalLocation": {
-                            "artifactLocation": {"uri": uri},
-                        }
+        finding_states = ((summary.get("lifecycle") or {}).get("finding_states") or {})
+        state = finding_states.get(finding.finding_id) or {}
+        result_props: Dict[str, Any] = {
+            "finding_id": finding.finding_id,
+            "severity": finding.severity.value,
+            "confidence": finding.confidence.value,
+            "validation_status": finding.validation_status.value,
+            "cwe": finding.cwe,
+            "owasp": list(owasp_tags),
+            "http_method": finding.http_method,
+            "evidence": dict(finding.evidence),
+            "expected_behavior": finding.expected_behavior,
+            "potential_impact": finding.potential_impact,
+            "remediation": finding.remediation,
+        }
+        if state.get("status"):
+            result_props["lifecycle_status"] = state["status"]
+        sarif_result: Dict[str, Any] = {
+            "ruleId": rule_id,
+            "ruleIndex": rule_indices[rule_id],
+            "level": _sarif_level(finding.severity),
+            "message": {
+                "text": f"{finding.title}: {finding.observed_behavior}",
+            },
+            "locations": [
+                {
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": uri},
                     }
-                ],
-                "partialFingerprints": {
-                    "findingId": finding.finding_id,
-                },
-                "properties": {
-                    "finding_id": finding.finding_id,
-                    "severity": finding.severity.value,
-                    "confidence": finding.confidence.value,
-                    "validation_status": finding.validation_status.value,
-                    "cwe": finding.cwe,
-                    "owasp": list(owasp_tags),
-                    "http_method": finding.http_method,
-                    "evidence": dict(finding.evidence),
-                    "expected_behavior": finding.expected_behavior,
-                    "potential_impact": finding.potential_impact,
-                    "remediation": finding.remediation,
-                },
-            }
-        )
+                }
+            ],
+            "partialFingerprints": {
+                "findingId": finding.finding_id,
+            },
+            "properties": result_props,
+        }
+        if state.get("status") == "accepted_risk" and state.get("suppression"):
+            supp = state["suppression"]
+            justification = supp.get("reason") or "Accepted risk via triage ledger"
+            if supp.get("approved_by"):
+                justification += f" (approved by {supp['approved_by']})"
+            if supp.get("expires_at"):
+                justification += f" [expires {supp['expires_at']}]"
+            sarif_result["suppressions"] = [
+                {
+                    "kind": "external",
+                    "status": "accepted",
+                    "justification": justification[:500],
+                }
+            ]
+        results.append(sarif_result)
 
     return {
         "$schema": SARIF_SCHEMA_URI,
@@ -471,6 +570,8 @@ def build_markdown_report(
         f"- **HTTP Requests:** `{summary['http_requests']}`",
         f"- **Validated IPs:** `{', '.join(summary['resolved_addresses']) or 'none'}`",
     ]
+    if summary.get("profile"):
+        lines.append(f"- **Scan Profile:** `{summary['profile']}`")
     if summary.get("duration_seconds") is not None:
         lines.append(f"- **Duration:** `{summary['duration_seconds']:.2f}s`")
     if summary.get("authorization_ref"):
@@ -516,6 +617,77 @@ def build_markdown_report(
 
     if cov.get("crawl_limits_reached"):
         lines.extend(["", "**Crawl & Analysis Limits Reached:** " + ", ".join(cov["crawl_limits_reached"])])
+
+    lifecycle = summary.get("lifecycle")
+    if lifecycle:
+        lcounts = lifecycle.get("status_counts") or {}
+        lines.extend(
+            [
+                "",
+                "## Finding Lifecycle & Triage Status",
+                "",
+                "| Active | Detected | Needs Review | Validated | Accepted Risk | Reopened | Resolved |",
+                "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                (
+                    f"| {lifecycle.get('active_finding_count', 0)} | {lcounts.get('detected', 0)} | "
+                    f"{lcounts.get('needs_review', 0)} | {lcounts.get('validated', 0)} | "
+                    f"{lcounts.get('accepted_risk', 0)} | {lcounts.get('reopened', 0)} | "
+                    f"{lcounts.get('resolved', 0)} |"
+                ),
+            ]
+        )
+        if lifecycle.get("expired_acceptances"):
+            lines.append(
+                f"\n> **Warning:** `{len(lifecycle['expired_acceptances'])}` risk acceptance(s) expired and were automatically reopened."
+            )
+
+    history = summary.get("history")
+    if history:
+        lines.extend(
+            [
+                "",
+                "## Scan History & Trend",
+                "",
+                f"- **Recorded Runs:** `{history.get('total_runs', 0)}` | "
+                f"**Trend:** `{history.get('trend', 'unknown')}` | "
+                f"**Delta vs Prior Run:** `{history.get('delta_total_findings', 0):+d}`",
+            ]
+        )
+
+    app_intel = summary.get("app_intelligence")
+    if app_intel:
+        lines.extend(["", "## Application & Third-Party Intelligence (Passive)", ""])
+        techs = app_intel.get("technologies") or []
+        if techs:
+            lines.extend(["| Technology | Category | Version | Confidence | Evidence |", "| --- | --- | --- | --- | --- |"])
+            for tech in techs[:15]:
+                lines.append(
+                    f"| {_md_cell(tech['name'])} | `{_md_cell(tech['category'])}` | "
+                    f"`{_md_cell(tech.get('version') or '-')}` | {_md_cell(tech['confidence'])} | "
+                    f"`{_md_cell(', '.join(tech.get('evidence') or []))}` |"
+                )
+        else:
+            lines.append("- No server/framework technologies were fingerprinted from passive responses.")
+
+        tp = app_intel.get("third_party_inventory") or {}
+        sri_cov = tp.get("sri_coverage_percent")
+        sri_text = f"{sri_cov:.1f}%" if isinstance(sri_cov, (int, float)) else "n/a"
+        lines.append(
+            f"\n- **Third-Party External Origins:** `{tp.get('external_origin_count', 0)}` | "
+            f"**SRI Coverage:** `{tp.get('sri_protected_assets', 0)}/{tp.get('sri_external_assets', 0)}` (`{sri_text}`)"
+        )
+        rl_hdrs = app_intel.get("rate_limit_headers_observed") or []
+        lines.append(
+            "- **Rate-Limit Headers Observed:** "
+            + (", ".join(f"`{_md_cell(h)}`" for h in rl_hdrs) if rl_hdrs else "`none observed`")
+        )
+        if tp.get("origins"):
+            lines.extend(["", "| External Origin | Resource Types | Assets | SRI Protected | SRI Missing |", "| --- | --- | ---: | ---: | ---: |"])
+            for origin in tp["origins"][:15]:
+                lines.append(
+                    f"| `{_md_cell(origin['origin'])}` | `{_md_cell(', '.join(origin['resource_types']))}` | "
+                    f"{origin['asset_count']} | {origin['sri_protected_count']} | {origin['sri_missing_count']} |"
+                )
 
     baseline_diff = summary.get("baseline_diff")
     if baseline_diff:

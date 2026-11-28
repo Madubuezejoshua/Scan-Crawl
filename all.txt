@@ -588,3 +588,187 @@ OASIS SARIF 2.1.0 schema probes before modifying any production code.
     binary installed in local sandbox; mocked/subprocess tests pass).
   - No authenticated scanning, form submission, exploit generation, or headless
     browser rendering by design.
+
+================================================================================
+NEON — TASK 2: DEEP ENGINEERING REVIEW AND SYSTEM UPGRADES (v2.3.0)
+================================================================================
+Date: 2026-11-28
+Branch: neon/development (based on Task 1 commit 66805c18e928d6d89fcce66a9f65702baead8e6c)
+Repository: Madubuezejoshua/Scan-Crawl (private; main untouched at 13a0e9b7b405f92665d3085b5378271ccea88873)
+
+--------------------------------------------------------------------------------
+1. HIDDEN WEAKNESSES & LOOSE ENDS DISCOVERED AND FIXED
+--------------------------------------------------------------------------------
+A full, line-by-line re-audit of every source module uncovered 12 genuine logic
+bugs, false negatives, false positives, and architectural inconsistencies that
+survived prior rounds:
+
+1. [HIGH] Unhandled malformed redirect `Location` crash (scanner.py):
+   - `analyze_headers()` and `analyze_response_metadata()` called
+     `urllib.parse.urljoin()` directly on server-supplied `Location` headers
+     without catching `ValueError` (e.g., malformed IPv6 literal `http://[::1`),
+     which crashed the check instead of safely stopping redirect inspection.
+   - Fix: Added centralized `_safe_urljoin()` returning `None` on `ValueError`
+     and reporting the unfollowed redirect cleanly.
+2. [HIGH] Cookie `__Host-` prefix false negative & redirect-hop masking (scanner.py):
+   - Inspecting only `response.cookies` (`RequestsCookieJar`) masked missing
+     explicit `Path=/` on `__Host-` cookies served from root URLs (because
+     `http.cookiejar` defaults `cookie.path = "/"`), and deduplicating cookies
+     across redirect hops by name/domain/path could skip insecure cookies set on
+     later hops.
+   - Fix: Added `_parse_set_cookie_header()` and `_extract_hop_cookies()` to
+     parse raw `Set-Cookie` headers per redirect hop (preserving explicit
+     `path_specified` state) with fallback to `RequestsCookieJar` for mocked
+     responses.
+3. [MEDIUM] Multi-header CSP parsing, Report-Only context, and HSTS preload (scanner.py):
+   - Splitting comma-joined `Content-Security-Policy` headers only on `;` merged
+     multiple policies and missed unsafe directives in secondary policies.
+     Additionally, `Content-Security-Policy-Report-Only` was not surfaced when
+     enforcing CSP was absent, and HSTS `preload` prerequisites (`includeSubDomains`
+     and `max-age >= 31536000`) were not verified.
+   - Fix: Added `_parse_csp_policies()` to parse comma-separated policies
+     independently, surfaced Report-Only evidence when enforcing CSP is absent,
+     and added HSTS `preload` prerequisite validation.
+4. [MEDIUM] Stranded HTTP request budget after CORS completion (scanner.py):
+   - `_reserved_downstream_requests()` unconditionally reserved `cors_reserve = 3`
+     during `javascript` and `api_discovery`, even though `analyze_cors()` had
+     already executed earlier in the scan pipeline — needlessly starving API/JS
+     checks under tight `--max-requests` budgets.
+   - Fix: Set `cors_reserve = 0 if self.check_statuses.get("cors") else 3`.
+5. [MEDIUM] IPv4-mapped IPv6 canonicalization inconsistency (scanner.py, crawler.py):
+   - `PinnedAddressAdapter.set_pinned_address()` and `crawler.py` still used
+     `ip.compressed`, which diverges across Python 3.10–3.14 for `::ffff:x.x.x.x`.
+   - Fix: Switched both to `canonical_ip_text()` from `scope.py`.
+6. [MEDIUM] Standalone `analyze_tls()` failure & CA bundle alignment (scanner.py):
+   - Calling `analyze_tls()` standalone (without prior `validate_target()`)
+     raised `ScopeViolation` due to empty `resolved_addresses`, and ignored
+     `requests.certs.where()` when `certifi` / system CA paths differed.
+   - Fix: Populated `resolved_addresses` via `validate_target()` if empty and
+     loaded verified CA bundles using `requests.certs.where()` fallback while
+     strictly preserving `ssl.CERT_REQUIRED` and `check_hostname = True`.
+7. [MEDIUM] CORS cache-poisoning (`Vary: Origin`) & prefix-bypass gap (scanner.py):
+   - `analyze_cors()` captured `Vary` in evidence without checking for missing
+     `Vary: Origin` on dynamically reflected origins (CWE-346), and did not test
+     subdomain prefix matching (`https://{domain}.scanner-invalid.example`).
+   - Fix: Added missing `Vary: Origin` detection on dynamic reflection and a
+     conditional safe prefix-bypass probe run only when initial probes do not
+     already expose wildcard or arbitrary origin reflection.
+8. [MEDIUM] Passive CSRF heuristic gap between `owasp.py`/`correlation.py` and `scanner.py`:
+   - `owasp.py` and `correlation.py` referenced passive CSRF form heuristics,
+     yet `analyze_forms()` did not actually inspect `POST` forms for hidden CSRF
+     token fields.
+   - Fix: Added `hidden_input_names` capture in `crawler.py` (`DiscoveredForm`)
+     and passive same-origin `POST` CSRF token review hints (`Informational` /
+     `needs_review`, CWE-352) in `scanner.py` without ever submitting forms.
+9. [MEDIUM] OWASP matrix status key typo & truncated-status mismatch (owasp.py):
+   - `_ran()` checked exact `== "completed"` (missing `"completed (truncated)"`)
+     and looked up `"js_analysis"` instead of the scanner's actual `"javascript"`
+     check key, misreporting JS coverage.
+   - Fix: Updated `_ran()` to accept `"completed*"` statuses, fixed `"javascript"`,
+     and added `OWASP-API4:2023` passive rate-limit header visibility mapping.
+10. [MEDIUM] Baseline fallback signature collision bug (baseline.py):
+    - `base_by_sig` overwrote earlier baseline entries sharing
+      `(category, title, affected_url, http_method)` and could double-match
+      already-matched baseline IDs.
+    - Fix: Implemented deterministic two-pass matching (exact `finding_id` first,
+      then ordered per-signature lists skipping already-matched baseline IDs).
+11. [LOW] Crawler normalization & content-deduplication edge cases (crawler.py):
+    - Failed to collapse dot-segments (`/a/b/../c`), did not lowercase resource
+      hostnames, omitted redirected `final_url` from `pages_discovered`, and
+      deduplicated body hashes without HTTP status code.
+    - Fix: Added `_normalize_url_path()`, lowercased resource hosts, recorded
+      redirected `final_url`, and keyed body hashes by `(status_code, body_hash)`.
+12. [LOW] OpenAPI IPv6 internal server detection & candidate dedup (api_discovery.py):
+    - `_INTERNAL_SERVER_RE` missed IPv6 loopback/ULA/link-local (`[::1]`,
+      `fc00::/7`, `fe80::/10`), and candidate spec paths were not normalized for
+      dot-segments/fragments before deduplication.
+    - Fix: Extended `_INTERNAL_SERVER_RE` for IPv6 non-public addresses and
+      normalized candidate spec URLs before deduplication.
+
+--------------------------------------------------------------------------------
+2. NEXT-LEVEL ORGANIZATIONAL CAPABILITIES IMPLEMENTED (v2.3.0)
+--------------------------------------------------------------------------------
+1. Scan Profiles & Local JSON Configuration (`profiles.py`, `start.py`):
+   - Added 5 reusable profiles: `standard`, `quick`, `deep`, `ci`, `api-focused`.
+   - Added `load_scan_config()` (256 KiB cap, strict schema validation rejecting
+     unknown keys, strictly forbidding `authorized` in config files so explicit
+     CLI `--authorized` consent cannot be bypassed via static files).
+   - Enforced deterministic precedence (`CLI > config > profile > defaults`)
+     under all existing hard safety ceilings.
+2. Finding Lifecycle, Risk Acceptance & Sanitized Scan History (`lifecycle.py`, `scanner.py`, `start.py`, `reporting.py`):
+   - Implemented lifecycle states (`detected`, `needs_review`, `validated`,
+     `accepted_risk`, `resolved`, `reopened`) driven by `--triage-file` and
+     optional `--history-dir`.
+   - `accepted_risk` entries require a non-empty justification `reason` and
+     support ISO-8601 `expires_at`; expired acceptances automatically transition
+     to `reopened` and re-engage CI gates.
+   - CI gates (`--fail-on`, `--fail-on-regression`) exclude active, unexpired
+     `accepted_risk` findings while continuing to fail on active/reopened items.
+   - SARIF 2.1.0 outputs emit native OASIS `suppressions` (`kind: "external"`,
+     `status: "accepted"`, justification) for active risk acceptances.
+   - Local per-target scan history (`--history-dir`) records bounded (50-run)
+     sanitized snapshots (finding IDs, severity, title, counts — zero raw
+     evidence or credentials) to detect resolved and reopened regressions across
+     scans.
+3. Zero-Extra-Request Passive Application & Operational Intelligence (`app_intelligence.py`, `scanner.py`, `reporting.py`):
+   - Reuses already-fetched landing and crawled responses (zero extra HTTP
+     requests) to deliver:
+     - Technology, server, framework, and CMS fingerprinting (headers, cookie
+       prefixes, `<meta name="generator">`, HTML structural markers).
+     - Third-party external origin inventory and Subresource Integrity (SRI)
+       coverage summary.
+     - Cross-page security header drift detection (flagging inconsistent CSP,
+       HSTS, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, and
+       Permissions-Policy across crawled pages).
+     - Stateful/cookie-bearing HTML page `Cache-Control: no-store` audit.
+     - Passive HTTP `RateLimit-*` / `X-RateLimit-*` / `Retry-After` visibility
+       check paired with discovered API surfaces (OWASP API4:2023,
+       `Informational` / `needs_review`).
+
+--------------------------------------------------------------------------------
+3. EVALUATED & INTENTIONALLY DEFERRED / REJECTED IDEAS
+--------------------------------------------------------------------------------
+- Automated login / authenticated session crawling: Deferred — handling real
+  credentials, MFA, CSRF state changes, and logout traps introduces high
+  blast-radius and secret-handling risks beyond an authorized first-pass scanner.
+- Active API endpoint fuzzing / BOLA exploitation / credential validation:
+  Rejected — violates the non-destructive, strictly authorized passive-default
+  security contract.
+- Headless browser (Playwright/Selenium) SPA execution: Deferred again — keeps
+  the tool lightweight (`requests` + `beautifulsoup4` only), preserves strict
+  socket-level IP pinning, and avoids executing untrusted JavaScript.
+- Splitting `scanner.py` into a `checks/` subpackage: Deferred to the next
+  milestone to preserve backward compatibility with all existing unit test
+  imports and patches while isolating all new Task 2 logic into clean, focused
+  modules (`profiles.py`, `lifecycle.py`, `app_intelligence.py`).
+
+--------------------------------------------------------------------------------
+4. FILES ADDED / MODIFIED & VERIFICATION EVIDENCE
+--------------------------------------------------------------------------------
+- New Modules:
+  - `profiles.py` (profiles & local JSON config loader/resolver)
+  - `lifecycle.py` (finding lifecycle state machine, triage ledger, scan history)
+  - `app_intelligence.py` (zero-extra-request passive app/operational intelligence)
+  - `test_neon_task2_upgrades.py` (14 comprehensive regression & end-to-end tests)
+- Modified Modules:
+  - `scanner.py`, `start.py`, `reporting.py`, `crawler.py`, `api_discovery.py`,
+    `baseline.py`, `owasp.py`, `README.md`, `all.txt`
+- Local Verification (Debian/Ubuntu Linux):
+  - `py_compile` across all 15 source modules + 9 test modules: PASSED.
+  - `bash -n install.sh`: PASSED.
+  - `start.py --help`: PASSED (all new CLI flags verified).
+  - Python 3.11.2 full `unittest` discovery (9 test modules): Ran 134 tests -> OK (skipped=2 Windows-only Job Object tests).
+  - Python 3.10 full `unittest` discovery (9 test modules): Ran 134 tests -> OK (skipped=2 Windows-only Job Object tests).
+  - Official OASIS SARIF 2.1.0 JSON schema validation (`jsonschema` against
+    `oasis-tcs/sarif-spec` `sarif-schema-2.1.0.json`, including native
+    `suppressions` on an active `accepted_risk` finding): PASSED.
+- Remaining Limitations / Recommended Next Steps:
+  - `.github/workflows/ci.yml` was intentionally left untouched (PAT lacks
+    `workflow` scope); the repository owner should add `profiles.py`,
+    `lifecycle.py`, `app_intelligence.py`, `owasp.py`, `correlation.py`,
+    `baseline.py`, `test_neon_security_and_features.py`, and
+    `test_neon_task2_upgrades.py` to the CI workflow so GitHub Actions runs all
+    134 tests across Ubuntu & Windows (Python 3.10–3.14).
+  - Refactoring `scanner.py` (~4,300 lines) into a `checks/` subpackage remains
+    the highest-leverage maintainability refactor for the next phase.
+

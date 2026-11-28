@@ -82,6 +82,10 @@ def classify_finding_owasp(finding: Finding) -> Tuple[str, ...]:
             tags.append("OWASP-A02:2021")
         if "csrf" in title_l or "clickjacking" in title_l or "frame" in title_l:
             tags.append("OWASP-A01:2021")
+        if "rate-limit" in title_l or "rate limit" in title_l:
+            tags.append("OWASP-API4:2023")
+        if "cache-control" in title_l or "inconsistently" in title_l:
+            tags.append("OWASP-API8:2023")
 
     if cwe in ("CWE-89", "CWE-79"):
         if "OWASP-A03:2021" not in tags:
@@ -110,7 +114,7 @@ def build_owasp_coverage_matrix(
             finding_counts_by_tag[tag] = finding_counts_by_tag.get(tag, 0) + 1
 
     def _ran(check_name: str) -> bool:
-        return check_statuses.get(check_name) == "completed"
+        return str(check_statuses.get(check_name) or "").startswith("completed")
 
     entries: List[OWASPCoverageEntry] = [
         # OWASP Top 10 (2021)
@@ -248,17 +252,28 @@ def build_owasp_coverage_matrix(
         ),
         OWASPCoverageEntry(
             standard="OWASP API Security (2023)",
+            code="OWASP-API4:2023",
+            name="Unrestricted Resource Consumption",
+            status="partial",
+            automated_checks=("analyze_app_intelligence", "discover_apis"),
+            notes=(
+                "Passively notes whether standard RateLimit/X-RateLimit/Retry-After headers appear on inspected responses. "
+                "Does NOT perform load testing, brute-force, or active DoS verification."
+            ),
+        ),
+        OWASPCoverageEntry(
+            standard="OWASP API Security (2023)",
             code="OWASP-API8:2023",
             name="Security Misconfiguration",
             status="implemented",
-            automated_checks=("analyze_cors", "analyze_headers", "discover_apis"),
-            notes="Audits CORS, HTTP methods (OPTIONS), TLS/cleartext servers in OpenAPI specs, and security headers.",
+            automated_checks=("analyze_cors", "analyze_headers", "discover_apis", "analyze_app_intelligence"),
+            notes="Audits CORS (including Vary: Origin), HTTP methods (OPTIONS), TLS/cleartext servers in OpenAPI specs, header consistency, and security headers.",
         ),
         OWASPCoverageEntry(
             standard="OWASP API Security (2023)",
             code="OWASP-API9:2023",
             name="Improper Inventory Management",
-            status="implemented" if _ran("api_discovery") or _ran("js_analysis") else "partial",
+            status="implemented" if _ran("api_discovery") or _ran("javascript") else "partial",
             automated_checks=("discover_apis", "analyze_javascript", "analyze_discovery_files"),
             notes=(
                 "Discovers exposed OpenAPI/Swagger documents, internal server URLs in specs, multiple API versions, "

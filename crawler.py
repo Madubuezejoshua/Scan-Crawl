@@ -2,13 +2,14 @@ from collections import deque
 from dataclasses import dataclass, field
 import hashlib
 import ipaddress
+import posixpath
 import re
 from typing import Any, Callable, Deque, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup
 
-from scope import ScopePolicy, ScopeViolation
+from scope import ScopePolicy, ScopeViolation, canonical_ip_text
 
 DEFAULT_CRAWL_MAX_DEPTH = 2
 DEFAULT_CRAWL_MAX_PAGES = 8
@@ -72,6 +73,7 @@ class DiscoveredForm:
     input_names: Tuple[str, ...]
     has_password_input: bool
     has_file_input: bool
+    hidden_input_names: Tuple[str, ...] = ()
 
 
 @dataclass
@@ -88,6 +90,18 @@ class CrawlResult:
     duplicate_urls_skipped: int = 0
     duplicate_content_skipped: int = 0
     truncated_reasons: List[str] = field(default_factory=list)
+
+
+def _normalize_url_path(raw_path: str) -> str:
+    if not raw_path:
+        return "/"
+    trailing_slash = raw_path.endswith("/")
+    normalized = posixpath.normpath(raw_path)
+    if not normalized.startswith("/"):
+        normalized = "/" + normalized
+    if trailing_slash and normalized != "/" and not normalized.endswith("/"):
+        normalized += "/"
+    return normalized
 
 
 def normalize_crawl_url(
@@ -116,7 +130,7 @@ def normalize_crawl_url(
     if scheme not in ("http", "https") or not parts.hostname:
         return None, True
 
-    path = parts.path or "/"
+    path = _normalize_url_path(parts.path or "/")
     candidate = urlunsplit((scheme, parts.netloc, path, parts.query, ""))
     try:
         scope_policy.validate_url(candidate)
@@ -127,7 +141,8 @@ def normalize_crawl_url(
     norm_host = scope_policy.normalize_hostname(parts.hostname)
     try:
         ip_obj = ipaddress.ip_address(norm_host)
-        host_str = f"[{ip_obj.compressed}]" if ip_obj.version == 6 else ip_obj.compressed
+        ip_text = canonical_ip_text(ip_obj)
+        host_str = f"[{ip_text}]" if ip_obj.version == 6 else ip_text
     except ValueError:
         host_str = norm_host
     netloc = host_str if (port is None or port == default_port) else f"{host_str}:{port}"
@@ -171,7 +186,9 @@ def _extract_forms(
         method = (form.get("method") or "GET").strip().upper() or "GET"
 
         names: List[str] = []
+        hidden_names: List[str] = []
         seen_names: Set[str] = set()
+        seen_hidden: Set[str] = set()
         has_password = False
         has_file = False
         for field_tag in form.find_all(["input", "select", "textarea"]):
@@ -184,6 +201,9 @@ def _extract_forms(
             if name and name not in seen_names:
                 seen_names.add(name)
                 names.append(name[:64])
+            if input_type == "hidden" and name and name not in seen_hidden:
+                seen_hidden.add(name)
+                hidden_names.append(name[:64])
 
         forms.append(
             DiscoveredForm(
@@ -193,6 +213,7 @@ def _extract_forms(
                 input_names=tuple(names[:25]),
                 has_password_input=has_password,
                 has_file_input=has_file,
+                hidden_input_names=tuple(hidden_names[:25]),
             )
         )
     return forms
@@ -243,8 +264,8 @@ def run_bounded_crawl(
             return
         if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
             return
-        safe_netloc = parts.netloc.rsplit("@", 1)[-1]
-        norm_res = urlunsplit((parts.scheme.lower(), safe_netloc, parts.path or "/", "", ""))
+        safe_netloc = parts.netloc.rsplit("@", 1)[-1].lower()
+        norm_res = urlunsplit((parts.scheme.lower(), safe_netloc, _normalize_url_path(parts.path or "/"), "", ""))
         if len(resources_set) < max_resources:
             if norm_res not in resources_set:
                 resources_set.add(norm_res)
@@ -317,6 +338,9 @@ def run_bounded_crawl(
             current_url, getattr(response, "url", current_url) or current_url, scope_policy
         )
         if final_url and not final_out and final_url != current_url:
+            if final_url not in queued_urls:
+                queued_urls.add(final_url)
+                result.pages_discovered.append(final_url)
             if final_url in visited_urls:
                 result.duplicate_urls_skipped += 1
                 continue
@@ -326,11 +350,12 @@ def run_bounded_crawl(
         if body_bytes is None:
             body_bytes = (getattr(response, "text", "") or "").encode("utf-8", errors="replace")
         body_hash = hashlib.sha256(body_bytes).hexdigest()
-        is_duplicate_body = body_hash in seen_hashes and len(result.pages_inspected) > 0
+        body_sig = f"{getattr(response, 'status_code', 200)}:{body_hash}"
+        is_duplicate_body = body_sig in seen_hashes and len(result.pages_inspected) > 0
         if is_duplicate_body:
             result.duplicate_content_skipped += 1
             continue
-        seen_hashes.add(body_hash)
+        seen_hashes.add(body_sig)
 
         inspected_url = final_url if (final_url and not final_out) else current_url
         result.pages_inspected.append((inspected_url, response))

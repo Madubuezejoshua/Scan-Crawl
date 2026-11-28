@@ -24,6 +24,7 @@ from api_discovery import (
     DEFAULT_MAX_API_SPECS,
     run_api_discovery,
 )
+from app_intelligence import AppIntelligenceReport, analyze_application_intelligence
 from baseline import compare_with_baseline, load_baseline, save_baseline
 from correlation import correlate_findings
 from crawler import (
@@ -50,6 +51,12 @@ from js_analyzer import (
     DEFAULT_MAX_SOURCE_MAPS,
     JSAnalysisResult,
     run_js_analysis,
+)
+from lifecycle import (
+    evaluate_finding_lifecycle,
+    load_scan_history,
+    load_triage_ledger,
+    record_scan_history,
 )
 from owasp import build_owasp_coverage_matrix
 from reporting import (
@@ -230,7 +237,7 @@ class PinnedAddressAdapter(HTTPAdapter):
         return ScopePolicy.normalize_hostname(hostname)
 
     def set_pinned_address(self, address: str) -> None:
-        self.pinned_address = ipaddress.ip_address(address).compressed
+        self.pinned_address = canonical_ip_text(ipaddress.ip_address(address))
 
     def _pinned_pool(self, scheme, hostname, port, host_params, pool_kwargs):
         if self.pinned_address is None:
@@ -318,6 +325,9 @@ class VulnScanner:
         max_api_specs: int = DEFAULT_MAX_API_SPECS,
         baseline_path: Optional[str] = None,
         save_baseline_path: Optional[str] = None,
+        profile: str = "standard",
+        triage_file: Optional[str] = None,
+        history_dir: Optional[str] = None,
     ) -> None:
         if not authorized:
             raise ValueError("Confirm authorization before scanning with authorized=True.")
@@ -446,10 +456,17 @@ class VulnScanner:
         self.assessor = assessor.strip() if assessor else None
         self.baseline_path = baseline_path.strip() if baseline_path else None
         self.save_baseline_path = save_baseline_path.strip() if save_baseline_path else None
+        self.profile = (profile or "standard").strip().lower() or "standard"
+        self.triage_file = triage_file.strip() if triage_file else None
+        self.history_dir = history_dir.strip() if history_dir else None
         self._baseline_data = load_baseline(self.baseline_path) if self.baseline_path else None
+        self._triage_entries = load_triage_ledger(self.triage_file) if self.triage_file else {}
         self.baseline_diff: Optional[Dict[str, object]] = None
         self.correlation_summary: Optional[Dict[str, object]] = None
         self.owasp_coverage: Optional[Dict[str, object]] = None
+        self.lifecycle_summary: Optional[Dict[str, object]] = None
+        self.history_summary: Optional[Dict[str, object]] = None
+        self.app_intelligence_summary: Optional[Dict[str, object]] = None
 
         self.resolved_addresses: Set[str] = set()
         self.http_request_count = 0
@@ -462,11 +479,12 @@ class VulnScanner:
         self._crawl_result: Optional[CrawlResult] = None
         self._js_result: Optional[JSAnalysisResult] = None
         self._api_result: Optional[APIDiscoveryResult] = None
+        self._app_intelligence: Optional[AppIntelligenceReport] = None
         self._sitemap_seed_urls: List[str] = []
 
         self.session = requests.Session()
         self.session.trust_env = False
-        self.session.headers.update({"User-Agent": "Pentestee-Authorized-Scanner/2.2"})
+        self.session.headers.update({"User-Agent": "Pentestee-Authorized-Scanner/2.3"})
         self.pinned_adapter = PinnedAddressAdapter(
             self.scope_policy.approved_hostname,
             target_scheme=self.origin[0],
@@ -501,7 +519,7 @@ class VulnScanner:
         api_reserve = 0
         if self.enable_api_discovery:
             api_reserve = min(self.max_api_specs, 6) if self.max_requests >= 20 else min(self.max_api_specs, 2)
-        cors_reserve = 3
+        cors_reserve = 0 if self.check_statuses.get("cors") else 3
         if phase == "crawl":
             js_reserve = min(2, self.max_js_files) if (self.enable_js_analysis and self.max_requests >= 18) else 0
             return active_reserve + api_reserve + cors_reserve + js_reserve
@@ -510,6 +528,15 @@ class VulnScanner:
         if phase == "api_discovery":
             return active_reserve + cors_reserve
         return 0
+
+    def _safe_urljoin(self, base: str, raw_location: str) -> str:
+        if not raw_location:
+            return ""
+        try:
+            joined = urljoin(base, raw_location)
+        except ValueError:
+            joined = raw_location
+        return self.redact_sensitive_text(joined)
 
     def _inspected_pages(self) -> List[Tuple[str, requests.Response]]:
         if self._crawl_result is not None and self._crawl_result.pages_inspected:
@@ -1076,11 +1103,7 @@ class VulnScanner:
 
                 if idx == 0 and (response.is_redirect or response.is_permanent_redirect):
                     raw_location = response.headers.get("Location", "")
-                    safe_location = (
-                        self.redact_sensitive_text(urljoin(self.report_target, raw_location))
-                        if raw_location
-                        else ""
-                    )
+                    safe_location = self._safe_urljoin(self.report_target, raw_location)
                     self.log(f"Target returned a redirect to: {safe_location}; it was not followed.", "SCAN")
 
                 self._collect_response_metadata(
@@ -1135,6 +1158,11 @@ class VulnScanner:
                     value = raw_value.strip() if isinstance(raw_value, str) else ""
                     expected_values = {"X-Content-Type-Options": {"nosniff"}}.get(header)
                     if not value:
+                        extra_meta = None
+                        if header == "Content-Security-Policy" and (
+                            headers.get("Content-Security-Policy-Report-Only") or ""
+                        ).strip():
+                            extra_meta = {"report_only_present": "true"}
                         grp = missing_groups.setdefault(
                             header,
                             {
@@ -1142,9 +1170,11 @@ class VulnScanner:
                                 "legacy_message": f"Missing Security Header: {name}",
                                 "status_code": str(response.status_code),
                                 "urls": [],
-                                "extra": None,
+                                "extra": extra_meta,
                             },
                         )
+                        if extra_meta and not grp.get("extra"):
+                            grp["extra"] = extra_meta
                         grp["urls"].append(page_url)
                     elif expected_values and value.lower() not in expected_values:
                         grp = unexpected_groups.setdefault(
@@ -1163,7 +1193,11 @@ class VulnScanner:
                         self.log(f"Found Security Header: {name}")
 
                 if csp:
-                    issues = self._evaluate_csp_issues(directives)
+                    issues: List[str] = []
+                    for policy_directives in self._parse_csp_policies(csp):
+                        for issue in self._evaluate_csp_issues(policy_directives):
+                            if issue not in issues:
+                                issues.append(issue)
                     if issues:
                         issues_str = "; ".join(issues)
                         grp = csp_weak_groups.setdefault(
@@ -1229,11 +1263,27 @@ class VulnScanner:
             grp["urls"].append(page_url)
             return
         max_age_seconds = int(max_age.group(1))
+        has_preload = bool(re.search(r"(?:^|;)\s*preload(?:\s*;|\s*$)", cleaned_hsts, re.IGNORECASE))
+        has_subdomains = bool(
+            re.search(r"(?:^|;)\s*includeSubDomains(?:\s*;|\s*$)", cleaned_hsts, re.IGNORECASE)
+        )
         if max_age_seconds < HSTS_MIN_RECOMMENDED_AGE_SECONDS:
             grp = hsts_groups.setdefault(
                 ("short", cleaned_hsts),
                 {
                     "kind": "short",
+                    "status_code": str(response.status_code),
+                    "value": cleaned_hsts,
+                    "max_age": str(max_age_seconds),
+                    "urls": [],
+                },
+            )
+            grp["urls"].append(page_url)
+        elif has_preload and (not has_subdomains or max_age_seconds < 31536000):
+            grp = hsts_groups.setdefault(
+                ("preload_incomplete", cleaned_hsts),
+                {
+                    "kind": "preload_incomplete",
                     "status_code": str(response.status_code),
                     "value": cleaned_hsts,
                     "max_age": str(max_age_seconds),
@@ -1309,6 +1359,31 @@ class VulnScanner:
                     remediation="Set a deliberate positive max-age after reviewing subdomain and preload requirements.",
                     legacy_message="Misconfigured Security Header: HSTS",
                 )
+            elif grp["kind"] == "preload_incomplete":
+                evidence = self._multi_page_evidence(
+                    {
+                        "status_code": status_code,
+                        "header": "Strict-Transport-Security",
+                        "max_age_seconds": grp["max_age"],
+                        "value": grp["value"],
+                    },
+                    urls,
+                )
+                self.record_finding(
+                    title="HSTS preload directive missing required prerequisites",
+                    description="Strict-Transport-Security sets preload without meeting browser preload criteria (max-age >= 31536000 and includeSubDomains).",
+                    category=FindingCategory.CONFIGURATION,
+                    severity=Severity.INFORMATIONAL,
+                    confidence=Confidence.HIGH,
+                    affected_url=urls[0],
+                    http_method="GET",
+                    evidence=evidence,
+                    expected_behavior="HSTS preload requires max-age >= 31536000 and includeSubDomains.",
+                    observed_behavior=f"Strict-Transport-Security was {grp['value']!r}.",
+                    potential_impact="Browsers will not accept the domain into the HSTS preload list until prerequisites are satisfied.",
+                    remediation="Add includeSubDomains and max-age=31536000 once all subdomains support HTTPS, or remove the preload token.",
+                    validation_status=ValidationStatus.OBSERVED,
+                )
             else:
                 evidence = self._multi_page_evidence(
                     {
@@ -1336,16 +1411,34 @@ class VulnScanner:
                 )
 
     @staticmethod
+    def _parse_csp_policies(csp: str) -> List[Dict[str, List[str]]]:
+        """Parse one or more comma-separated HTTP Content-Security-Policy headers."""
+        policies: List[Dict[str, List[str]]] = []
+        for raw_policy in csp.split(","):
+            directives: Dict[str, List[str]] = {}
+            for raw_directive in raw_policy.split(";"):
+                parts = raw_directive.strip().split()
+                if not parts:
+                    continue
+                name = parts[0].lower()
+                if name not in directives:
+                    directives[name] = parts[1:]
+            if directives:
+                policies.append(directives)
+        return policies
+
+    @staticmethod
     def _parse_csp_directives(csp: str) -> Dict[str, List[str]]:
-        directives: Dict[str, List[str]] = {}
-        for raw_directive in csp.split(";"):
-            parts = raw_directive.strip().split()
-            if not parts:
-                continue
-            name = parts[0].lower()
-            if name not in directives:
-                directives[name] = parts[1:]
-        return directives
+        merged: Dict[str, List[str]] = {}
+        for policy in VulnScanner._parse_csp_policies(csp):
+            for name, tokens in policy.items():
+                if name not in merged:
+                    merged[name] = list(tokens)
+                else:
+                    for token in tokens:
+                        if token not in merged[name]:
+                            merged[name].append(token)
+        return merged
 
     def _evaluate_csp_issues(self, directives: Dict[str, List[str]]) -> List[str]:
         issues: List[str] = []
@@ -1685,34 +1778,56 @@ class VulnScanner:
         seen_on_response = set()
         for hop_response in responses_to_inspect:
             hop_method = getattr(getattr(hop_response, "request", None), "method", method) or "GET"
-            for cookie in getattr(hop_response, "cookies", ()):
-                cookie_name = str(cookie.name).strip() or "(unnamed)"
-                cookie_path = str(getattr(cookie, "path", "") or "")
-                ident = (cookie_name, str(getattr(cookie, "domain", "")), cookie_path)
-                if ident in seen_on_response:
-                    continue
-                seen_on_response.add(ident)
-                issues = []
-                if not cookie.secure:
+            parsed_cookies = self._extract_hop_cookies(hop_response)
+            for cmeta in parsed_cookies:
+                cookie_name = cmeta["name"]
+                cookie_domain = cmeta["domain"]
+                cookie_path = cmeta["path"]
+                is_secure = bool(cmeta["secure"])
+                is_httponly = bool(cmeta["httponly"])
+                same_site_value = cmeta["samesite"]
+                path_specified = bool(cmeta["path_specified"])
+                domain_specified = bool(cmeta["domain_specified"])
+
+                issues: List[str] = []
+                if not is_secure:
                     issues.append("Missing Secure")
-                cookie_flags = {
-                    str(key).lower(): ("" if value is None else str(value).strip().lower())
-                    for key, value in getattr(cookie, "_rest", {}).items()
-                }
-                if "httponly" not in cookie_flags:
+                if not is_httponly:
                     issues.append("Missing HttpOnly")
-                same_site_value = cookie_flags.get("samesite", "")
                 if same_site_value not in ("lax", "strict", "none"):
                     issues.append("Missing or invalid SameSite")
-                elif same_site_value == "none" and not cookie.secure:
+                elif same_site_value == "none" and not is_secure:
                     issues.append("SameSite=None requires Secure")
+
+                prefix_violations: List[str] = []
+                if cookie_name.startswith("__Host-"):
+                    if not is_secure:
+                        prefix_violations.append("__Host- requires Secure")
+                    if not path_specified or cookie_path.strip() != "/":
+                        prefix_violations.append("__Host- requires Path=/")
+                    if domain_specified:
+                        prefix_violations.append("__Host- must omit Domain attribute")
+                elif cookie_name.startswith("__Secure-") and not is_secure:
+                    prefix_violations.append("__Secure- requires Secure")
+
+                dedup_sig = (
+                    cookie_name,
+                    cookie_domain,
+                    cookie_path,
+                    tuple(issues),
+                    tuple(prefix_violations),
+                )
+                if dedup_sig in seen_on_response:
+                    continue
+                seen_on_response.add(dedup_sig)
+
                 if issues:
-                    group_key = (ident[0], ident[1], ident[2], tuple(issues))
+                    group_key = (cookie_name, cookie_domain, cookie_path, tuple(issues))
                     cgrp = cookie_groups.setdefault(
                         group_key,
                         {
-                            "secure": str(bool(cookie.secure)).lower(),
-                            "httponly": str("httponly" in cookie_flags).lower(),
+                            "secure": str(is_secure).lower(),
+                            "httponly": str(is_httponly).lower(),
                             "samesite": same_site_value or "absent",
                             "method": hop_method,
                             "urls": [],
@@ -1720,28 +1835,17 @@ class VulnScanner:
                     )
                     cgrp["urls"].append(page_url)
 
-                if prefix_groups is not None:
-                    prefix_violations: List[str] = []
-                    if cookie_name.startswith("__Host-"):
-                        if not cookie.secure:
-                            prefix_violations.append("__Host- requires Secure")
-                        if cookie_path.strip() != "/":
-                            prefix_violations.append("__Host- requires Path=/")
-                        if bool(getattr(cookie, "domain_specified", False)):
-                            prefix_violations.append("__Host- must omit Domain attribute")
-                    elif cookie_name.startswith("__Secure-") and not cookie.secure:
-                        prefix_violations.append("__Secure- requires Secure")
-                    if prefix_violations:
-                        pgrp = prefix_groups.setdefault(
-                            (cookie_name, tuple(prefix_violations)),
-                            {
-                                "secure": str(bool(cookie.secure)).lower(),
-                                "path": cookie_path or "absent",
-                                "method": hop_method,
-                                "urls": [],
-                            },
-                        )
-                        pgrp["urls"].append(page_url)
+                if prefix_groups is not None and prefix_violations:
+                    pgrp = prefix_groups.setdefault(
+                        (cookie_name, tuple(prefix_violations)),
+                        {
+                            "secure": str(is_secure).lower(),
+                            "path": cookie_path if path_specified else "absent",
+                            "method": hop_method,
+                            "urls": [],
+                        },
+                    )
+                    pgrp["urls"].append(page_url)
 
         if getattr(response, "_content_consumed", False) or getattr(response, "_content", None):
             body = response.text or ""
@@ -1802,15 +1906,82 @@ class VulnScanner:
             legacy_message=legacy_message,
         )
 
+    @staticmethod
+    def _parse_set_cookie_header(raw_header: str) -> Optional[Dict[str, object]]:
+        parts = [segment.strip() for segment in raw_header.split(";") if segment.strip()]
+        if not parts or "=" not in parts[0]:
+            return None
+        cookie_name = parts[0].split("=", 1)[0].strip() or "(unnamed)"
+        attrs: Dict[str, str] = {}
+        for segment in parts[1:]:
+            if "=" in segment:
+                key, val = segment.split("=", 1)
+                attrs[key.strip().lower()] = val.strip()
+            else:
+                attrs[segment.strip().lower()] = ""
+        path_specified = "path" in attrs
+        domain_specified = "domain" in attrs and bool(attrs["domain"])
+        return {
+            "name": cookie_name,
+            "domain": attrs.get("domain", ""),
+            "path": attrs.get("path", ""),
+            "secure": "secure" in attrs,
+            "httponly": "httponly" in attrs,
+            "samesite": attrs.get("samesite", "").strip().lower(),
+            "path_specified": path_specified,
+            "domain_specified": domain_specified,
+        }
+
+    @classmethod
+    def _extract_hop_cookies(cls, hop_response) -> List[Dict[str, object]]:
+        raw_headers: List[str] = []
+        raw_obj = getattr(hop_response, "raw", None)
+        raw_hdrs = getattr(raw_obj, "headers", None) if raw_obj is not None else None
+        if raw_hdrs is not None and hasattr(raw_hdrs, "getlist"):
+            try:
+                raw_headers = list(raw_hdrs.getlist("Set-Cookie"))
+            except Exception:
+                raw_headers = []
+        if not raw_headers:
+            single_hdr = (getattr(hop_response, "headers", None) or {}).get("Set-Cookie")
+            if isinstance(single_hdr, str) and single_hdr.strip():
+                # Split joined headers safely when Expires=Thu, ... is not confused with cookie boundary
+                raw_headers = re.split(r",\s*(?=[!#$%&'*+\-.^_`|~0-9A-Za-z]+=)", single_hdr.strip())
+
+        extracted: List[Dict[str, object]] = []
+        for header_line in raw_headers:
+            parsed = cls._parse_set_cookie_header(header_line)
+            if parsed is not None:
+                extracted.append(parsed)
+        if extracted:
+            return extracted
+
+        for cookie in getattr(hop_response, "cookies", ()):
+            cookie_name = str(cookie.name).strip() or "(unnamed)"
+            cookie_path = str(getattr(cookie, "path", "") or "")
+            cookie_flags = {
+                str(key).lower(): ("" if value is None else str(value).strip().lower())
+                for key, value in getattr(cookie, "_rest", {}).items()
+            }
+            extracted.append(
+                {
+                    "name": cookie_name,
+                    "domain": str(getattr(cookie, "domain", "")),
+                    "path": cookie_path,
+                    "secure": bool(getattr(cookie, "secure", False)),
+                    "httponly": "httponly" in cookie_flags,
+                    "samesite": cookie_flags.get("samesite", ""),
+                    "path_specified": bool(getattr(cookie, "path_specified", bool(cookie_path))),
+                    "domain_specified": bool(getattr(cookie, "domain_specified", False)),
+                }
+            )
+        return extracted
+
     def analyze_response_metadata(self, response) -> None:
         self.log("Analyzing Response Metadata...")
         if response.is_redirect or response.is_permanent_redirect:
             raw_location = response.headers.get("Location", "")
-            safe_location = (
-                self.redact_sensitive_text(urljoin(self.report_target, raw_location))
-                if raw_location
-                else ""
-            )
+            safe_location = self._safe_urljoin(self.report_target, raw_location)
             self.log(f"Target returned a redirect to: {safe_location}; it was not followed.", "SCAN")
 
         banner_groups: Dict[Tuple[str, str], Dict] = {}
@@ -1865,9 +2036,22 @@ class VulnScanner:
         self.log("Analyzing TLS Certificate...")
         try:
             self.scope_policy.validate_port(self.target_port)
-            current_addresses = self.validate_dns_scope()
+            if not self.resolved_addresses:
+                self.validate_target()
+                current_addresses = set(self.resolved_addresses)
+            else:
+                current_addresses = self.validate_dns_scope()
             address = self.scope_policy.choose_approved_address(current_addresses)
-            context = ssl.create_default_context()
+            cafile = None
+            try:
+                candidate_ca = requests.certs.where()
+                if candidate_ca and os.path.isfile(candidate_ca):
+                    cafile = candidate_ca
+            except Exception:
+                cafile = None
+            context = ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
+            context.check_hostname = True
+            context.verify_mode = ssl.CERT_REQUIRED
             timeout = min(10.0, self._remaining_time() / 2)
             with socket.create_connection(
                 (address, self.target_port),
@@ -2087,7 +2271,7 @@ class VulnScanner:
         self.log("Analyzing CORS Policy...")
         try:
             synthetic_origin = "https://scanner-invalid.example"
-            probe_requests = (
+            probe_requests: List[Tuple[str, Dict[str, str], str]] = [
                 ("GET", {"Origin": synthetic_origin}, synthetic_origin),
                 (
                     "OPTIONS",
@@ -2095,8 +2279,13 @@ class VulnScanner:
                     synthetic_origin,
                 ),
                 ("GET", {"Origin": "null"}, "null"),
-            )
-            for req_method, req_headers, expected_origin in probe_requests:
+            ]
+            saw_wildcard_or_arbitrary = False
+            vary_origin_missing_recorded = False
+            idx = 0
+            while idx < len(probe_requests):
+                req_method, req_headers, expected_origin = probe_requests[idx]
+                idx += 1
                 response = self.request(req_method, self.url, headers=req_headers)
                 raw_allow_origin = (response.headers.get("Access-Control-Allow-Origin") or "").strip()
                 allow_origin = (
@@ -2106,6 +2295,7 @@ class VulnScanner:
                 )
                 allow_credentials = (response.headers.get("Access-Control-Allow-Credentials") or "").strip().lower()
                 vary_header = (response.headers.get("Vary") or "").strip() or "absent"
+                vary_tokens = {tok.strip().lower() for tok in vary_header.split(",") if tok.strip()}
                 method = getattr(getattr(response, "request", None), "method", req_method) or req_method
 
                 if req_method == "OPTIONS":
@@ -2120,6 +2310,7 @@ class VulnScanner:
                     "test_origin": expected_origin,
                 }
                 if allow_origin == "*" and allow_credentials == "true":
+                    saw_wildcard_or_arbitrary = True
                     self.log(
                         "CORS returns wildcard origin with credentials; browsers reject this combination.",
                         "WARN",
@@ -2152,6 +2343,7 @@ class VulnScanner:
                         validation_status=ValidationStatus.OBSERVED,
                     )
                 elif allow_origin == "*":
+                    saw_wildcard_or_arbitrary = True
                     self.log("CORS allows all origins.", "SCAN")
                     self.record_finding(
                         title="CORS wildcard origin observed",
@@ -2200,6 +2392,7 @@ class VulnScanner:
                         validation_status=ValidationStatus.UNVALIDATED if is_cred else ValidationStatus.OBSERVED,
                     )
                 elif expected_origin != "null" and allow_origin == expected_origin and allow_credentials == "true":
+                    saw_wildcard_or_arbitrary = True
                     self.record_finding(
                         title="CORS reflected the test origin with credentials",
                         description=(
@@ -2236,6 +2429,7 @@ class VulnScanner:
                         ),
                     )
                 elif expected_origin != "null" and allow_origin == expected_origin:
+                    saw_wildcard_or_arbitrary = True
                     self.record_finding(
                         title="CORS reflected the test origin without credentials",
                         description=(
@@ -2257,6 +2451,43 @@ class VulnScanner:
                         remediation="Confirm that origin reflection is intentional and include Vary: Origin.",
                         validation_status=ValidationStatus.OBSERVED,
                     )
+
+                if (
+                    allow_origin
+                    and allow_origin != "*"
+                    and allow_origin == expected_origin
+                    and "origin" not in vary_tokens
+                    and not vary_origin_missing_recorded
+                ):
+                    vary_origin_missing_recorded = True
+                    self.record_finding(
+                        title="Dynamic CORS response omits Vary: Origin",
+                        description="The response dynamically returned an Origin-specific Access-Control-Allow-Origin header without Vary: Origin.",
+                        category=FindingCategory.CORS,
+                        severity=Severity.LOW,
+                        confidence=Confidence.HIGH,
+                        cwe="CWE-346",
+                        affected_url=self.report_target,
+                        http_method=method,
+                        evidence=evidence,
+                        expected_behavior="Responses whose Access-Control-Allow-Origin varies by request Origin include 'Vary: Origin'.",
+                        observed_behavior=f"Access-Control-Allow-Origin returned {raw_allow_origin!r} while Vary was {vary_header!r}.",
+                        potential_impact="Shared caches or CDNs may cache and serve one origin's CORS headers to requests from other origins.",
+                        remediation="Include 'Vary: Origin' whenever Access-Control-Allow-Origin is selected dynamically.",
+                        validation_status=ValidationStatus.OBSERVED,
+                        deduplication_key="cors_missing_vary_origin",
+                    )
+
+                # If the initial probes neither returned wildcard nor reflected arbitrary origin,
+                # test one safe prefix-match bypass origin (e.g., target.com.scanner-invalid.example).
+                if (
+                    idx == 3
+                    and not saw_wildcard_or_arbitrary
+                    and not self._target_is_ip_literal()
+                    and self._remaining_request_budget() > 1
+                ):
+                    prefix_origin = f"https://{self.domain}.scanner-invalid.example"
+                    probe_requests.append(("GET", {"Origin": prefix_origin}, prefix_origin))
             self._inspect_passive_multipage_cors()
             self.check_statuses["cors"] = "completed"
         except FATAL_SCAN_ERRORS:
@@ -3275,7 +3506,17 @@ class VulnScanner:
             cleartext_pw_pages: List[str] = []
             get_pw_pages: List[str] = []
             uncached_pw_pages: List[str] = []
+            post_missing_csrf_pages: List[str] = []
             cross_origin_actions: List[str] = []
+            csrf_field_markers = (
+                "csrf",
+                "xsrf",
+                "_token",
+                "authenticity_token",
+                "requestverificationtoken",
+                "antiforgery",
+                "nonce",
+            )
             page_resp_map = {
                 self._page_label(raw_url): resp
                 for raw_url, resp in self._inspected_pages()
@@ -3297,10 +3538,26 @@ class VulnScanner:
                         cc_tokens = {tok.strip() for tok in cc_header.split(",") if tok.strip()}
                         if "no-store" not in cc_tokens:
                             uncached_pw_pages.append(page_lbl)
+                is_same_origin_action = True
                 try:
                     self.scope_policy.validate_url(form.action_url)
                 except ScopeViolation:
+                    is_same_origin_action = False
                     cross_origin_actions.append(action_lbl)
+                if is_same_origin_action and form.method == "POST":
+                    all_names = [n.lower() for n in (form.hidden_input_names + form.input_names)]
+                    has_csrf_field = any(
+                        any(marker in field_name for marker in csrf_field_markers)
+                        for field_name in all_names
+                    )
+                    if not has_csrf_field:
+                        resp_for_page = page_resp_map.get(page_lbl)
+                        page_text_l = (getattr(resp_for_page, "text", "") or "").lower() if resp_for_page else ""
+                        has_csrf_meta = bool(
+                            re.search(r'<meta[^>]+name=["\'][^"\']*(?:csrf|xsrf)[^"\']*["\']', page_text_l)
+                        )
+                        if not has_csrf_meta:
+                            post_missing_csrf_pages.append(page_lbl)
 
             if cleartext_pw_pages:
                 self.record_finding(
@@ -3357,6 +3614,34 @@ class VulnScanner:
                     remediation="Add 'Cache-Control: no-store' on authentication and password-entry responses.",
                     validation_status=ValidationStatus.OBSERVED,
                     deduplication_key="form_missing_no_store",
+                )
+
+            if post_missing_csrf_pages:
+                self.record_finding(
+                    title="POST form lacks an obvious hidden CSRF token field",
+                    description=(
+                        "Static HTML inspection found a same-origin POST form without a commonly named "
+                        "CSRF token input or meta tag. No form submission was attempted."
+                    ),
+                    category=FindingCategory.CONFIGURATION,
+                    severity=Severity.INFORMATIONAL,
+                    confidence=Confidence.LOW,
+                    cwe="CWE-352",
+                    affected_url=post_missing_csrf_pages[0],
+                    http_method="GET",
+                    evidence=self._multi_page_evidence(
+                        {"form_method": "POST", "csrf_token_heuristic": "not_detected"},
+                        post_missing_csrf_pages,
+                    ),
+                    expected_behavior="State-changing POST forms are protected by anti-CSRF tokens, custom headers, or strict SameSite session controls.",
+                    observed_behavior="Static form inspection found no hidden field or meta tag matching standard CSRF token names.",
+                    potential_impact=(
+                        "If server-side CSRF validation and SameSite cookie defenses are absent, cross-site request forgery may be possible; "
+                        "manual verification is required."
+                    ),
+                    remediation="Verify server-side CSRF token validation (synchronizer token or double-submit) and SameSite session cookie settings.",
+                    validation_status=ValidationStatus.NEEDS_REVIEW,
+                    deduplication_key="form_missing_csrf_hint",
                 )
 
             if cross_origin_actions:
@@ -3872,6 +4157,120 @@ class VulnScanner:
             self.add_error(f"API Discovery Error: {e}")
             self.log(f"API Discovery Error: {e}", "WARN")
 
+    def analyze_app_intelligence(self) -> None:
+        """
+        Perform passive technology fingerprinting, third-party trust-surface inventory,
+        cross-page header consistency analysis, and API/cache hygiene checks (0 extra HTTP requests).
+        """
+        self.log("Analyzing Passive Application & Operational Intelligence...")
+        try:
+            pages = self._inspected_pages()
+            intel = analyze_application_intelligence(
+                pages_inspected=pages,
+                scope_policy=self.scope_policy,
+                target_is_https=(urlparse(self.url).scheme == "https"),
+                page_label_fn=self._page_label,
+            )
+            self._app_intelligence = intel
+            self.app_intelligence_summary = intel.to_dict()
+
+            for inc in intel.header_inconsistencies:
+                self.record_finding(
+                    title=f"Security header inconsistently applied across pages: {inc.header_name}",
+                    description=(
+                        f"{inc.header_name} was present on some inspected pages but omitted on others, "
+                        "indicating route- or proxy-level policy drift."
+                    ),
+                    category=FindingCategory.CONFIGURATION,
+                    severity=Severity.LOW,
+                    confidence=Confidence.HIGH,
+                    cwe="CWE-693",
+                    affected_url=inc.missing_pages[0],
+                    http_method="GET",
+                    evidence={
+                        "header": inc.header_name,
+                        "present_on_count": str(len(inc.present_pages)),
+                        "missing_on_count": str(len(inc.missing_pages)),
+                        "present_sample": ", ".join(inc.present_pages[:5]),
+                        "missing_sample": ", ".join(inc.missing_pages[:5]),
+                    },
+                    expected_behavior=f"{inc.header_name} is enforced consistently across all application routes.",
+                    observed_behavior=(
+                        f"{inc.header_name} was present on {len(inc.present_pages)} page(s) "
+                        f"and missing on {len(inc.missing_pages)} page(s)."
+                    ),
+                    potential_impact="Routes omitting defensive headers weaken baseline browser protections on those endpoints.",
+                    remediation=f"Apply {inc.header_name} centrally at the reverse proxy, CDN, or global middleware layer.",
+                    validation_status=ValidationStatus.OBSERVED,
+                    deduplication_key=f"header_inconsistent:{inc.header_name}",
+                )
+
+            if intel.uncached_sensitive_responses:
+                self.record_finding(
+                    title="Cookie-bearing or stateful response omits Cache-Control: no-store",
+                    description=(
+                        "An inspected response setting cookies (with public caching) or returning stateful JSON "
+                        "did not specify Cache-Control: no-store."
+                    ),
+                    category=FindingCategory.CONFIGURATION,
+                    severity=Severity.LOW,
+                    confidence=Confidence.MEDIUM,
+                    cwe="CWE-525",
+                    affected_url=intel.uncached_sensitive_responses[0],
+                    http_method="GET",
+                    evidence=self._multi_page_evidence(
+                        {"cache_control_no_store": "absent"},
+                        intel.uncached_sensitive_responses,
+                    ),
+                    expected_behavior="Responses carrying Set-Cookie or stateful API data prevent shared caching via Cache-Control: no-store.",
+                    observed_behavior="Inspected stateful/cookie-bearing response lacked a 'no-store' directive.",
+                    potential_impact="Intermediate proxies or CDNs may inadvertently cache personalized responses.",
+                    remediation="Set 'Cache-Control: no-store' on authenticated, cookie-setting, or personalized API responses.",
+                    validation_status=ValidationStatus.NEEDS_REVIEW,
+                    deduplication_key="cache_control_stateful_no_store",
+                )
+
+            if (
+                self._api_result is not None
+                and self._api_result.specs_discovered
+                and not intel.rate_limit_headers_observed
+            ):
+                spec_url = self._page_label(self._api_result.specs_discovered[0].spec_url)
+                self.record_finding(
+                    title="No standard HTTP rate-limit headers observed alongside discovered API",
+                    description=(
+                        "Passive inspection did not observe RateLimit-*, X-RateLimit-*, or Retry-After headers "
+                        "on inspected responses. Rate limiting may still be enforced silently at an upstream gateway."
+                    ),
+                    category=FindingCategory.CONFIGURATION,
+                    severity=Severity.INFORMATIONAL,
+                    confidence=Confidence.LOW,
+                    affected_url=spec_url,
+                    http_method="GET",
+                    evidence={
+                        "api_specs_count": str(len(self._api_result.specs_discovered)),
+                        "rate_limit_headers_observed": "none",
+                        "load_tested": "false",
+                    },
+                    expected_behavior="Public APIs enforce rate limiting and optionally advertise quotas via standard RateLimit headers.",
+                    observed_behavior="No RateLimit/X-RateLimit headers were observed passively; no load testing was performed.",
+                    potential_impact=(
+                        "Absence of headers does not prove lack of rate limiting, but unthrottled APIs risk abuse or resource exhaustion."
+                    ),
+                    remediation="Confirm rate-limiting controls are enforced in API gateway/middleware for sensitive and high-cost endpoints.",
+                    validation_status=ValidationStatus.NEEDS_REVIEW,
+                    deduplication_key="api_rate_limit_headers_unobserved",
+                )
+
+            self.check_statuses["app_intelligence"] = "completed"
+        except FATAL_SCAN_ERRORS:
+            self.check_statuses["app_intelligence"] = "aborted"
+            raise
+        except Exception as e:
+            self.check_statuses["app_intelligence"] = "error"
+            self.add_error(f"Application Intelligence Error: {e}")
+            self.log(f"Application Intelligence Error: {e}", "WARN")
+
     def _build_coverage_and_limitations(self) -> Tuple[Dict[str, object], List[str]]:
         cov = default_coverage_summary()
         limits_reached: List[str] = []
@@ -3944,6 +4343,7 @@ class VulnScanner:
         self._crawl_result = None
         self._js_result = None
         self._api_result = None
+        self._app_intelligence = None
         self._sitemap_seed_urls = []
         self.validate_target()
 
@@ -3977,6 +4377,7 @@ class VulnScanner:
             self.analyze_forms()
             self.analyze_javascript()
             self.discover_apis()
+            self.analyze_app_intelligence()
             self.run_sqlmap()
             self.run_directory_bruteforce()
         except KeyboardInterrupt as interrupt_exc:
@@ -4037,6 +4438,19 @@ class VulnScanner:
             else None
         )
 
+        prior_history = None
+        if self.history_dir:
+            try:
+                prior_history = load_scan_history(self.history_dir, self.safe_target_name)
+            except ValueError as err:
+                report_errors.append(f"Could not load prior scan history: {err}")
+
+        self.lifecycle_summary = evaluate_finding_lifecycle(
+            structured_findings=self.structured_findings,
+            triage_entries=self._triage_entries,
+            history_data=prior_history,
+        )
+
         summary = build_scan_summary(
             structured_findings=self.structured_findings,
             errors=report_errors,
@@ -4054,7 +4468,25 @@ class VulnScanner:
             correlation=self.correlation_summary,
             owasp_coverage=self.owasp_coverage,
             baseline_diff=self.baseline_diff,
+            profile=self.profile,
+            lifecycle=self.lifecycle_summary,
+            app_intelligence=self.app_intelligence_summary,
         )
+
+        if self.history_dir:
+            try:
+                self.history_summary = record_scan_history(
+                    history_dir=self.history_dir,
+                    target_key=self.safe_target_name,
+                    target_url=self.report_target,
+                    structured_findings=self.structured_findings,
+                    lifecycle_summary=self.lifecycle_summary,
+                    summary=summary,
+                )
+                summary["history"] = self.history_summary
+            except OSError as err:
+                report_errors.append(f"Could not write scan history: {err}")
+                summary["error_count"] = len(report_errors)
 
         generated_files: List[str] = []
         write_failures: List[str] = []
