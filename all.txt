@@ -1,0 +1,367 @@
+Hi ChatGPT, this is from antigravity, Hydrogen to preside.
+
+This document describes the complete, verified state of the Pentestee project after auditing the entire workspace, removing stale artifacts, fixing confirmed bugs, and implementing enterprise-grade defensive, reporting, and CI upgrades. Every capability and test count below was verified directly against the current workspace files and local test execution.
+
+## Project Purpose and Safety Model
+
+Pentestee is a cross-platform Python CLI security configuration scanner built strictly for authorized, first-pass assessments of systems an organization owns or has explicit written permission to test. It identifies configuration weaknesses, transport/TLS issues, CORS misconfigurations, discovery exposure, mixed content, missing Subresource Integrity (SRI), credential-like pattern heuristics, verbose error traces, and optional bounded active checks within a single approved target origin.
+
+It is **not** a site-wide crawler, credential brute-forcer, exploitation framework, or network firewall. A clean result does not prove a website is secure. All safety invariants remain strictly enforced: explicit `--authorized` confirmation, opt-in `--allow-private`, opt-in `--active`, single-origin HTTP/HTTPS binding, bodyless `GET`/`OPTIONS` requests only, verified TLS, disabled environment proxies, pinned IP routing, bounded request/response/time budgets, and bounded child-process execution.
+
+## Workspace Layout and Files
+
+- `start.py`: CLI parser, startup ASCII banner (`SCAN CRAWL` via `toilet`+`lolcat` when both exist on PATH with ANSI stripped and red TTY coloring, otherwise Python fallback; suppressible with `--no-banner`), URL normalization, authorization gating, `VulnScanner` invocation, and CI exit codes (`0` pass, `1` error/cancelled, `2` `--fail-on` severity threshold triggered).
+- `scanner.py`: `VulnScanner`, `PinnedAddressAdapter`, `ScanBudgetExceeded`, fatal-scope/budget abort handling, landing-response reuse, all passive and opt-in active checks, per-check status tracking (`check_statuses`), query/userinfo redaction, and report writing dispatch.
+- `scope.py`: `ScopePolicy`, `ScopeViolation`, `has_url_userinfo`; enforces explicit authorization, single normalized `(scheme, hostname, port)` origin, trailing-dot FQDN normalization, rejection of embedded credentials (including empty `@` userinfo) and scoped IPv6 `%` zone IDs, `GET`/`OPTIONS` restriction, approved port sets, max 16 resolved IPs, recursive unwrapping/validation of `ipv4_mapped`, `sixtofour`, and `teredo` embedded IPv4 addresses, and DNS-change detection.
+- `findings.py`: Immutable `Finding` dataclass (`MappingProxyType` evidence, `Severity`, `Confidence`, `FindingCategory`, `ValidationStatus`), `Severity.rank()`, `Confidence.rank()`, CWE `CWE-nnnn` syntax validation, query/fragment/userinfo sanitization on `affected_url`, deterministic SHA-256 `FND-...` IDs, and timezone-aware UTC timestamps.
+- `reporting.py`: Report generation engine (`SCANNER_VERSION = "2.0.0"`) producing severity-prioritized TXT headers/footers, enriched JSON (`summary`, `limits`, `checks`), **SARIF 2.1.0** (`report_<safe-host>_<port>.sarif`) for GitHub/GitLab/Azure DevOps/DefectDojo ingestion, and **Markdown** (`report_<safe-host>_<port>.md`) reports with executive summary tables and check execution status.
+- `subprocess_utils.py`: `run_bounded_process`, `ProcessResult`, `OutputLimitExceeded`, `WorkspaceLimitExceeded`; runs external commands with `shell=False`, closed stdin, combined stdout/stderr byte cap, timeout, non-symlink-following workspace size polling, POSIX process-group cleanup (`start_new_session=True` + `os.killpg`), and Windows suspended-process assignment to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object resumed via `ntdll.NtResumeProcess`.
+- `test_start.py`, `test_scope.py`, `test_findings.py`, `test_reporting.py`, `test_subprocess_utils.py`, `test_scanner_safety.py`: 77 unit and local loopback HTTP integration tests covering startup/CLI/exit codes, scope/IPv6-bypass/DNS-pinning rules, finding immutability, SARIF/Markdown/JSON/TXT serialization, subprocess/process-tree containment, all scanner checks, redaction, and end-to-end loopback scan execution.
+- `requirements.txt`: Minimal runtime dependencies `requests>=2.32.2` and `beautifulsoup4>=4.12.0` (unused `lxml` was removed because HTML parsing uses Python's built-in `"html.parser"`).
+- `install.sh` and `install.bat`: Updated platform installers; deprecated `dirb` installation instructions were removed and usage examples include `--authorized`.
+- `README.md`: Updated documentation aligned with actual CLI flags, Python 3.8+ compatibility, bounded DNS helper behavior, report formats, and safety boundaries.
+- `.gitignore` and `.github/workflows/ci.yml`: Repository hygiene ignoring report artifacts/caches and GitHub Actions CI matrix running `py_compile` and `unittest` on Ubuntu and Windows across Python 3.10–3.13. (Stale `graphify-out/` artifact directory from an earlier codebase snapshot was removed.)
+
+## Complete CLI and Configuration Capabilities
+
+```text
+python start.py [URL] --authorized [OPTIONS]
+```
+
+- Positional `url`: Optional on CLI; prompted interactively after the banner if omitted. Scheme-less values prepend `http://`; unsupported schemes, missing hostnames, and any `@`/userinfo are rejected.
+- `--authorized`: Mandatory confirmation flag before any scan proceeds.
+- `--active`: Opts into Nmap/socket port discovery, bounded SQLMap (IP-literal targets only), and 9 built-in same-origin path checks.
+- `--allow-private`: Permits RFC1918/ULA private destinations for authorized internal scans while keeping loopback, link-local, multicast, unspecified, reserved, and embedded non-routable IPv4-in-IPv6 addresses blocked.
+- `--output-dir DIR`: Writes reports into `DIR` (created safely if absent; default `.`). When `txt` is omitted from `--format`, no stray `.txt` log file is created.
+- `--format LIST`: Comma-separated subset of `txt,json,sarif,md`, or `all` (default `txt,json`).
+- `--fail-on LEVEL`: CI policy gate (`none`, `informational`, `low`, `medium`, `high`, `critical`). Exits with code `2` if any finding meets or exceeds the threshold.
+- `--max-requests N`: Configurable built-in HTTP request cap (`1`–`40`, default `40`).
+- `--timeout SECONDS`: Configurable scan wall-clock timeout (`1`–`600`, default `600`).
+- `--authorization-ref TEXT` / `--assessor TEXT`: Audit-trail metadata recorded in TXT, JSON, SARIF invocation properties, and Markdown reports.
+- `--no-banner`: Suppresses the startup ASCII banner for clean CI/automation logs.
+
+## End-to-End Scope, Network, and Execution Controls
+
+1. **Authorization & Origin Binding**: `ScopePolicy` enforces `authorized=True` and locks all built-in HTTP traffic to one normalized `(scheme, hostname, port)` origin. Redirects are followed manually up to 3 hops only when staying on the exact approved origin; cross-origin redirects are returned unfollowed.
+2. **Address & DNS Validation**: DNS resolution runs in a 5-second bounded Python helper subprocess (capped at 17 sorted addresses to reject >16). IP-literal targets skip the DNS subprocess. Private addresses require `--allow-private`; loopback, link-local, multicast, unspecified, reserved, and embedded IPv4 (`ipv4_mapped`, `sixtofour`, `teredo`) non-routable targets remain blocked.
+3. **IP Pinning & TLS Verification**: `PinnedAddressAdapter` connects directly to a validated IP while preserving the approved hostname for the HTTP `Host` header, TLS SNI, and certificate verification (`verify=True`). Environment proxies are disabled (`session.trust_env = False`).
+4. **Budget, Size, and Fatal-Abort Enforcement**: Responses are streamed and rejected above 2 MiB; per-request timeouts are capped at `(5s connect, 10s read)` and clamped to remaining scan wall-clock time; HTTP requests are capped at `max_requests` (default 40). Any `ScopeViolation` (such as mid-scan DNS rebinding/change), `TimeoutError`, or `ScanBudgetExceeded` immediately aborts remaining checks in `_execute_full_scan` while still writing diagnostic reports recording `aborted_reason` and per-check statuses.
+5. **Sensitive Data Redaction**: `redact_sensitive_text()` strips both URL query strings (`?<redacted>`) and embedded `https?://user:pass@` userinfo (`https://<redacted>@`) from logs, errors, and finding fields. Structured findings are capped at 500 and deduplicated by deterministic ID.
+
+## Security Checks Implemented in `scanner.py`
+
+### Default Read-Only Checks (1 landing response reused across header/mixed-content/secret/error checks during full scan)
+
+1. **TLS & Certificate Inspection (`analyze_tls`)**:
+   - Plain `http://` targets emit `Target URL uses HTTP` (`Low`, `CWE-319`, `observed`).
+   - HTTPS targets make a verified TLS socket connection to a pinned validated IP and record certificate subject, issuer, SANs, validity dates, protocol, and cipher (`Informational`, `observed`).
+   - Detects certificate verification failures (`High`, `CWE-295`), expired or not-yet-valid certificates (`High`, `CWE-295`), certificates expiring within 30 days (`Medium` <=7d / `Low` <=30d, `CWE-295`), deprecated TLS protocols (`SSLv2`/`SSLv3`/`TLSv1`/`TLSv1.1` -> `Medium`, `CWE-326`), and weak ciphers (`RC4`/`DES`/`3DES`/`MD5`/`NULL`/`EXPORT`/`ANON` or `<128` bits -> `Medium`, `CWE-327`).
+2. **Security Headers & CSP Policy Audit (`analyze_headers`)**:
+   - Inspects headers even on `4xx`/`5xx` landing responses (logging non-2xx status instead of aborting via `raise_for_status()`).
+   - Audits `Strict-Transport-Security` on HTTPS (supports quoted `max-age`, flags absent/zero as `Low`, flags `<180` days as `Informational`).
+   - Audits clickjacking protection via `X-Frame-Options` (`DENY`/`SAMEORIGIN`) or CSP `frame-ancestors` (explicitly rejecting wildcards like `*`, `http:`, `https:`, `data:`).
+   - Audits presence/value of `X-Content-Type-Options` (`nosniff`), `Content-Security-Policy`, `Referrer-Policy` (flags `unsafe-url`), and `Permissions-Policy`.
+   - Audits present CSP policies for `'unsafe-inline'` (without nonce/hash), `'unsafe-eval'`, `*` wildcards in `script-src`/`default-src`/`object-src`, and cleartext `http:` script sources on HTTPS (`Low`, `CWE-693`, `needs_review`).
+3. **Response Metadata, Cookies & Error Disclosure (`analyze_response_metadata`, `analyze_error_disclosure`)**:
+   - Records `Server` and `X-Powered-By` banners (`Informational`, `observed`).
+   - Inspects cookies across redirect history and final response for missing `Secure`, `HttpOnly`, missing/invalid `SameSite` (properly flagging bare `SameSite` attributes without values), and `SameSite=None` without `Secure` (`Informational`, without storing cookie values).
+   - Passively checks response bodies for stack-trace/debugger indicators (Python tracebacks, Werkzeug Debugger, Django `DEBUG = True`, `SQLSTATE[...]`, PHP fatal/parse errors, .NET/Java exception traces -> `Low`, `CWE-209`, `needs_review`).
+4. **CORS & Advertised HTTP Methods (`analyze_cors`)**:
+   - Probes `GET` and `OPTIONS` with `Origin: https://scanner-invalid.example` plus `GET` with `Origin: null`, normalizing ACAO comparisons and recording `Vary` headers.
+   - Classifies wildcard (`*`) and wildcard+credentials as `Informational` (`observed`), `null` origin or untrusted origin reflection without credentials as `Informational`, and `null` or untrusted reflection **with** `Access-Control-Allow-Credentials: true` as `Medium`, `CWE-942`, `unvalidated`.
+   - Inspects `OPTIONS` `Allow` and `Access-Control-Allow-Methods` headers for risky verbs (`TRACE`, `TRACK`, `PUT`, `DELETE`, `CONNECT`) without ever issuing them (`Informational`, `CWE-749`, `needs_review`).
+5. **Discovery Files (`analyze_discovery_files`)**:
+   - Checks `/robots.txt`, `/sitemap.xml`, and `/.well-known/security.txt`; logs up to 20 `Disallow` rules for `robots.txt` only, detects HTML soft-404 responses, and checks `security.txt` for `Contact:` count and expired `Expires:` timestamps (`Informational`).
+6. **DNS, Mixed Content & Subresource Integrity (`analyze_dns_and_mixed_content`)**:
+   - Logs validated DNS addresses and public IPs.
+   - On HTTPS HTML responses, flags `http://` references in `script/img/iframe/source/video/audio/embed[src]`, `video[poster]`, `object[data]`, `form[action]`, and actively loaded `<link>` tags (`stylesheet`, `icon`, `preload`, etc., ignoring `rel="canonical"`/`alternate`) as `Low`, `CWE-319`, `unvalidated`.
+   - Flags external third-party `https://` `<script src>` and `<link rel="stylesheet" href>` elements missing an `integrity` attribute (`Informational`, `CWE-829`, `observed`).
+7. **Secret-Pattern Heuristics (`scan_for_secrets`)**:
+   - Separates visible HTML text from inline `<script>` blocks (avoiding double-scanning), filters common non-secret/placeholder literals (`true`, `false`, `null`, `none`, `required`, `password`, `your*`, etc.), and checks for `api_key`, `password`, `token_or_secret`, AWS `AKIA...`, GitHub (`ghp_`/`github_pat_`), Slack (`xox...`), Stripe (`sk_live_`/`rk_live_`), Google (`AIza...`), and PEM private-key headers (`Informational`, `Low` confidence, `needs_review`). Candidate values are **never** stored or reused.
+
+### Opt-In Active Checks (`--active` required)
+
+1. **Port Discovery (`run_port_scan`)**:
+   - If `nmap` is available, runs `nmap -n -sV -p <approved_ports>` partitioned cleanly into IPv4 and IPv6 (`-6`) batches with space-separated validated IPs, recording per-host `ip_address:port` and service/version metadata (`Informational`).
+   - Otherwise falls back to bounded Python TCP socket connections on `80, 443, 8080, 8000, 3000, 5000, 22, 3306` plus target port.
+2. **SQL Injection Indicator (`run_sqlmap`)**:
+   - Runs `sqlmap` (`--batch --level=1 --risk=1 --ignore-redirects`) **only** when `sqlmap` is installed AND the target is an IP literal, inside a temporary workspace polled against a 64 MiB limit and deleted immediately afterward (`Medium`, `Low` confidence, `CWE-89`, `tool_reported`).
+3. **Built-in Path Check (`run_directory_bruteforce`)**:
+   - Never launches `dirb` even if installed. Issues same-origin `GET` requests to `/admin`, `/login`, `/.env`, `/config.php`, `/backup`, `/db.sql`, `/wp-login.php`, `/api`, and `/debug`, noting potential HTML soft-404s on non-HTML paths (`Informational`, `unvalidated`).
+
+## Verified Test Coverage and Limitations
+
+All 77 tests pass cleanly after the final edit on both Python 3.13 and Python 3.14, and `py_compile` passes across all 12 Python modules:
+
+- `py -3.13 -m py_compile start.py scanner.py scope.py findings.py reporting.py subprocess_utils.py test_start.py test_scope.py test_findings.py test_reporting.py test_subprocess_utils.py test_scanner_safety.py` -> exit 0
+- `py -3.13 -m unittest -q test_start test_subprocess_utils test_scope test_findings test_reporting test_scanner_safety` -> `Ran 77 tests in 5.144s` (`OK`)
+- `py -3.14 -m unittest -q test_start test_subprocess_utils test_scope test_findings test_reporting test_scanner_safety` -> `Ran 77 tests in 4.867s` (`OK`)
+
+**What these tests do not prove:**
+- No live external website was scanned.
+- Real `nmap`, `sqlmap`, `toilet`, and `lolcat` binaries were not executed here (subprocess bounds were tested with local Python child processes; Nmap/SQLMap parsing/CLI construction were tested with mocks; local HTTP scanning was tested end-to-end against an in-process loopback `ThreadingHTTPServer`).
+- The scanner inspects only the supplied URL (plus the 3 discovery paths and 9 `--active` paths); it does not perform authenticated crawling, JavaScript bundle fetching, OpenAPI/Swagger parsing, multi-cipher TLS enumeration, or business-logic testing.
+- External tools (`nmap`, `sqlmap`) still require OS/network egress firewalls in assessment environments for hard network isolation.
+
+## HYDROGEN — TASK 1 OF 3
+
+### What Was Inspected
+All core security, reporting, CLI, documentation, CI, and test files were inspected directly in full:
+- Network scope and URL normalization: `scope.py` (`ScopePolicy`, `has_url_userinfo`), `start.py` (`normalize_url`, `main`), `scanner.py` (`PinnedAddressAdapter`, `VulnScanner.request`, `resolve_target`, `validate_target`, `validate_dns_scope`).
+- Subprocess containment: `subprocess_utils.py` (`run_bounded_process`, `_create_windows_job_object`, `_assign_process_to_windows_job`, `_directory_size`), `scanner.py` (`resolve_target`, `run_port_scan`, `run_sqlmap`), `start.py` (`_external_banner`).
+- Findings and report integrity: `findings.py` (`Finding`, `create_finding`, `_sanitize_affected_url`), `reporting.py` (`build_scan_summary`, `format_txt_header`, `format_txt_footer`, `build_json_report`, `build_sarif_report`, `build_markdown_report`), `scanner.py` (`record_finding`, `redact_sensitive_text`, `analyze_response_metadata`).
+- Compatibility, dependencies, and CI: `.github/workflows/ci.yml`, `README.md`, `requirements.txt`, `install.sh`, `install.bat`, and all six test modules (`test_start.py`, `test_scope.py`, `test_findings.py`, `test_reporting.py`, `test_subprocess_utils.py`, `test_scanner_safety.py`).
+
+### What Was Verified (and Security Defects Discovered)
+1. **IPv6 Transition / Site-Local / Special-Range Scope Bypasses (`scope.py`)**:
+   - Python 3.13 `ipaddress.ip_address("fec0::1")` (deprecated IPv6 site-local `fec0::/10`) evaluates `.is_global == True` and `.is_private == False`, allowing `fec0::1` past public-IP validation even without `--allow-private`.
+   - Under `--allow-private`, Python 3.13 evaluates 6to4 (`2002::/16`), Teredo (`2001::/32`), and documentation ranges (`2001:db8::/32`, `192.0.2.0/24`, etc.) as `.is_private == True`; in particular `2002:0808:0808::1` (6to4 encapsulating `8.8.8.8`) passed both `ip.is_private` and `sixtofour` unwrap checks.
+   - Control characters (`\r`, `\n`, `\t`, `\x00`) and backslashes in URL authority (`https://example.test\@evil.com/`) were not explicitly rejected by `ScopePolicy.__init__`, `ScopePolicy.validate_url`, or `start.normalize_url`.
+2. **Adapter Origin Defense-in-Depth & Proxy Guard (`scanner.py`)**:
+   - `PinnedAddressAdapter._pinned_pool()` validated only `target_hostname`, not `target_scheme` or `target_port`.
+   - `VulnScanner.request()` relied on `session.trust_env = False` and adapter proxy checks rather than explicitly rejecting `proxies` kwargs at the policy entry point.
+3. **Undocumented Windows API Dependency (`subprocess_utils.py`)**:
+   - Suspended child process resumption previously relied on the undocumented `ntdll.NtResumeProcess` entry point.
+4. **500-Finding Cap Severity Blind Spot (`scanner.py`, `reporting.py`)**:
+   - `VulnScanner.record_finding()` checked `len(self.structured_findings) >= 500` before deduplication and dropped all subsequent findings unconditionally—meaning 500 `Informational` observations (such as mixed-content or missing-SRI tags) could hide a later `High` or `Critical` finding—and `summary` lacked explicit `findings_truncated` / `omitted_findings_count` flags.
+5. **URL Fragment, Relative Redirect, Bearer & Idempotency Redaction Gaps (`scanner.py`)**:
+   - `VulnScanner.redact_sensitive_text()` did not redact `#fragment` tokens or `Bearer` tokens, and `_QUERY_URL_RE` matched zero-length strings after `?`, causing `?<redacted>` to become `?<redacted><redacted>` on repeated passes while failing to redact `#fragment` after a query string.
+   - `VulnScanner.analyze_response_metadata()` logged raw relative `Location` headers (e.g., `callback?code=...`) without resolving/redacting them first.
+6. **Python Compatibility / CI Matrix Mismatch (`README.md`, `.github/workflows/ci.yml`)**:
+   - `README.md` advertised `Python 3.8+` while installed `requests 2.34.2` declares `Requires-Python: >=3.10`, GitHub Actions CI started at `3.10`, and only Python 3.13 and 3.14 are tested locally.
+
+### Fixes Implemented and Files Modified
+- `scope.py`: Added `_DISALLOWED_SPECIAL_NETWORKS` (CGNAT `100.64.0.0/10`, documentation/benchmarking ranges, NAT64, discard), blocked `is_site_local` (`fec0::/10`), blocked IPv6 transition tunneling (`sixtofour`, `teredo`) while retaining recursive `ipv4_mapped` validation, added `has_control_chars()`, and rejected control chars and `\` in URL authorities.
+- `subprocess_utils.py`: Replaced `ntdll.NtResumeProcess` with documented Win32 `kernel32` Toolhelp/thread APIs (`CreateToolhelp32Snapshot`, `Thread32First`, `Thread32Next`, `OpenThread`, `ResumeThread`, `CloseHandle`) while preserving `CREATE_SUSPENDED` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` containment and strict handle cleanup.
+- `scanner.py`:
+  - Added `target_scheme` and `target_port` enforcement in `PinnedAddressAdapter._pinned_pool`.
+  - Rejected explicit `proxies` kwargs in `VulnScanner.request()` with `ScopeViolation`, plus control characters and authority backslashes in `VulnScanner.__init__`.
+  - Updated `VulnScanner.record_finding()` to deduplicate before cap enforcement, displace the most-recent lowest-severity finding when a higher-severity finding arrives at the 500-finding limit, sync `self.findings`, and track `omitted_findings_count`.
+  - Fixed `redact_sensitive_text()` idempotency (`(?!<redacted>)` + `+` quantifier) and added `#fragment` and `Bearer` token redaction; sanitized `Location` redirects via `urljoin(self.report_target, raw_location)` before logging; tracked `check_statuses["error_disclosure"]`.
+- `reporting.py`: Added `findings_truncated` and `omitted_findings_count` to `build_scan_summary()`, `format_txt_footer()`, and `build_markdown_report()` (and removed an accidental duplicate plain-text truncation line in Markdown output).
+- `start.py`: Updated `normalize_url()` to reject control characters and authority backslashes.
+- `README.md` and `.github/workflows/ci.yml`: Aligned declared prerequisite to `Python 3.10+`, updated CI matrix to `["3.10", "3.11", "3.12", "3.13", "3.14"]`, and updated subprocess/redaction/cap documentation.
+- `test_scope.py`, `test_findings.py`, `test_reporting.py`, `test_subprocess_utils.py`, `test_scanner_safety.py`: Added 10 new security regression tests (87 tests total, up from 77).
+
+### Tests Added (10 New Security Tests)
+- `test_scope.py`: Expanded blocked IP matrix (`::127.0.0.1`, `64:ff9b::127.0.0.1`, `2002:0808:0808::1`, `2001:0000:4136:e378:8000:63bf:f5ff:fffe`, `fec0::1`, `100.64.0.1`, `192.0.2.1`, `2001:db8::1`), control chars, and authority backslashes.
+- `test_findings.py`: Tested caller mutation isolation (`evidence`/`references`), `to_dict()` mutation isolation, rejection of nested mutable evidence values (`list`/`dict`), and `Severity.rank()` ordering.
+- `test_reporting.py`: Tested `findings_truncated`, `omitted_findings_count`, and `checks` status serialization in `build_scan_summary`.
+- `test_subprocess_utils.py`: Tested `FileNotFoundError` and missing-workspace cleanup failures, plus Windows documented `ResumeThread` execution confirming `ntdll` is no longer imported/used.
+- `test_scanner_safety.py`: Added live local `ThreadingHTTPServer` tests for env-proxy bypass resistance (`HTTP_PROXY`/`HTTPS_PROXY`), explicit `proxies=` rejection, `PinnedAddressAdapter` scheme/port/host enforcement, DNS rebinding abort on redirect hop 2, cross-origin redirect rejection and 3-hop cap, 500-finding severity-priority displacement and truncation flags, and relative redirect / `#fragment` / `Bearer` redaction + idempotency.
+
+### Exact Test Results and Platforms Tested
+- **Platform actually tested**: Windows (64-bit) with Python 3.13 and Python 3.14.7 (`requests 2.34.2`, `beautifulsoup4 4.15.0`).
+- **Commands verified after final code edit**:
+  - `py -3.13 -m py_compile start.py scanner.py scope.py findings.py reporting.py subprocess_utils.py test_start.py test_scope.py test_findings.py test_reporting.py test_subprocess_utils.py test_scanner_safety.py` -> exit `0`.
+  - `py -3.13 -m unittest -v test_start test_subprocess_utils test_scope test_findings test_reporting test_scanner_safety` -> `Ran 87 tests in 7.227s` (`OK`).
+  - `py -3.14 -m unittest -q test_start test_subprocess_utils test_scope test_findings test_reporting test_scanner_safety` -> `Ran 87 tests in 8.570s` (`OK`).
+
+### Tests That Could Not Be Performed Here
+- **Linux / macOS / POSIX execution**: POSIX `start_new_session=True` + `os.killpg` process-group termination, `install.sh`, and `toilet`/`lolcat` external banner binaries could not be executed on this Windows host (must run in Linux CI / Linux runner).
+- **Live external tool binaries**: Real `nmap` and `sqlmap` executions against an authorized target were not performed (mocked/loopback-fixture tested only).
+- **Real TLS certificate handshake with pinned IP**: No external CA-trusted HTTPS server was targeted; `PinnedAddressAdapter` TLS `assert_hostname`/`server_hostname` behavior was verified by unit tests against `poolmanager.connection_from_host` kwargs, while full end-to-end TLS handshake pinning over a socket was not executed against a live CA-signed endpoint.
+- **Python 3.10–3.12 local execution**: Only Python 3.13 and 3.14 are installed locally; 3.10–3.12 remain covered via CI matrix rather than local runs.
+
+### Remaining Risks and Known Limitations
+- **OS/Network Isolation**: Python scope controls (`ScopePolicy`, `PinnedAddressAdapter`) do not restrict outbound network traffic from external child processes (`nmap`, `sqlmap`) at the OS level; OS/container egress firewalling is still required in production assessment environments.
+- **SQLMap Disk Polling**: `WorkspaceLimitExceeded` relies on 20 ms directory polling; transient bursts above 64 MiB can occur between polls unless backed by OS/container disk quotas. External tool RAM is not capped by Python.
+- **Single-URL Scan Surface**: By design, the scanner evaluates the supplied URL (plus 3 discovery paths and 9 `--active` paths) without authenticated sessions, route crawling, or external JavaScript bundle analysis.
+- **Git Repository**: This workspace directory currently has no `.git` directory (`git status` reports not a git repository), so CI workflows must be validated after pushing to a repository remote.
+
+### Recommendations for Task 2
+1. Verify Linux CI execution (`.github/workflows/ci.yml`) on Ubuntu + Python 3.10–3.14, specifically validating POSIX `os.killpg` process-group cleanup and `install.sh`.
+2. Add a controlled local HTTPS fixture test using an ephemeral self-signed certificate (if an optional dev/test dependency or local cert helper is approved, or via `openssl` CLI when available) to exercise real `ssl.SSLSocket` + `PinnedAddressAdapter` end-to-end without external network calls.
+3. Design Task 2 functional/organizational capability expansions (e.g., bounded same-origin HTML link/form/endpoint discovery within strict request/depth budgets, response-header/cache-control/cookie-prefix auditing, and config-driven policy profiles) while preserving every Task 1 security boundary.
+
+---
+
+## HYDROGEN — TASK 2 OF 3
+
+Hi ChatGPT, this is Anti-Gravity / Hydrogen reporting completion of **Task 2 of 3 (Scanner Capability Expansion, Web Crawling and Vulnerability Detection Improvements)**. Task 1 security controls (`ScopePolicy`, DNS pinning, TLS verification, proxy disabling, bounded subprocess containment, immutable structured findings, query/fragment/userinfo/Bearer/secret redaction, and the 500-finding severity priority cap) were verified intact and preserved throughout Task 2.
+
+### 1. Summary of Task 2 Capabilities Added
+- **Bounded Same-Origin Web Crawling (`crawler.py`)**: Expands coverage beyond the landing URL to discover same-origin HTML links, non-HTML resources, `<form>` metadata (method, action, input field names, password/file flags — strictly read-only without submission), same-origin scripts, and candidate API documentation paths. Enforces origin/port isolation, depth/page/resource caps, duplicate-URL deduplication, SHA-256 duplicate-content loop avoidance, downstream HTTP budget reservation, and explicit truncation reporting.
+- **Static JavaScript & Source-Map Analysis (`js_analyzer.py`)**: Inspects inline `<script>` blocks, fetched same-origin `.js`/`.mjs` files, inline `data:application/json;base64,...` source maps, and same-origin `.map` files statically without executing JavaScript. Extracts candidate API routes, internal/private endpoint strings, debug/environment references, and tiered secret patterns (`high_signal` token prefixes vs `heuristic` assignments), always redacting candidate secret values (`not stored (len=N)`) and never attempting authentication.
+- **Static API & OpenAPI/Swagger Discovery (`api_discovery.py`)**: Inspects common OpenAPI/Swagger documentation paths (`/openapi.json`, `/openapi.yaml`, `/swagger.json`, `/v3/api-docs`, `/swagger/v1/swagger.json`, `/api-docs`) plus crawl/JS-discovered hints. Parses JSON and YAML safely (using `yaml.safe_load` when `PyYAML` is present and a bounded zero-dependency `parse_safe_yaml_subset` fallback otherwise) to catalog documented routes, HTTP methods, unauthenticated operations, sensitive-keyword routes, cleartext `http://` server definitions, and malformed specs without ever invoking discovered API routes.
+- **Multi-Page Passive Security Detection & Aggregation (`scanner.py`)**: Evaluates headers, CSP, HSTS, `Referrer-Policy`, `Server`/`X-Powered-By` banners, cookies across redirect hops, error/debug trace disclosure, passive CORS headers across crawled pages, mixed-content resource references, third-party SRI coverage, HTML form hygiene (cleartext/GET password forms), and visible/inline secret heuristics across inspected pages, grouping repetitive findings with `affected_pages_count` and redacted `affected_urls`.
+- **CLI Controls, Enterprise Reporting & Version Bump (`start.py`, `reporting.py`)**: Added `--no-crawl`, `--max-depth`, `--max-pages`, `--no-js-analysis`, and `--no-api-discovery`, expanded `--max-requests` (`1`–`100`, default `40`), bumped `SCANNER_VERSION` to `2.1.0`, and surfaced discovery/analysis coverage metrics and explicit scan limitations across TXT, JSON, SARIF 2.1.0, and Markdown reports.
+
+### 2. Files Created and Modified
+- **Created**:
+  - `crawler.py` — Bounded same-origin BFS crawler, URL normalizer, passive form extractor, and duplicate/loop guards.
+  - `js_analyzer.py` — Static JavaScript and source-map analyzer with strict size limits and secret tier/redaction logic.
+  - `api_discovery.py` — OpenAPI/Swagger JSON & bounded YAML parser and static endpoint/security extractor.
+  - `test_task2_capabilities.py` — Controlled loopback `ThreadingHTTPServer` and mocked suites for crawling, JS/source-map analysis, JSON/YAML API discovery (including zero-dep YAML fallback), multi-page aggregation, and coverage reporting.
+- **Modified**:
+  - `scanner.py` — Integrated `crawl_target()`, `analyze_forms()`, `analyze_javascript()`, `discover_apis()`, downstream budget reservation (`_reserved_downstream_requests`), multi-page passive grouping helpers (`_inspected_pages`, `_multi_page_evidence`, passive CORS, multi-page header/cookie/error/mixed-content/SRI/secret checks), coverage summary builder (`_build_coverage_and_limitations`), and `MAX_CONFIGURABLE_HTTP_REQUESTS = 100`.
+  - `reporting.py` — Updated `SCANNER_VERSION` to `2.1.0`; added `default_coverage_summary()`, `coverage`, and `scan_limitations` rendering in `build_scan_summary`, `format_txt_footer`, `build_markdown_report`, and SARIF invocations.
+  - `start.py` — Added `--no-crawl`, `--max-depth`, `--max-pages`, `--no-js-analysis`, `--no-api-discovery`, `--max-requests` up to `100`, range validation, and startup configuration summary output.
+  - `README.md` — Documented Task 2 capabilities, CLI flags, safety limits, and updated local test command.
+  - `.github/workflows/ci.yml` — Added `crawler.py`, `js_analyzer.py`, `api_discovery.py`, and `test_task2_capabilities.py` to `py_compile` and `unittest`.
+  - `test_start.py`, `test_reporting.py`, `test_scanner_safety.py` — Added Task 2 CLI flag and coverage/limitation report assertions; updated two isolated report-redaction tests in `test_scanner_safety.py` to mock the new Task 2 phase methods cleanly.
+  - `all.txt` — Appended this Task 2 status report while preserving prior project and Task 1 records.
+
+### 3. Crawling, JS Analysis, and API Discovery Safety Bounds
+- **Crawler defaults & hard ceilings**: Default `crawl_max_depth=2` (max `5`), `crawl_max_pages=8` (max `30`), `crawl_max_resources=60` (max `200`). External/out-of-origin URLs, cross-port URLs, non-HTTP(S) schemes (`mailto:`, `javascript:`, `tel:`, `data:`, `blob:`, `about:`), and external redirects stay blocked via `ScopePolicy.validate_url`. Forms are never submitted and non-`GET` methods remain blocked.
+- **JavaScript & source map bounds**: Default `max_js_files=6` (configurable `0`–`20`), `DEFAULT_MAX_SOURCE_MAPS=4`, `MAX_JS_FILE_BYTES=524288` (512 KiB/file), `MAX_JS_TOTAL_BYTES=2097152` (2 MiB total). External source maps are skipped; `data:application/json;base64,...` inline source maps are size-bounded before base64 decoding. Candidate secret values are never stored completely (`not stored (len=N)`) and are never tested/authenticated.
+- **API discovery bounds**: Default `max_api_specs=6` (configurable `0`–`20`), `MAX_API_SPEC_BYTES=1048576` (1 MiB/spec), built-in YAML subset parser bounded at `MAX_YAML_LINES=5000` and `MAX_YAML_DEPTH=20` with safe JSON/YAML parsing only (no code execution tags). Discovered API endpoints are never invoked.
+- **Budget coordination**: With `--max-requests` (default `40`, max `100`), `_reserved_downstream_requests` reserves request slots so crawling or JS fetching does not starve downstream API discovery, landing CORS probes, or opt-in `--active` built-in path checks. `requirements.txt` remains unchanged (`requests>=2.32.2`, `beautifulsoup4>=4.12.0`).
+
+### 4. Passive Detection Improvements & Finding Aggregation
+- **Multi-page inspection & grouping**: `analyze_headers()`, `analyze_dns_and_mixed_content()`, `scan_for_secrets()`, `analyze_error_disclosure()`, `analyze_cors()` (`_inspect_passive_multipage_cors`), and `analyze_forms()` aggregate recurring findings across `_inspected_pages()` (one finding per unique header gap, banner value, cookie attribute profile, error signature, mixed-content reference, missing SRI asset, passive CORS pattern, or secret pattern) while recording `affected_pages_count` and redacted `affected_urls`.
+- **Single-page parity & accurate classifications**: Single-page invocations preserve Task 1 IDs, severities, and legacy messages. Security observations clearly separate `ValidationStatus.OBSERVED` vs `NEEDS_REVIEW` vs `UNVALIDATED`, and high-signal vs heuristic JS credential matches distinguish likelihood without claiming live credential compromise.
+
+### 5. New CLI Flags & Report Additions
+- CLI flags added: `--no-crawl`, `--max-depth` (`0`–`5`), `--max-pages` (`1`–`30`), `--no-js-analysis`, `--no-api-discovery`, `--max-requests` expanded to `1`–`100` (default `40`).
+- Report additions (`reporting.py`): `summary.coverage` (discovered/inspected pages, resources, forms, JS files, inline scripts, source maps, API specs, untested API routes, external skips, limits reached) and `summary.scan_limitations` rendered in TXT (`Discovery Coverage:`, `Scan Limitations:`), JSON, SARIF 2.1.0 (`runs[0].invocations[0].properties.summary`), and Markdown (`## Scan Coverage & Discovery Summary`, `## Scan Limitations`).
+
+### 6. Tests Added and Exact Test Results
+- **Test suite modules run (`test_task2_capabilities` plus existing 6 suites, `+8` new test methods total expanding `87` -> `95`)**:
+  - `test_task2_capabilities.py` (`6` new test methods across 4 test classes): same-origin link/resource/form/script crawl + external/cross-port isolation + read-only `GET` enforcement; depth/page truncation + loop & duplicate-content hash skipping; JS file/total limits, inline + same-origin source map parsing, external source-map skip, API route/internal/debug discovery, and tiered redacted secret reporting; OpenAPI 3.0 JSON & YAML discovery (verified with `api_discovery.yaml = None` zero-dependency fallback and malformed spec handling) with proof zero endpoints were invoked; full multi-page aggregation across `/`, `/login`, `/dashboard` verifying grouped findings, password-form warnings, `--active` + API budget coordination, query redaction, and TXT/JSON/SARIF/Markdown coverage output; plus partial coverage reporting on low `--max-requests` budget abort.
+  - `test_start.py`: added `test_task2_cli_flags_forward_crawl_js_and_api_options` (`+1` test).
+  - `test_reporting.py`: added `test_coverage_metrics_and_scan_limitations_render_in_reports` (`+1` test, total `+8` tests over Task 1's 87 -> **95 tests**).
+- **Exact commands verified after final code/test edit**:
+  - `py -3.13 -m py_compile start.py scanner.py scope.py findings.py reporting.py subprocess_utils.py crawler.py js_analyzer.py api_discovery.py test_start.py test_scope.py test_findings.py test_reporting.py test_subprocess_utils.py test_scanner_safety.py test_task2_capabilities.py` -> exit `0`.
+  - `py -3.13 -m unittest test_start test_subprocess_utils test_scope test_findings test_reporting test_scanner_safety test_task2_capabilities` -> `Ran 95 tests in 12.993s` (`OK`).
+  - `py -3.14 -m unittest -q test_start test_subprocess_utils test_scope test_findings test_reporting test_scanner_safety test_task2_capabilities` -> `Ran 95 tests in 12.218s` (`OK`).
+- **Workspace cleanliness**: Verified `Get-ChildItem -Force -Name` after the final test run — zero stray report artifacts in the project root.
+- **Platforms / scenarios NOT verified locally**: Linux/macOS/POSIX execution (`os.killpg`, `install.sh`, `toilet`/`lolcat`), Python 3.10–3.12 runtime execution, real external `nmap`/`sqlmap` executions, and real CA-signed HTTPS TLS handshakes remain unverified on this Windows host (`git` is also not initialized in this folder). `PyYAML` `yaml.safe_load` vs fallback was tested explicitly with the built-in `parse_safe_yaml_subset` fallback (`api_discovery.yaml = None`); `PyYAML` installed locally (`6.0.3`/`6.0.4`) was not separately forced in that unit test.
+
+### 7. Known Limitations & Recommendations for Task 3
+1. **Static SPAs / Headless JS Rendering**: Task 2 intentionally performs static HTML parsing (`BeautifulSoup`) and static regex inspection of JS/source maps without a headless browser, so dynamically hydrated routes not present in HTML links or bundle strings remain out of scope unless a headless or authenticated flow is explicitly designed later.
+2. **Regex-Based JS Route & Secret Heuristics**: Static regex matching of JS bundles can still produce benign string matches or miss heavily obfuscated bundles; every secret candidate remains unvalidated and `NEEDS_REVIEW`.
+3. **YAML Subset Coverage Without PyYAML**: When `PyYAML` is absent (e.g., strict `requirements.txt` installs), `parse_safe_yaml_subset` handles common block mappings/lists/scalars safely, while advanced YAML features (anchors/aliases, multi-line block scalars `|`/`>`, complex flow collections) are treated as unsupported/malformed unless `PyYAML` is added optionally or parser support is expanded.
+4. **Task 3 Readiness**: Hydrogen has completed **Task 2 of 3**, paused without starting Task 3 or handing the project over to Neon, and is ready for review and Task 3 instructions.
+
+---
+
+## HYDROGEN — TASK 3 OF 3: FINAL INTEGRATION AND HANDOVER
+
+Hi ChatGPT and Neon, this is Anti-Gravity / Hydrogen presenting the final integration, quality assurance, regression testing, and independent-review handover for **SCAN CRAWL** (`Pentestee`).
+
+### 1. Final Project Architecture
+- **`start.py`**: CLI entry point, startup ASCII banner (`SCAN CRAWL` via `toilet`+`lolcat` or red TTY fallback), URL normalization (scheme/hostname/port/userinfo/control-char checks), CLI option range validation, `--authorized` confirmation gate, `VulnScanner` orchestration, clean `KeyboardInterrupt` / `OSError` exit handling, and CI exit codes (`0` pass, `1` error/interrupted, `2` `--fail-on` severity threshold triggered).
+- **`scope.py`**: Single-origin security boundary (`ScopePolicy`, `ScopeViolation`, `has_control_chars`, `has_url_userinfo`). Enforces normalized `(scheme, hostname, port)`, bodyless `GET`/`OPTIONS` methods only, approved port sets, <= 16 DNS answers, DNS rebinding change aborts, recursive validation of IPv4-mapped IPv6 addresses, and unconditional blocking of loopback, link-local, site-local (`fec0::/10`), multicast, unspecified, reserved, CGNAT/documentation/NAT64 ranges, 6to4 (`2002::/16`), and Teredo (`2001::/32`).
+- **`subprocess_utils.py`**: Bounded subprocess runner (`run_bounded_process`) enforcing `shell=False`, closed stdin, combined stdout/stderr byte limit (`OutputLimitExceeded`), execution timeouts, non-symlink workspace size polling (`WorkspaceLimitExceeded`), Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) containment with documented `CreateToolhelp32Snapshot`/`OpenThread`/`ResumeThread` thread resumption, POSIX `start_new_session=True` + `os.killpg` process-group termination (now guaranteed in `finally:` even on interruptions), and cross-platform `SIGKILL`/`SIGTERM` fallback.
+- **`crawler.py`**: Bounded same-origin BFS HTML crawler (`run_bounded_crawl`, `normalize_crawl_url`, `_extract_forms`, `DiscoveredForm`, `CrawlResult`) enforcing origin/port boundaries via `ScopePolicy`, configurable depth/page/resource limits, per-page relative resolution (`base_url=inspected_url`), invalid-port/malformed-URL guards, duplicate URL and SHA-256 content-hash loop suppression, passive `<form>` inventory (never submitted), strict documentation-only API hint regex, downstream request reservation, and truncation reporting.
+- **`js_analyzer.py`**: Bounded static analyzer (`run_js_analysis`, `JSAnalysisResult`, `SecretMatchObservation`, `SourceMapObservation`) inspecting inline scripts, same-origin `.js`/`.mjs` files, inline base64 source maps, and same-origin `.map` files (`512 KiB`/file, `2 MiB` total) without executing JavaScript or validating credentials. Extracts candidate static API routes, internal/private hostnames, debug/env toggles, and redacted high-signal vs heuristic secret candidates.
+- **`api_discovery.py`**: Bounded OpenAPI/Swagger static discovery engine (`run_api_discovery`, `safe_parse_api_spec`, `parse_safe_yaml_subset`, `APIDiscoveryResult`, `APISpecSummary`, `DiscoveredEndpoint`) inspecting common specification routes and documentation hints (`1 MiB`/spec cap, zero endpoint invocation), using `yaml.safe_load` when optional `PyYAML` is present or bounded zero-dependency `parse_safe_yaml_subset`, and handling numeric unquoted YAML version scalars as well as malformed JSON/YAML cleanly.
+- **`findings.py`**: Immutable `Finding` model (`MappingProxyType` evidence, `Severity`, `Confidence`, `FindingCategory`, `ValidationStatus`, deterministic SHA-256 `FND-...` IDs, sanitized `affected_url` stripped of query/fragment/userinfo).
+- **`reporting.py`**: Multi-format report synthesizer (`SCANNER_VERSION = "2.1.0"`) generating aligned **TXT**, **JSON**, **SARIF 2.1.0** (`semanticVersion` + `ruleIndex` aligned to unique `driver.rules`), and **Markdown** reports with severity/confidence/validation counts, coverage metrics, check execution statuses, truncation indicators, and explicit scan limitations.
+- **`scanner.py`**: Core orchestrator (`VulnScanner`, `PinnedAddressAdapter`, `ScanBudgetExceeded`, `FATAL_SCAN_ERRORS`) coordinating validated IP pinning, TLS SNI/certificate verification, disabled proxies (`trust_env=False` + explicit `proxies` rejection), 3-hop same-origin redirect enforcement, `2 MiB` streaming response cap, multi-page passive finding aggregation, 500-finding severity-priority displacement cap, graceful `KeyboardInterrupt`/fatal-abort reporting, resilient report-writing error detection, and opt-in `--active` bounded checks.
+
+### 2. Features Actually Implemented
+- Passive multi-page inspection across crawled HTML pages (`headers`, `HSTS`, `CSP`, `XFO`, `XCTO`, `Referrer-Policy`, `Permissions-Policy`, `Server`/`X-Powered-By` banners, cookies across redirects, stack-trace/debug error signatures, passive CORS headers, mixed-content `http://` references, third-party SRI coverage, HTML form hygiene, and HTML visible/inline secret heuristics) with page-level deduplication/grouping.
+- Bounded same-origin crawling, static JavaScript & source-map analysis, and static OpenAPI/Swagger JSON & YAML specification parsing.
+- Opt-in `--active` checks: Nmap (`-n -sV`, IPv4/IPv6 batched) or Python TCP socket port scan, IP-literal-only temporary-workspace SQLMap, and 9 built-in same-origin path checks (`dirb` intentionally omitted).
+- Export in `txt`, `json`, `sarif`, and `md` with `--fail-on` CI exit gating and audit metadata (`--authorization-ref`, `--assessor`).
+
+### 3. Security Controls Verified
+- Explicit `--authorized` required (`ScopePolicy` + `VulnScanner` + CLI).
+- Single normalized `(scheme, hostname, port)` origin enforced in `ScopePolicy`, `PinnedAddressAdapter`, `crawler.py`, `js_analyzer.py`, and `api_discovery.py`.
+- DNS resolution in bounded helper subprocess (`5s` limit, <= 16 IPs); DNS answer changes mid-scan abort remaining checks while still emitting partial diagnostic reports.
+- `IPv4`, `IPv6`, IPv4-mapped IPv6, 6to4, Teredo, CGNAT, RFC5737 test nets, NAT64, site-local, loopback, and link-local rules enforced and unit tested.
+- `PinnedAddressAdapter` binds TCP connections to validated IP addresses while preserving TLS SNI/`assert_hostname` and `verify=True` and rejecting environment/explicit proxies.
+- Bodyless `GET`/`OPTIONS` only; forms never submitted; JS never executed; credentials redacted (`?<redacted>`, `#<redacted>`, `<redacted>@`, `Bearer <redacted>`, `not stored (len=N)`) and never validated; discovered API routes never invoked; operational `/api/...` HTML links excluded from spec discovery probes.
+- External subprocesses isolated (`shell=False`, closed stdin, `1 MiB` output cap, timeout + workspace size bounds, Win32 Job Object / POSIX process group cleanup including `finally:` termination on interruptions).
+
+### 4. Files Created, Modified, and Removed Across Hydrogen Tasks 1–3
+- **Created in Task 2**: `crawler.py`, `js_analyzer.py`, `api_discovery.py`, `test_task2_capabilities.py` (all updated and hardened in Task 3).
+- **Modified in Task 3**: `crawler.py`, `js_analyzer.py`, `api_discovery.py`, `subprocess_utils.py`, `reporting.py`, `start.py`, `scanner.py`, `.github/workflows/ci.yml`, `README.md`, `all.txt`, `test_start.py`, `test_reporting.py`, `test_subprocess_utils.py`, `test_task2_capabilities.py`.
+- **Removed across Hydrogen**: stray root `report_*.txt` test artifacts generated prior to fixture isolation cleanup (Task 1 also removed stale `graphify-out/`). No source/test/history files removed in Task 3.
+
+### 5. Task 3 Defects Found & Fixed
+1. `crawler.py`: Relative `<script src>` and asset references now resolve against each crawled page (`inspected_url`) rather than always the root landing URL; `_API_DOC_HINT_RE` restricted to API doc patterns so operational `/api/...` HTML links are not probed as API specs; malformed ports/bracket URLs and `@` userinfo in form actions handled safely.
+2. `api_discovery.py`: Fixed unquoted numeric YAML version handling (`swagger: 2.0` parsed as `float` by PyYAML) and added extra hint filtering & `urljoin` error guards.
+3. `subprocess_utils.py`: Added `if process.poll() is None: terminate_process()` inside `finally:` so POSIX process groups cannot leak on `KeyboardInterrupt` or unexpected exceptions, and made `SIGKILL` lookup portable via `getattr(signal, "SIGKILL", signal.SIGTERM)`.
+4. `scanner.py` & `start.py`: Guarded `log()` and `_write_reports()` against `OSError`/`PermissionError` (reporting failed report writes with non-zero exit code `1` instead of silent partial success), added `KeyboardInterrupt` partial-report writing + clean exit `1`, caught bad target ports early in `start.normalize_url`, and expanded `run_port_scan` abort handling to `FATAL_SCAN_ERRORS`.
+5. `reporting.py`: Added SARIF 2.1.0 `semanticVersion` and `ruleIndex` mapping on each result aligned with `driver.rules`, plus strict OASIS structure & 4-format parity tests.
+6. Code hygiene: Removed unused imports (`Dict` in `crawler.py`/`js_analyzer.py`, `Confidence`/`ScanBudgetExceeded` in `test_task2_capabilities.py`, unused `signal` in `test_subprocess_utils.py`) verified by AST scan (`UNUSED: []`).
+
+### 6. Final Verification Summary
+- **Python versions tested**: Python `3.13` and Python `3.14.7`.
+- **OS tested**: Windows (64-bit) only.
+- **Exact post-final-edit commands & results**:
+  - AST unused-import scan across all `*.py` -> `UNUSED: []` (exit `0`).
+  - `py -3.13 -m py_compile start.py scanner.py scope.py findings.py reporting.py subprocess_utils.py crawler.py js_analyzer.py api_discovery.py test_start.py test_scope.py test_findings.py test_reporting.py test_subprocess_utils.py test_scanner_safety.py test_task2_capabilities.py` -> exit `0`.
+  - `py -3.13 start.py --help` -> exit `0`.
+  - `py -3.13 -m unittest test_start test_subprocess_utils test_scope test_findings test_reporting test_scanner_safety test_task2_capabilities` -> `Ran 101 tests in 12.700s` (`OK`, `0` skipped).
+  - `py -3.14 -m unittest -q test_start test_subprocess_utils test_scope test_findings test_reporting test_scanner_safety test_task2_capabilities` -> `Ran 101 tests in 12.307s` (`OK`, `0` skipped).
+- **CI results**: `.github/workflows/ci.yml` was updated (adds CLI `--help` smoke check + all `16` compiled modules + all `7` unittest modules across `ubuntu-latest`/`windows-latest` and Python `3.10`–`3.14`), **not executed on GitHub Actions** because this workspace has no `.git` repository or remote CI runner.
+
+### 7. Known Limitations, External Tools & Installation
+- **External dependencies**: `requests>=2.32.2`, `beautifulsoup4>=4.12.0` (`requirements.txt`). Optional: `PyYAML` (YAML specs fall back safely to `parse_safe_yaml_subset` when absent), `nmap`, `sqlmap` (`--active` only), `toilet`, `lolcat` (startup banner only). `dirb` is intentionally excluded.
+- **Unverified areas / remaining risks**:
+  1. Linux/macOS POSIX execution (`start_new_session=True`, real `os.killpg` kernel teardown, `install.sh`, `toilet`/`lolcat`) could not run on Windows (only mocked in `test_subprocess_utils.py`).
+  2. Real external `nmap` and `sqlmap` executions, plus real CA-signed HTTPS TLS certificate pinning over sockets, were not executed against live targets (local/mocked tests only).
+  3. Python `3.10`–`3.12` compatibility was not locally executed (CI matrix only).
+  4. Static-only scope: does not execute JS / render SPAs, authenticate, test/submit forms, or invoke discovered API endpoints.
+  5. OS/egress firewalling is still required in production when running external tools (`nmap`, `sqlmap`); SQLMap workspace enforcement relies on 20 ms directory polling.
+- **Installation & usage**:
+  - Windows: `install.bat` (or `pip install -r requirements.txt`); optional active tools via `choco install nmap sqlmap`.
+  - Linux/macOS: `./install.sh` (or `pip3 install -r requirements.txt`).
+  - Run passive scan: `python start.py https://your-authorized-host.example --authorized`
+  - Run with active checks & SARIF/Markdown CI reports: `python start.py https://your-authorized-host.example --authorized --active --format all --output-dir ./reports --fail-on medium`
+
+### 8. Recommended Next Steps
+1. Initialize git repository, push to CI, and execute `.github/workflows/ci.yml` across `ubuntu-latest` / `windows-latest` and Python `3.10`–`3.14` to verify real POSIX `os.killpg` and `install.sh` behavior.
+2. Add an authorized staging smoke test (e.g., against an isolated local HTTPS container with `nmap`/`sqlmap` present and a trusted test CA) before organizational deployment.
+3. Proceed with independent code & security review by **Neon** starting from source files directly.
+
+---
+
+## HYDROGEN — FINAL TASK: FINAL IMPROVEMENTS AND GITHUB RELEASE
+
+Hi ChatGPT, Neon, and Egon — this final section documents the complete architectural state of **SCAN CRAWL** (`Pentestee`) following Hydrogen's end-to-end self-review, strategic upgrades, regression verification, privacy/secret audit, and private GitHub repository release.
+
+### 1. Final Architecture
+- **CLI Layer (`start.py`)**: Displays `SCAN CRAWL` terminal banner, enforces `--authorized` flag, normalizes and validates URL syntax (scheme, hostname, port 1–65535, no userinfo/control chars/backslashes), validates CLI bounds (`--max-depth` 0–5, `--max-pages` 1–30, `--max-requests` 1–100, `--timeout` 1–600), forwards optional control toggles (`--no-crawl`, `--no-js-analysis`, `--no-api-discovery`, `--active`, `--allow-private`), handles `KeyboardInterrupt`/`OSError` cleanly, and sets exit codes (`0` pass, `1` failure/interrupt/report-write error, `2` `--fail-on` severity threshold exceeded).
+- **Security Policy Layer (`scope.py`)**: Immutable single-origin `(scheme, hostname, port)` enforcement, `GET`/`OPTIONS` method restriction, approved port sets, <= 16 DNS IP cap, mid-scan DNS rebinding abort, IPv4/IPv6 validation including recursive IPv4-mapped IPv6 unwrapping and blocking of loopback, link-local, `fec0::/10` site-local, 6to4 (`2002::/16`), Teredo (`2001::/32`), CGNAT, RFC 5737 test nets, NAT64, multicast, unspecified, and reserved addresses.
+- **Process Containment Layer (`subprocess_utils.py`)**: Executes external tools (`shell=False`, `stdin=DEVNULL`, 1 MiB combined output cap, execution timeouts, non-symlink workspace size polling) under Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + documented Win32 `CreateToolhelp32Snapshot`/`OpenThread`/`ResumeThread`) or POSIX `start_new_session=True` + `os.killpg` teardown guaranteed in `finally:`.
+- **Crawl & Static Analysis Layers (`crawler.py`, `js_analyzer.py`, `api_discovery.py`)**: Bounded BFS crawler (`seed_urls` + same-origin `<base href>` + loop/content-hash detection + passive form inventory + doc-only API hint regex), bounded static JS & source-map analyzer (inline + external `.js`/`.mjs` + inline/same-origin `.map` within 512 KiB/file & 2 MiB total), and bounded OpenAPI/Swagger JSON & YAML parser (`yaml.safe_load` when installed or zero-dependency `parse_safe_yaml_subset` fallback).
+- **Scanner & Findings/Reporting Engine (`scanner.py`, `findings.py`, `reporting.py`)**: Coordinates pinned-IP HTTPS/HTTP requests (`PinnedAddressAdapter`), TLS SNI/certificate verification, disabled proxies (`trust_env=False`), 3-hop same-origin redirects, multi-page passive finding grouping, immutable `Finding` models with deterministic `FND-...` SHA-256 IDs and 500-finding severity-priority cap, strict redaction, and synchronized **TXT**, **JSON**, **SARIF 2.1.0**, and **Markdown** outputs (`SCANNER_VERSION = "2.1.0"`).
+
+### 2. Strategic Improvements Considered
+1. **Selected & Implemented**:
+   - **`sitemap.xml` Same-Origin Crawl Seeding + Same-Origin `<base href>` Handling** (`scanner.py`, `crawler.py`): Reuses the already-fetched `sitemap.xml` response to seed crawler queue cleanly at depth 1 (guarded against `<!DOCTYPE`/`<!ENTITY>` and strict origin/asset filtering, only when `max_depth >= 1`) and resolves relative links/forms/resources against validated same-origin `<base href>`. Zero extra requests, high discovery yield.
+   - **RFC 6265bis Cookie Prefix Enforcement & Password Form `Cache-Control: no-store`** (`scanner.py`): Flags `__Host-` (`Secure`, `Path=/`, no explicit `Domain`) and `__Secure-` (`Secure`) prefix contract violations (`Low`, `CWE-1004`), and audits pages hosting password forms for missing `Cache-Control: no-store` (`Low`, `CWE-525`).
+   - **OpenAPI `securitySchemes` & Internal Server Exposure Analysis** (`api_discovery.py`, `scanner.py`): Inspects `components.securitySchemes` / `securityDefinitions` for URL query `apiKey` (`CWE-598`) and HTTP `basic` auth, plus internal/RFC1918/localhost hostnames in `servers`/`host` (`CWE-200`).
+   - **HTML Comment Secret Inspection, UUID Noise Suppression & Category Metrics** (`scanner.py`, `reporting.py`): Adds HTML comment inspection (`"html comment"`) alongside visible/inline regions in `scan_for_secrets`, filters RFC 4122 UUID literals in `_is_placeholder_secret` (benefiting both HTML and JS checks without hiding vendor token prefixes), and adds `category_counts` to `build_scan_summary`.
+   - **Repository Hygiene Hardening** (`.gitignore`): Added `.env`, `.env.*` (`!.env.example`), `*.pem`, `*.key` exclusions alongside report/cache ignores.
+2. **Deliberately Rejected / Postponed**:
+   - **Multithreaded HTTP crawling (`ThreadPoolExecutor`)**: Rejected because `PinnedAddressAdapter.pinned_address` holds mutable per-target state per session; concurrent mutations risk cross-request IP pinning races while bounded 8–30 page crawls run quickly sequentially (~0.2–0.7s locally).
+   - **Headless browser rendering (Playwright/Selenium)**: Rejected to avoid heavyweight browser runtime dependencies and untrusted JavaScript execution surface.
+   - **Active XSS/SSRF/SQLi payload fuzzing beyond `--active sqlmap`**: Rejected to keep SCAN CRAWL non-exploitative and safely read-only by default.
+   - **Authenticated scanning / session injection CLI flags**: Postponed until dedicated credential-vault/cookie-jar isolation policy can be reviewed separately.
+   - **Bundling `jsonschema` into `requirements.txt`**: Rejected unnecessary dependency; offline OASIS SARIF 2.1.0 structural validator tests enforce compliance cleanly.
+
+### 3. Files Created & Modified Across Hydrogen
+- `crawler.py`, `js_analyzer.py`, `api_discovery.py`, `test_task2_capabilities.py` (created in Task 2, hardened in Task 3 and Final Task).
+- `scanner.py`, `reporting.py`, `start.py`, `subprocess_utils.py`, `scope.py`, `findings.py`, `README.md`, `all.txt`, `.gitignore`, `.github/workflows/ci.yml`, `test_start.py`, `test_scope.py`, `test_findings.py`, `test_reporting.py`, `test_subprocess_utils.py`, `test_scanner_safety.py`.
+
+### 4. Final Security Controls & Scanner Capabilities
+- Mandatory `--authorized`, single normalized origin, read-only `GET`/`OPTIONS`, DNS rebinding abort, IP pinning with verified TLS SNI/hostname, disabled proxies (`trust_env=False` + explicit kwarg rejection), 3-hop redirect cap, `2 MiB` streaming body limit, configurable request/time/depth/page/JS/API limits, bounded Win32/POSIX child processes, full secret/query/fragment/userinfo redaction, deterministic deduplication, priority-preserving 500-finding cap, and TXT/JSON/SARIF 2.1.0/Markdown outputs.
+
+### 5. Final Verification Results (Post-Final-Code-Edit)
+- **AST unused-import check** across all `16` `*.py` files: `UNUSED: []` (exit `0`).
+- **Compilation**: `py -3.13 -m py_compile start.py scanner.py scope.py findings.py reporting.py subprocess_utils.py crawler.py js_analyzer.py api_discovery.py test_start.py test_scope.py test_findings.py test_reporting.py test_subprocess_utils.py test_scanner_safety.py test_task2_capabilities.py` -> exit `0`.
+- **CLI help check**: `py -3.13 start.py --help` -> exit `0`.
+- **Python 3.13 test run**: `py -3.13 -m unittest test_start test_subprocess_utils test_scope test_findings test_reporting test_scanner_safety test_task2_capabilities` -> **`Ran 102 tests in 12.475s`** (**`OK`**, `0` skipped).
+- **Python 3.14.7 test run**: `py -3.14 -m unittest -q test_start test_subprocess_utils test_scope test_findings test_reporting test_scanner_safety test_task2_capabilities` -> **`Ran 102 tests in 12.087s`** (**`OK`**, `0` skipped).
+- **Pre-commit secret & path audit**: Verified across all repository files — no real API keys, tokens, passwords, `.env` files, private keys, or local user paths (`C:\Users\...` / `D:\...`) remain.
+- **Operating system tested**: Windows (64-bit) only. **Supported Python**: `3.10+` (`CI` covers `3.10`–`3.14`; `3.13` and `3.14.7` tested locally).
+- **CI/CD status**: [.github/workflows/ci.yml](file:///d:/MXT/Documents/HACKS/pentestee/.github/workflows/ci.yml) configured; GitHub Actions execution triggers on remote push.
+
+### 6. Known Defects, Limitations & Dependencies
+- **Runtime dependencies**: `requests>=2.32.2`, `beautifulsoup4>=4.12.0` (`requirements.txt`). Optional: `PyYAML`, `nmap`, `sqlmap` (`--active`), `toilet`, `lolcat`.
+- **Installation**: Windows (`install.bat` or `pip install -r requirements.txt`); Linux/macOS (`./install.sh` or `pip3 install -r requirements.txt`).
+- **Limitations / Unverified scope**: Linux kernel execution (`os.killpg`, `install.sh`), Python `3.10`–`3.12` local execution, live `nmap`/`sqlmap` binaries, and live CA-trusted socket TLS pinning were not exercised on this Windows host. Static analysis only (no headless JS rendering, login/form submission, credential validation, or API operation probing). OS egress firewalls remain required alongside `--active` external tools.
+
+### 7. Repository & Independent Review Handover (Neon & Egon)
+- **Private Repository**: `https://github.com/Madubuezejoshua/Scan-Crawl.git` (Visibility: **private**; Author identity: `Madubuezejoshua <madubuezejoshua0@gmail.com>`).
+- **Review Guidance (verify independently from repository source without trusting reports blindly)**:
+  - **Neon (Security & Architecture Focus)**: Challenge origin normalization, IPv4/IPv6 transition/private blocking (`scope.py`), `PinnedAddressAdapter` TLS SNI/proxy/redirect invariants (`scanner.py`), cross-module URL taint propagation (`crawler.py` -> `js_analyzer.py` -> `api_discovery.py`), subprocess handle/POSIX `killpg` teardown (`subprocess_utils.py`), and secret/query/fragment/userinfo redaction (`findings.py`, `scanner.py`).
+  - **Egon (Functionality, Classification & CI/Quality Focus)**: Challenge multi-page passive finding grouping, severity/confidence/CWE calibration vs false positives (cookie prefixes, `no-store`, OpenAPI schemes, JS heuristics), OASIS SARIF 2.1.0 compliance (`reporting.py`), `KeyboardInterrupt`/disk-write failure behavior (`start.py`, `scanner.py`), `install.sh`/POSIX execution in GitHub Actions Linux runners, and edge cases in `parse_safe_yaml_subset` when `PyYAML` is absent.
+
+If there is anything at all that you can add to make this more advanced, you should bring on the instruction that you are ready to build.

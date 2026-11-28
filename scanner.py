@@ -1,0 +1,3961 @@
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+from urllib.parse import urljoin, urlparse
+
+from bs4 import BeautifulSoup, Comment
+import requests
+from requests.adapters import HTTPAdapter
+from requests.exceptions import InvalidProxyURL, InvalidURL
+
+from api_discovery import (
+    APIDiscoveryResult,
+    DEFAULT_MAX_API_SPECS,
+    run_api_discovery,
+)
+from crawler import (
+    CrawlResult,
+    DEFAULT_CRAWL_MAX_DEPTH,
+    DEFAULT_CRAWL_MAX_PAGES,
+    DEFAULT_CRAWL_MAX_RESOURCES,
+    MAX_ALLOWED_CRAWL_DEPTH,
+    MAX_ALLOWED_CRAWL_PAGES,
+    MAX_ALLOWED_CRAWL_RESOURCES,
+    normalize_crawl_url,
+    run_bounded_crawl,
+)
+from findings import (
+    Confidence,
+    Finding,
+    FindingCategory,
+    Severity,
+    ValidationStatus,
+    create_finding,
+)
+from js_analyzer import (
+    DEFAULT_MAX_JS_FILES,
+    DEFAULT_MAX_SOURCE_MAPS,
+    JSAnalysisResult,
+    run_js_analysis,
+)
+from reporting import (
+    VALID_REPORT_FORMATS,
+    build_json_report,
+    build_markdown_report,
+    build_sarif_report,
+    build_scan_summary,
+    default_coverage_summary,
+    format_txt_footer,
+    format_txt_header,
+)
+from scope import ScopePolicy, ScopeViolation, has_control_chars, has_url_userinfo
+from subprocess_utils import (
+    OutputLimitExceeded,
+    WorkspaceLimitExceeded,
+    run_bounded_process,
+)
+
+MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_HTTP_REQUESTS = 40
+MAX_CONFIGURABLE_HTTP_REQUESTS = 100
+MAX_SCAN_SECONDS = 600
+MAX_SUBPROCESS_OUTPUT_BYTES = 1024 * 1024
+MAX_LOG_MESSAGE_BYTES = 16 * 1024
+MAX_FINDING_EVIDENCE_CHARS = 4096
+MAX_STRUCTURED_FINDINGS = 500
+MAX_DNS_RESOLUTION_SECONDS = 5
+MAX_SQLMAP_WORKSPACE_BYTES = 64 * 1024 * 1024
+HSTS_MIN_RECOMMENDED_AGE_SECONDS = 15552000  # 180 days
+TLS_EXPIRY_WARNING_DAYS = 30
+
+DEPRECATED_TLS_PROTOCOLS = frozenset({"SSLv2", "SSLv3", "TLSv1", "TLSv1.0", "TLSv1.1"})
+WEAK_CIPHER_TOKENS = ("RC4", "DES", "3DES", "MD5", "NULL", "EXPORT", "ANON")
+RISKY_HTTP_METHODS = frozenset({"TRACE", "TRACK", "PUT", "DELETE", "CONNECT"})
+ACTIVE_LINK_RELS = frozenset(
+    {
+        "stylesheet",
+        "icon",
+        "shortcut",
+        "apple-touch-icon",
+        "preload",
+        "prefetch",
+        "modulepreload",
+        "manifest",
+    }
+)
+INSECURE_FRAME_ANCESTORS = frozenset({"*", "http:", "https:", "data:", "blob:", "filesystem:"})
+
+_USERINFO_URL_RE = re.compile(
+    r"(?P<scheme>https?://)(?!<redacted>@)[^\s/\"'<>]+@",
+    re.IGNORECASE,
+)
+_QUERY_URL_RE = re.compile(
+    r"""(?P<base>(?:https?://|/)[^\s?#"'<>]*)\?(?!<redacted>)[^\s#"'<>)]+""",
+    re.IGNORECASE,
+)
+_FRAGMENT_URL_RE = re.compile(
+    r"""(?P<base>https?://[^\s"'<>#]+(?:\?<redacted>)?)#(?!<redacted>)[^\s"'<>)]+""",
+    re.IGNORECASE,
+)
+_BEARER_TOKEN_RE = re.compile(
+    r"\b(Bearer\s+)(?!<redacted>)[A-Za-z0-9._~+/=-]{8,}",
+    re.IGNORECASE,
+)
+
+DNS_RESOLUTION_SCRIPT = (
+    "import json,socket,sys; "
+    "answers=socket.getaddrinfo(sys.argv[1],None); "
+    "addresses=sorted({item[4][0] for item in answers if item[4]}); "
+    "print(json.dumps(addresses[:17]))"
+)
+
+SECRET_PATTERNS = (
+    (
+        "api_key",
+        re.compile(
+            r"(?P<label>api[_-]?key|apikey)\s*[:=]\s*"
+            r"['\"]?(?P<value>[A-Za-z0-9_-]{20,})",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "password",
+        re.compile(
+            r"(?P<label>password|passwd|pwd)\s*[:=]\s*"
+            r"['\"]?(?P<value>[^\"'<>\s]{4,})",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "token_or_secret",
+        re.compile(
+            r"(?P<label>secret|token)\s*[:=]\s*"
+            r"['\"]?(?P<value>[A-Za-z0-9_-]{10,})",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "aws_access_key_id",
+        re.compile(r"(?P<value>AKIA[0-9A-Z]{16})"),
+    ),
+    (
+        "github_token",
+        re.compile(r"(?P<value>(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"),
+    ),
+    (
+        "slack_token",
+        re.compile(r"(?P<value>xox[baprs]-[0-9A-Za-z-]{10,})"),
+    ),
+    (
+        "stripe_secret_key",
+        re.compile(r"(?P<value>(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,})"),
+    ),
+    (
+        "google_api_key",
+        re.compile(r"(?P<value>AIza[0-9A-Za-z_-]{35})"),
+    ),
+    (
+        "private_key_pem",
+        re.compile(r"(?P<value>-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----)"),
+    ),
+)
+
+ERROR_DISCLOSURE_PATTERNS = (
+    ("python_traceback", re.compile(r"Traceback \(most recent call last\):")),
+    ("werkzeug_debugger", re.compile(r"Werkzeug Debugger")),
+    (
+        "django_debug_page",
+        re.compile(
+            r"You're seeing this error because you have (?:<code>)?DEBUG = True(?:</code>)?",
+            re.IGNORECASE,
+        ),
+    ),
+    ("sqlstate_error", re.compile(r"SQLSTATE\[[0-9A-Z]{5}\]")),
+    ("php_fatal_error", re.compile(r"(?:Fatal error|Parse error):[^\r\n]{1,200}\bon line \d+\b")),
+    ("dotnet_or_java_exception", re.compile(r"(?:System\.\w*Exception|java\.lang\.\w*Exception):[^\r\n]{1,200}")),
+)
+
+
+class ScanBudgetExceeded(RuntimeError):
+    """Raised when the scan hits its configured HTTP request budget."""
+
+
+FATAL_SCAN_ERRORS = (ScopeViolation, TimeoutError, ScanBudgetExceeded)
+
+
+class PinnedAddressAdapter(HTTPAdapter):
+    """HTTPAdapter that connects only to a validated target IP while keeping TLS SNI/hostname."""
+
+    def __init__(
+        self,
+        target_hostname: str,
+        *,
+        target_scheme: Optional[str] = None,
+        target_port: Optional[int] = None,
+    ) -> None:
+        super().__init__()
+        self.target_hostname = self.normalize_hostname(target_hostname)
+        self.target_scheme = target_scheme.lower() if target_scheme else None
+        self.target_port = target_port
+        self.pinned_address: Optional[str] = None
+
+    @staticmethod
+    def normalize_hostname(hostname: str) -> str:
+        return ScopePolicy.normalize_hostname(hostname)
+
+    def set_pinned_address(self, address: str) -> None:
+        self.pinned_address = ipaddress.ip_address(address).compressed
+
+    def _pinned_pool(self, scheme, hostname, port, host_params, pool_kwargs):
+        if self.pinned_address is None:
+            raise InvalidURL("No validated IP address is available for this request.")
+        normalized_scheme = (scheme or "").lower()
+        if self.target_scheme is not None and normalized_scheme != self.target_scheme:
+            raise InvalidURL("Request scheme does not match the pinned target origin.")
+        if self.normalize_hostname(hostname) != self.target_hostname:
+            raise InvalidURL("Request host does not match the pinned target.")
+        if self.target_port is not None and port != self.target_port:
+            raise InvalidURL("Request port does not match the pinned target origin.")
+
+        host_params["host"] = self.pinned_address
+        if normalized_scheme == "https":
+            pool_kwargs["assert_hostname"] = self.target_hostname
+            pool_kwargs["server_hostname"] = self.target_hostname
+        return self.poolmanager.connection_from_host(
+            **host_params,
+            pool_kwargs=pool_kwargs,
+        )
+
+    def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None):
+        if proxies and any(proxies.values()):
+            raise InvalidProxyURL("Proxy connections are disabled for pinned target requests.")
+
+        host_params, pool_kwargs = self.build_connection_pool_key_attributes(
+            request,
+            verify,
+            cert,
+        )
+        parsed = urlparse(request.url)
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        return self._pinned_pool(
+            parsed.scheme,
+            parsed.hostname,
+            port,
+            host_params,
+            pool_kwargs,
+        )
+
+    def get_connection(self, url, proxies=None):
+        if proxies and any(proxies.values()):
+            raise InvalidProxyURL("Proxy connections are disabled for pinned target requests.")
+
+        parsed = urlparse(url)
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        host_params = {
+            "scheme": parsed.scheme,
+            "host": parsed.hostname,
+            "port": port,
+        }
+        pool_kwargs = {}
+        return self._pinned_pool(
+            parsed.scheme,
+            parsed.hostname,
+            port,
+            host_params,
+            pool_kwargs,
+        )
+
+
+class VulnScanner:
+    """Authorized, scope-bounded, read-only-by-default web security configuration scanner."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        authorized: bool = False,
+        allow_private: bool = False,
+        active: bool = False,
+        output_dir: str = ".",
+        report_formats: Sequence[str] = ("txt", "json"),
+        max_requests: int = MAX_HTTP_REQUESTS,
+        max_scan_seconds: int = MAX_SCAN_SECONDS,
+        authorization_ref: Optional[str] = None,
+        assessor: Optional[str] = None,
+        enable_crawl: bool = True,
+        crawl_max_depth: int = DEFAULT_CRAWL_MAX_DEPTH,
+        crawl_max_pages: int = DEFAULT_CRAWL_MAX_PAGES,
+        crawl_max_resources: int = DEFAULT_CRAWL_MAX_RESOURCES,
+        enable_js_analysis: bool = True,
+        max_js_files: int = DEFAULT_MAX_JS_FILES,
+        enable_api_discovery: bool = True,
+        max_api_specs: int = DEFAULT_MAX_API_SPECS,
+    ) -> None:
+        if not authorized:
+            raise ValueError("Confirm authorization before scanning with authorized=True.")
+        if (
+            isinstance(max_requests, bool)
+            or not isinstance(max_requests, int)
+            or not (1 <= max_requests <= MAX_CONFIGURABLE_HTTP_REQUESTS)
+        ):
+            raise ValueError(
+                f"max_requests must be an integer between 1 and {MAX_CONFIGURABLE_HTTP_REQUESTS}."
+            )
+        if isinstance(max_scan_seconds, bool) or not isinstance(max_scan_seconds, int) or not (1 <= max_scan_seconds <= MAX_SCAN_SECONDS):
+            raise ValueError(f"max_scan_seconds must be an integer between 1 and {MAX_SCAN_SECONDS}.")
+        if (
+            isinstance(crawl_max_depth, bool)
+            or not isinstance(crawl_max_depth, int)
+            or not (0 <= crawl_max_depth <= MAX_ALLOWED_CRAWL_DEPTH)
+        ):
+            raise ValueError(
+                f"crawl_max_depth must be an integer between 0 and {MAX_ALLOWED_CRAWL_DEPTH}."
+            )
+        if (
+            isinstance(crawl_max_pages, bool)
+            or not isinstance(crawl_max_pages, int)
+            or not (1 <= crawl_max_pages <= MAX_ALLOWED_CRAWL_PAGES)
+        ):
+            raise ValueError(
+                f"crawl_max_pages must be an integer between 1 and {MAX_ALLOWED_CRAWL_PAGES}."
+            )
+        if (
+            isinstance(crawl_max_resources, bool)
+            or not isinstance(crawl_max_resources, int)
+            or not (0 <= crawl_max_resources <= MAX_ALLOWED_CRAWL_RESOURCES)
+        ):
+            raise ValueError(
+                f"crawl_max_resources must be an integer between 0 and {MAX_ALLOWED_CRAWL_RESOURCES}."
+            )
+        if (
+            isinstance(max_js_files, bool)
+            or not isinstance(max_js_files, int)
+            or not (0 <= max_js_files <= 20)
+        ):
+            raise ValueError("max_js_files must be an integer between 0 and 20.")
+        if (
+            isinstance(max_api_specs, bool)
+            or not isinstance(max_api_specs, int)
+            or not (0 <= max_api_specs <= 20)
+        ):
+            raise ValueError("max_api_specs must be an integer between 0 and 20.")
+
+        normalized_formats = tuple(dict.fromkeys(fmt.strip().lower() for fmt in report_formats if fmt and fmt.strip()))
+        if not normalized_formats or any(fmt not in VALID_REPORT_FORMATS for fmt in normalized_formats):
+            raise ValueError(f"report_formats must be a subset of {VALID_REPORT_FORMATS}.")
+
+        self.url = (url or "").strip()
+        if has_control_chars(self.url):
+            raise ValueError("Target URL must not contain control characters.")
+        lower_url = self.url.lower()
+        if not lower_url.startswith(("http://", "https://")) and "://" in self.url:
+            raise ValueError("A valid HTTP or HTTPS URL is required.")
+        if not lower_url.startswith(("http://", "https://")):
+            self.url = f"http://{self.url}"
+
+        parsed = urlparse(self.url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            raise ValueError("A valid HTTP or HTTPS URL is required.")
+        if "\\" in parsed.netloc:
+            raise ValueError("Target URL authority contains invalid characters.")
+        if has_url_userinfo(parsed):
+            raise ValueError("Target URLs must not contain credentials.")
+
+        self.scope_policy = ScopePolicy(
+            self.url,
+            authorized=authorized,
+            allow_private=allow_private,
+            active=active,
+        )
+        self.domain = self.scope_policy.approved_hostname
+        self.origin = self.scope_policy.approved_origin
+        self.target_port = self.scope_policy.target_port
+        self.report_target = parsed._replace(query="", fragment="").geturl()
+        try:
+            target_ip = ipaddress.ip_address(self.scope_policy.approved_hostname)
+            host_for_header = (
+                f"[{target_ip.compressed}]"
+                if target_ip.version == 6
+                else target_ip.compressed
+            )
+        except ValueError:
+            host_for_header = self.scope_policy.approved_hostname
+        self.host_header = (
+            f"{host_for_header}:{self.target_port}"
+            if parsed.port
+            else host_for_header
+        )
+        self.allow_private = allow_private
+        self.active = active
+        self.max_requests = max_requests
+        self.max_scan_seconds = max_scan_seconds
+        self.enable_crawl = bool(enable_crawl)
+        self.crawl_max_depth = crawl_max_depth
+        self.crawl_max_pages = crawl_max_pages
+        self.crawl_max_resources = crawl_max_resources
+        self.enable_js_analysis = bool(enable_js_analysis)
+        self.max_js_files = max_js_files
+        self.enable_api_discovery = bool(enable_api_discovery)
+        self.max_api_specs = max_api_specs
+        self.report_formats = normalized_formats
+        self.output_dir = (output_dir or ".").strip() or "."
+        self.authorization_ref = authorization_ref.strip() if authorization_ref else None
+        self.assessor = assessor.strip() if assessor else None
+
+        self.resolved_addresses: Set[str] = set()
+        self.http_request_count = 0
+        self.scan_deadline: Optional[float] = None
+        self._scan_started_monotonic: Optional[float] = None
+        self._scan_duration_seconds: Optional[float] = None
+        self._aborted_reason: Optional[str] = None
+        self._in_full_scan = False
+        self._cached_landing_response: Optional[requests.Response] = None
+        self._crawl_result: Optional[CrawlResult] = None
+        self._js_result: Optional[JSAnalysisResult] = None
+        self._api_result: Optional[APIDiscoveryResult] = None
+        self._sitemap_seed_urls: List[str] = []
+
+        self.session = requests.Session()
+        self.session.trust_env = False
+        self.session.headers.update({"User-Agent": "Pentestee-Authorized-Scanner/2.0"})
+        self.pinned_adapter = PinnedAddressAdapter(
+            self.scope_policy.approved_hostname,
+            target_scheme=self.origin[0],
+            target_port=self.target_port,
+        )
+        self.session.mount("http://", self.pinned_adapter)
+        self.session.mount("https://", self.pinned_adapter)
+
+        safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", self.domain)
+        self.safe_target_name = f"{safe_name}_{self.target_port}"
+        self.report_file = self._report_path(f"report_{self.safe_target_name}.txt")
+        self.json_report_file = self._report_path(f"report_{self.safe_target_name}.json")
+        self.sarif_report_file = self._report_path(f"report_{self.safe_target_name}.sarif")
+        self.markdown_report_file = self._report_path(f"report_{self.safe_target_name}.md")
+
+        self.findings: List[str] = []
+        self.structured_findings: List[Finding] = []
+        self._finding_ids: Set[str] = set()
+        self._finding_legacy_messages: Dict[str, str] = {}
+        self._finding_limit_reported = False
+        self.omitted_findings_count = 0
+        self.errors: List[str] = []
+        self.check_statuses: Dict[str, str] = {}
+
+    def _remaining_request_budget(self) -> int:
+        return max(0, self.max_requests - self.http_request_count)
+
+    def _reserved_downstream_requests(self, phase: str) -> int:
+        if not self._in_full_scan:
+            return 0
+        active_reserve = 9 if self.active else 0
+        api_reserve = 0
+        if self.enable_api_discovery:
+            api_reserve = min(self.max_api_specs, 6) if self.max_requests >= 20 else min(self.max_api_specs, 2)
+        cors_reserve = 3
+        if phase == "crawl":
+            js_reserve = min(2, self.max_js_files) if (self.enable_js_analysis and self.max_requests >= 18) else 0
+            return active_reserve + api_reserve + cors_reserve + js_reserve
+        if phase == "javascript":
+            return active_reserve + api_reserve + cors_reserve
+        if phase == "api_discovery":
+            return active_reserve + cors_reserve
+        return 0
+
+    def _inspected_pages(self) -> List[Tuple[str, requests.Response]]:
+        if self._crawl_result is not None and self._crawl_result.pages_inspected:
+            return list(self._crawl_result.pages_inspected)
+        return [(self.url, self._get_landing_response())]
+
+    def _page_label(self, raw_url: Optional[str]) -> str:
+        return self.redact_sensitive_text(raw_url or self.report_target)
+
+    def _multi_page_evidence(self, base: Dict[str, str], urls: Sequence[str]) -> Dict[str, str]:
+        evidence = dict(base)
+        unique_urls = list(dict.fromkeys(self._page_label(u) for u in urls if u))
+        if len(unique_urls) > 1:
+            evidence["affected_pages_count"] = str(len(unique_urls))
+            evidence["affected_urls"] = ", ".join(unique_urls[:10])
+        return evidence
+
+    def _report_path(self, filename: str) -> str:
+        if self.output_dir == ".":
+            return filename
+        return os.path.join(self.output_dir, filename)
+
+    def _ensure_parent_dir(self, path: str) -> None:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+    def request(self, method: str, url: str, **kwargs):
+        self._sync_scope_policy()
+        self.scope_policy.validate_method(method)
+        if kwargs.get("proxies"):
+            raise ScopeViolation("Proxy connections are disabled for scoped target requests.")
+        if any(kwargs.get(name) is not None for name in ("data", "json", "files")):
+            raise ScopeViolation("Request bodies are outside the read-only assessment policy.")
+        current_url = url
+        history = []
+        request_kwargs = dict(kwargs)
+        headers = dict(request_kwargs.get("headers") or {})
+        headers["Host"] = self.host_header
+        request_kwargs["headers"] = headers
+        request_kwargs.setdefault("timeout", (5, 10))
+        request_kwargs["allow_redirects"] = False
+        request_kwargs["verify"] = True
+        request_kwargs["stream"] = True
+
+        for redirect_count in range(4):
+            self._sync_scope_policy()
+            self.scope_policy.validate_url(current_url)
+            if self.http_request_count >= self.max_requests:
+                raise ScanBudgetExceeded("HTTP request budget exceeded.")
+            if not self.resolved_addresses:
+                self.validate_target()
+                current_addresses = set(self.resolved_addresses)
+            else:
+                current_addresses = self.validate_dns_scope()
+            self.pinned_adapter.set_pinned_address(
+                self.scope_policy.choose_approved_address(current_addresses)
+            )
+
+            self.http_request_count += 1
+            request_kwargs["timeout"] = self._bounded_request_timeout(
+                request_kwargs.get("timeout")
+            )
+            response = self.session.request(method, current_url, **request_kwargs)
+            if response.is_redirect or response.is_permanent_redirect:
+                location = response.headers.get("Location", "")
+                next_url = urljoin(current_url, location)
+                if not location or redirect_count == 3:
+                    response.history = history
+                    return self._read_limited_response(response)
+                try:
+                    self.scope_policy.validate_url(next_url)
+                except ScopeViolation:
+                    response.history = history
+                    return self._read_limited_response(response)
+                history.append(response)
+                response.close()
+                current_url = next_url
+                continue
+
+            response.history = history
+            return self._read_limited_response(response)
+
+        raise RuntimeError("Redirect limit exceeded.")
+
+    def _get_landing_response(self):
+        if self._in_full_scan and self._cached_landing_response is not None:
+            return self._cached_landing_response
+        response = self.request("GET", self.url)
+        if self._in_full_scan:
+            self._cached_landing_response = response
+        return response
+
+    def _remaining_time(self) -> float:
+        if self.scan_deadline is None:
+            return float(self.max_scan_seconds)
+        remaining = self.scan_deadline - time.monotonic()
+        if remaining <= 0.01:
+            raise TimeoutError("Maximum scan execution time exceeded.")
+        return remaining
+
+    def _bounded_request_timeout(self, timeout) -> Tuple[float, float]:
+        remaining = self._remaining_time()
+        if timeout is None:
+            connect_timeout, read_timeout = 5.0, 10.0
+        elif isinstance(timeout, tuple):
+            connect_timeout, read_timeout = timeout
+        else:
+            connect_timeout = read_timeout = timeout
+        bounded_connect_timeout = min(
+            float(connect_timeout),
+            5.0,
+            remaining / 2,
+        )
+        bounded_read_timeout = min(
+            float(read_timeout),
+            10.0,
+            remaining - bounded_connect_timeout,
+        )
+        return (
+            bounded_connect_timeout,
+            bounded_read_timeout,
+        )
+
+    def _sync_scope_policy(self) -> None:
+        self.scope_policy.configure(
+            allow_private=self.allow_private,
+            active=self.active,
+        )
+
+    def _read_limited_response(self, response):
+        content_length = response.headers.get("Content-Length")
+        if content_length:
+            try:
+                declared_length = int(content_length)
+            except ValueError:
+                declared_length = None
+            if declared_length and declared_length > MAX_HTTP_RESPONSE_BYTES:
+                response.close()
+                raise ValueError("HTTP response exceeds the 2 MiB size limit.")
+
+        chunks = []
+        total_bytes = 0
+        try:
+            for chunk in response.iter_content(chunk_size=65536):
+                self._remaining_time()
+                if not chunk:
+                    continue
+                total_bytes += len(chunk)
+                if total_bytes > MAX_HTTP_RESPONSE_BYTES:
+                    raise ValueError("HTTP response exceeds the 2 MiB size limit.")
+                chunks.append(chunk)
+            response._content = b"".join(chunks)
+            response._content_consumed = True
+            return response
+        finally:
+            response.close()
+
+    def resolve_target(self) -> Set[str]:
+        if self.scope_policy.target_is_ip_literal:
+            return {self.scope_policy.approved_hostname}
+        try:
+            result = run_bounded_process(
+                [sys.executable, "-c", DNS_RESOLUTION_SCRIPT, self.domain],
+                timeout=min(
+                    MAX_DNS_RESOLUTION_SECONDS,
+                    self._remaining_time(),
+                ),
+                max_output_bytes=16 * 1024,
+            )
+        except TimeoutError:
+            raise
+        except subprocess.TimeoutExpired as error:
+            raise ValueError(
+                f"Target DNS resolution exceeded the {MAX_DNS_RESOLUTION_SECONDS}-second limit."
+            ) from error
+        except (OSError, OutputLimitExceeded, RuntimeError) as error:
+            raise ValueError(f"Target DNS resolution failed: {error}") from error
+        if result.returncode != 0:
+            raise ValueError("Target DNS resolution failed.")
+        try:
+            resolved = json.loads(result.output)
+        except json.JSONDecodeError as error:
+            raise ValueError("Target DNS resolver returned invalid output.") from error
+        if not isinstance(resolved, list) or any(
+            not isinstance(address, str) for address in resolved
+        ):
+            raise ValueError("Target DNS resolver returned invalid output.")
+        addresses = set(resolved)
+        if not addresses:
+            raise ValueError("Target did not resolve to an IP address.")
+        return addresses
+
+    def validate_target(self) -> None:
+        self._sync_scope_policy()
+        addresses = self.resolve_target()
+        if self.scope_policy.approved_addresses:
+            self.resolved_addresses = set(
+                self.scope_policy.validate_dns_answers(addresses)
+            )
+        else:
+            self.resolved_addresses = set(
+                self.scope_policy.approve_initial_addresses(addresses)
+            )
+
+    def validate_dns_scope(self) -> Set[str]:
+        self._sync_scope_policy()
+        current_addresses = self.resolve_target()
+        return set(self.scope_policy.validate_dns_answers(current_addresses))
+
+    def redact_sensitive_text(self, message) -> str:
+        text = _USERINFO_URL_RE.sub(r"\g<scheme><redacted>@", str(message))
+        text = _QUERY_URL_RE.sub(r"\g<base>?<redacted>", text)
+        text = _FRAGMENT_URL_RE.sub(r"\g<base>#<redacted>", text)
+        return _BEARER_TOKEN_RE.sub(r"\1<redacted>", text)
+
+    def add_error(self, message) -> None:
+        safe_message = self.redact_sensitive_text(message)
+        encoded_message = safe_message.encode("utf-8")
+        if len(encoded_message) > MAX_LOG_MESSAGE_BYTES:
+            safe_message = (
+                encoded_message[:MAX_LOG_MESSAGE_BYTES]
+                .decode("utf-8", errors="ignore")
+                + " [message truncated]"
+            )
+        self.errors.append(safe_message)
+
+    def record_finding(
+        self,
+        *,
+        title: str,
+        description: str,
+        category: FindingCategory,
+        severity: Severity,
+        confidence: Confidence,
+        evidence: Dict[str, str],
+        expected_behavior: str,
+        observed_behavior: str,
+        potential_impact: str,
+        remediation: str,
+        affected_url: Optional[str] = None,
+        http_method: Optional[str] = None,
+        cwe: Optional[str] = None,
+        references: Tuple[str, ...] = (),
+        validation_status: ValidationStatus = ValidationStatus.OBSERVED,
+        deduplication_key: str = "",
+        legacy_message: Optional[str] = None,
+    ) -> bool:
+        def safe_text(value: str) -> str:
+            return self.redact_sensitive_text(value)[:MAX_FINDING_EVIDENCE_CHARS]
+
+        safe_evidence = {
+            key[:128]: safe_text(value)
+            for key, value in evidence.items()
+        }
+        finding = create_finding(
+            title=safe_text(title),
+            description=safe_text(description),
+            category=category,
+            severity=severity,
+            confidence=confidence,
+            cwe=cwe,
+            affected_url=safe_text(affected_url) if affected_url else None,
+            http_method=http_method,
+            evidence=safe_evidence,
+            expected_behavior=safe_text(expected_behavior),
+            observed_behavior=safe_text(observed_behavior),
+            potential_impact=safe_text(potential_impact),
+            remediation=safe_text(remediation),
+            references=references,
+            validation_status=validation_status,
+            deduplication_key=safe_text(deduplication_key),
+        )
+        if finding.finding_id in self._finding_ids:
+            return False
+
+        if len(self.structured_findings) >= MAX_STRUCTURED_FINDINGS:
+            evict_index: Optional[int] = None
+            lowest_rank = finding.severity.rank()
+            for idx in range(len(self.structured_findings) - 1, -1, -1):
+                candidate_rank = self.structured_findings[idx].severity.rank()
+                if candidate_rank < lowest_rank:
+                    lowest_rank = candidate_rank
+                    evict_index = idx
+                    if lowest_rank == Severity.INFORMATIONAL.rank():
+                        break
+
+            self.omitted_findings_count += 1
+            if evict_index is None:
+                if not self._finding_limit_reported:
+                    self._finding_limit_reported = True
+                    self.add_error(
+                        "Finding limit reached; remaining observations were not recorded."
+                    )
+                return False
+
+            evicted = self.structured_findings.pop(evict_index)
+            self._finding_ids.discard(evicted.finding_id)
+            evicted_legacy = self._finding_legacy_messages.pop(evicted.finding_id, None)
+            if evicted_legacy is not None and evicted_legacy in self.findings:
+                self.findings.remove(evicted_legacy)
+            if not self._finding_limit_reported:
+                self._finding_limit_reported = True
+                self.add_error(
+                    "Finding limit reached; lower-severity observations were displaced by higher-severity findings."
+                )
+
+        self._finding_ids.add(finding.finding_id)
+        self.structured_findings.append(finding)
+        if legacy_message is not None:
+            safe_legacy = safe_text(legacy_message)
+            self.findings.append(safe_legacy)
+            self._finding_legacy_messages[finding.finding_id] = safe_legacy
+        return True
+
+    def log(self, message: str, level: str = "INFO") -> None:
+        message = self.redact_sensitive_text(message)
+        encoded_message = message.encode("utf-8")
+        if len(encoded_message) > MAX_LOG_MESSAGE_BYTES:
+            message = (
+                encoded_message[:MAX_LOG_MESSAGE_BYTES]
+                .decode("utf-8", errors="ignore")
+                + " [message truncated]"
+            )
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        entry = f"[{timestamp}] [{level}] {message}"
+        print(entry)
+        if "txt" in self.report_formats:
+            try:
+                self._ensure_parent_dir(self.report_file)
+                with open(self.report_file, "a", encoding="utf-8") as f:
+                    f.write(entry + "\n")
+            except OSError as err:
+                if not getattr(self, "_log_write_error_reported", False):
+                    self._log_write_error_reported = True
+                    self.add_error(f"Could not append log to report file: {err}")
+
+    def check_tool_available(self, tool_name: str) -> bool:
+        """Check if an external tool is installed on the system."""
+        return shutil.which(tool_name) is not None
+
+    @staticmethod
+    def _parse_nmap_open_ports(output: str, default_host: str) -> List[Tuple[str, int, str, str]]:
+        current_host = default_host
+        results: List[Tuple[str, int, str, str]] = []
+        for line in output.splitlines():
+            host_match = re.match(r"Nmap scan report for\s+(.+)$", line.strip())
+            if host_match:
+                raw_host = host_match.group(1).strip()
+                paren_match = re.search(r"\(([^)]+)\)\s*$", raw_host)
+                current_host = paren_match.group(1) if paren_match else raw_host
+                continue
+            port_match = re.match(
+                r"^\s*(\d+)/(\w+)\s+(open)\s*(\S*)(?:\s+(.*))?$",
+                line,
+            )
+            if port_match:
+                port_num = int(port_match.group(1))
+                service = port_match.group(4) or "unknown"
+                version = (port_match.group(5) or "").strip()
+                results.append((current_host, port_num, service, version))
+        return results
+
+    def run_port_scan(self) -> None:
+        self.log("Starting Port Scan...")
+        if not self.active:
+            self.check_statuses["port_scan"] = "disabled"
+            self.log(
+                "Active port scanning is disabled; use --active for an authorized assessment.",
+                "INFO",
+            )
+            return
+        self._sync_scope_policy()
+        scan_hosts = sorted(self.validate_dns_scope())
+        ports = list(self.scope_policy.nmap_ports)
+        for port in ports:
+            self.scope_policy.validate_port(port)
+
+        if self.check_tool_available("nmap"):
+            had_error = False
+            ipv4_hosts = [
+                host for host in scan_hosts if ipaddress.ip_address(host).version == 4
+            ]
+            ipv6_hosts = [
+                host for host in scan_hosts if ipaddress.ip_address(host).version == 6
+            ]
+            batches = []
+            if ipv4_hosts:
+                batches.append((False, ipv4_hosts))
+            if ipv6_hosts:
+                batches.append((True, ipv6_hosts))
+
+            for is_ipv6, hosts_batch in batches:
+                try:
+                    cmd = ["nmap", "-n", "-sV"]
+                    if is_ipv6:
+                        cmd.append("-6")
+                    cmd.extend(["-p", ",".join(map(str, ports)), *hosts_batch])
+                    result = run_bounded_process(
+                        cmd,
+                        timeout=min(60.0, self._remaining_time()),
+                        max_output_bytes=MAX_SUBPROCESS_OUTPUT_BYTES,
+                    )
+                    if result.returncode != 0:
+                        had_error = True
+                        self.add_error(f"Nmap exited with status {result.returncode}.")
+                        continue
+                    output = result.output
+                    self.log("Nmap Output:\n" + output, "SCAN")
+                    default_host = hosts_batch[0] if len(hosts_batch) == 1 else "target"
+                    for host_label, port_num, service, version in self._parse_nmap_open_ports(
+                        output, default_host
+                    ):
+                        if port_num not in self.scope_policy.approved_ports:
+                            self.log(
+                                f"Ignored unexpected port {port_num} from Nmap output.",
+                                "WARN",
+                            )
+                            continue
+                        evidence = {
+                            "ip_address": host_label,
+                            "port": str(port_num),
+                            "status": "open",
+                            "service": service,
+                            "source": "Nmap",
+                        }
+                        if version:
+                            evidence["version"] = version
+                        legacy = (
+                            f"Open Port: {port_num}"
+                            if len(scan_hosts) == 1
+                            else f"Open Port: {host_label}:{port_num}"
+                        )
+                        self.record_finding(
+                            title="Open TCP port observed",
+                            description="The active port check reported a TCP port as open.",
+                            category=FindingCategory.NETWORK,
+                            severity=Severity.INFORMATIONAL,
+                            confidence=Confidence.HIGH,
+                            affected_url=self.report_target,
+                            evidence=evidence,
+                            expected_behavior="Only intended services are reachable.",
+                            observed_behavior=(
+                                f"Nmap reported TCP port {port_num} ({service}) on {host_label} as open."
+                            ),
+                            potential_impact=(
+                                "An open port alone does not establish a vulnerability; "
+                                "an unintended service may increase attack surface."
+                            ),
+                            remediation="Confirm the service is required and restrict unused ports.",
+                            validation_status=ValidationStatus.OBSERVED,
+                            deduplication_key=f"{host_label}:{port_num}",
+                            legacy_message=legacy,
+                        )
+                except FATAL_SCAN_ERRORS:
+                    self.check_statuses["port_scan"] = "aborted"
+                    raise
+                except subprocess.TimeoutExpired as e:
+                    had_error = True
+                    self.add_error(f"Nmap scan exceeded its execution timeout: {e}")
+                    self.log(f"Nmap scan exceeded its execution timeout: {e}", "WARN")
+                except OutputLimitExceeded as e:
+                    had_error = True
+                    self.add_error(f"Nmap scan stopped because output exceeded its limit: {e}")
+                    self.log(f"Nmap scan stopped because output exceeded its limit: {e}", "WARN")
+                except (FileNotFoundError, OSError, ValueError, RuntimeError) as e:
+                    had_error = True
+                    self.add_error(f"Nmap scan failed: {e}")
+                    self.log(f"Nmap scan failed: {e}", "WARN")
+            self.check_statuses["port_scan"] = "error" if had_error else "completed (nmap)"
+        else:
+            had_error = False
+            self.log("Nmap not found. Using Python socket scan for common ports.", "WARN")
+            for scan_host in scan_hosts:
+                for port in self.scope_policy.socket_ports:
+                    try:
+                        self.scope_policy.validate_port(port)
+                        with socket.create_connection(
+                            (scan_host, port),
+                            timeout=min(1.0, self._remaining_time()),
+                        ):
+                            self.record_finding(
+                                title="Open TCP port observed",
+                                description="The socket check established a TCP connection.",
+                                category=FindingCategory.NETWORK,
+                                severity=Severity.INFORMATIONAL,
+                                confidence=Confidence.HIGH,
+                                affected_url=self.report_target,
+                                evidence={
+                                    "ip_address": scan_host,
+                                    "port": str(port),
+                                    "status": "connection accepted",
+                                    "source": "socket check",
+                                },
+                                expected_behavior="Only intended services are reachable.",
+                                observed_behavior=(
+                                    f"A TCP connection to {scan_host}:{port} was accepted."
+                                ),
+                                potential_impact=(
+                                    "An open port alone does not establish a vulnerability; "
+                                    "an unintended service may increase attack surface."
+                                ),
+                                remediation=(
+                                    "Confirm the service is required and restrict unused ports."
+                                ),
+                                validation_status=ValidationStatus.OBSERVED,
+                                deduplication_key=f"{scan_host}:{port}",
+                                legacy_message=f"Open Port: {scan_host}:{port}",
+                            )
+                    except FATAL_SCAN_ERRORS:
+                        self.check_statuses["port_scan"] = "aborted"
+                        raise
+                    except OSError:
+                        continue
+                    except (ValueError, RuntimeError) as e:
+                        had_error = True
+                        self.add_error(
+                            f"Socket port check error for {scan_host}:{port}: {e}"
+                        )
+            self.check_statuses["port_scan"] = "error" if had_error else "completed (socket)"
+
+    def analyze_headers(self) -> None:
+        self.log("Analyzing Security Headers...")
+        try:
+            pages = self._inspected_pages()
+            landing_response = pages[0][1]
+            if landing_response.status_code >= 400:
+                self.log(
+                    f"Target returned HTTP {landing_response.status_code} on landing page; "
+                    "still inspecting headers and metadata.",
+                    "WARN",
+                )
+
+            missing_groups: Dict[str, Dict] = {}
+            unexpected_groups: Dict[Tuple[str, str], Dict] = {}
+            hsts_groups: Dict[Tuple[str, str], Dict] = {}
+            csp_weak_groups: Dict[str, Dict] = {}
+            unsafe_referrer_urls: List[str] = []
+            unsafe_referrer_meta: Optional[Tuple[str, str]] = None
+            banner_groups: Dict[Tuple[str, str], Dict] = {}
+            cookie_groups: Dict[Tuple[str, str, str, Tuple[str, ...]], Dict] = {}
+            prefix_groups: Dict[Tuple[str, Tuple[str, ...]], Dict] = {}
+            error_groups: Dict[str, Dict] = {}
+
+            security_headers = {
+                "X-Content-Type-Options": "X-Content-Type-Options",
+                "Content-Security-Policy": "CSP",
+                "Referrer-Policy": "Referrer-Policy",
+                "Permissions-Policy": "Permissions-Policy",
+            }
+            is_https = urlparse(self.url).scheme == "https"
+            logged_landing_ok = False
+
+            for idx, (raw_url, response) in enumerate(pages):
+                page_url = self.report_target if len(pages) == 1 else self._page_label(raw_url)
+                headers = response.headers
+
+                if idx == 0 and (response.is_redirect or response.is_permanent_redirect):
+                    raw_location = response.headers.get("Location", "")
+                    safe_location = (
+                        self.redact_sensitive_text(urljoin(self.report_target, raw_location))
+                        if raw_location
+                        else ""
+                    )
+                    self.log(f"Target returned a redirect to: {safe_location}; it was not followed.", "SCAN")
+
+                self._collect_response_metadata(
+                    page_url,
+                    response,
+                    banner_groups,
+                    cookie_groups,
+                    error_groups,
+                    prefix_groups=prefix_groups,
+                )
+
+                if is_https:
+                    self._collect_hsts_observation(
+                        page_url,
+                        response,
+                        headers.get("Strict-Transport-Security"),
+                        hsts_groups,
+                        log_present=(idx == 0),
+                    )
+
+                csp = (headers.get("Content-Security-Policy") or "").strip()
+                directives = self._parse_csp_directives(csp)
+                frame_ancestors = directives.get("frame-ancestors", [])
+                x_frame_options = (headers.get("X-Frame-Options") or "").strip().upper()
+                valid_x_frame_options = x_frame_options in ("DENY", "SAMEORIGIN")
+                valid_frame_ancestors = bool(frame_ancestors) and not any(
+                    token.lower() in INSECURE_FRAME_ANCESTORS for token in frame_ancestors
+                )
+                if not valid_x_frame_options and not valid_frame_ancestors:
+                    grp = missing_groups.setdefault(
+                        "X-Frame-Options or CSP frame-ancestors",
+                        {
+                            "display_name": "clickjacking protection",
+                            "legacy_message": "Missing Clickjacking Protection: X-Frame-Options or CSP frame-ancestors",
+                            "status_code": str(response.status_code),
+                            "urls": [],
+                            "extra": {
+                                "x_frame_options": x_frame_options or "absent",
+                                "frame_ancestors": " ".join(frame_ancestors) or "absent/empty",
+                            },
+                        },
+                    )
+                    grp["urls"].append(page_url)
+                elif idx == 0:
+                    if valid_x_frame_options:
+                        self.log("Found Clickjacking Protection: X-Frame-Options")
+                    else:
+                        self.log("Found Clickjacking Protection: CSP frame-ancestors")
+
+                for header, name in security_headers.items():
+                    raw_value = headers.get(header)
+                    value = raw_value.strip() if isinstance(raw_value, str) else ""
+                    expected_values = {"X-Content-Type-Options": {"nosniff"}}.get(header)
+                    if not value:
+                        grp = missing_groups.setdefault(
+                            header,
+                            {
+                                "display_name": name,
+                                "legacy_message": f"Missing Security Header: {name}",
+                                "status_code": str(response.status_code),
+                                "urls": [],
+                                "extra": None,
+                            },
+                        )
+                        grp["urls"].append(page_url)
+                    elif expected_values and value.lower() not in expected_values:
+                        grp = unexpected_groups.setdefault(
+                            (header, value),
+                            {
+                                "header": header,
+                                "display_name": name,
+                                "value": value,
+                                "status_code": str(response.status_code),
+                                "legacy_message": f"Misconfigured Security Header: {name}",
+                                "urls": [],
+                            },
+                        )
+                        grp["urls"].append(page_url)
+                    elif idx == 0:
+                        self.log(f"Found Security Header: {name}")
+
+                if csp:
+                    issues = self._evaluate_csp_issues(directives)
+                    if issues:
+                        issues_str = "; ".join(issues)
+                        grp = csp_weak_groups.setdefault(
+                            issues_str,
+                            {"issues": issues_str, "status_code": str(response.status_code), "urls": []},
+                        )
+                        grp["urls"].append(page_url)
+
+                referrer_policy = (headers.get("Referrer-Policy") or "").strip().lower()
+                if referrer_policy == "unsafe-url":
+                    unsafe_referrer_urls.append(page_url)
+                    if unsafe_referrer_meta is None:
+                        unsafe_referrer_meta = (
+                            str(response.status_code),
+                            (headers.get("Referrer-Policy") or "").strip() or "unsafe-url",
+                        )
+                logged_landing_ok = logged_landing_ok or (idx == 0)
+
+            self._emit_header_and_metadata_findings(
+                missing_groups=missing_groups,
+                unexpected_groups=unexpected_groups,
+                hsts_groups=hsts_groups,
+                csp_weak_groups=csp_weak_groups,
+                unsafe_referrer_urls=unsafe_referrer_urls,
+                unsafe_referrer_meta=unsafe_referrer_meta,
+                banner_groups=banner_groups,
+                cookie_groups=cookie_groups,
+                prefix_groups=prefix_groups,
+                error_groups=error_groups,
+            )
+            self.check_statuses["headers"] = "completed"
+        except FATAL_SCAN_ERRORS:
+            self.check_statuses["headers"] = "aborted"
+            raise
+        except Exception as e:
+            self.check_statuses["headers"] = "error"
+            self.add_error(f"Header Analysis Error: {e}")
+            self.log(f"Header Analysis Error: {e}", "WARN")
+
+    def _collect_hsts_observation(
+        self,
+        page_url: str,
+        response,
+        hsts: Optional[str],
+        hsts_groups: Dict[Tuple[str, str], Dict],
+        *,
+        log_present: bool = False,
+    ) -> None:
+        cleaned_hsts = (hsts or "").strip()
+        if not cleaned_hsts:
+            grp = hsts_groups.setdefault(
+                ("missing", ""),
+                {"kind": "missing", "status_code": str(response.status_code), "value": "", "max_age": "", "urls": []},
+            )
+            grp["urls"].append(page_url)
+            return
+        max_age = re.search(r'(?:^|;)\s*max-age\s*=\s*"?(\d+)"?', cleaned_hsts, re.IGNORECASE)
+        if not max_age or int(max_age.group(1)) == 0:
+            grp = hsts_groups.setdefault(
+                ("invalid", cleaned_hsts),
+                {"kind": "invalid", "status_code": str(response.status_code), "value": cleaned_hsts, "max_age": "", "urls": []},
+            )
+            grp["urls"].append(page_url)
+            return
+        max_age_seconds = int(max_age.group(1))
+        if max_age_seconds < HSTS_MIN_RECOMMENDED_AGE_SECONDS:
+            grp = hsts_groups.setdefault(
+                ("short", cleaned_hsts),
+                {
+                    "kind": "short",
+                    "status_code": str(response.status_code),
+                    "value": cleaned_hsts,
+                    "max_age": str(max_age_seconds),
+                    "urls": [],
+                },
+            )
+            grp["urls"].append(page_url)
+        elif log_present:
+            self.log("Found Security Header: HSTS")
+
+    def _check_hsts_header(self, response, hsts: Optional[str]) -> None:
+        groups: Dict[Tuple[str, str], Dict] = {}
+        self._collect_hsts_observation(self.report_target, response, hsts, groups, log_present=True)
+        self._emit_hsts_groups(groups)
+
+    def _emit_hsts_groups(self, hsts_groups: Dict[Tuple[str, str], Dict]) -> None:
+        for grp in hsts_groups.values():
+            urls = grp["urls"]
+            status_code = grp["status_code"]
+            if grp["kind"] == "missing":
+                evidence = self._multi_page_evidence(
+                    {
+                        "status_code": status_code,
+                        "header": "Strict-Transport-Security",
+                        "observed": "absent or no usable directive",
+                    },
+                    urls,
+                )
+                self.record_finding(
+                    title="HSTS header absent or ineffective",
+                    description="The HTTP response did not provide an effective Strict-Transport-Security policy.",
+                    category=FindingCategory.CONFIGURATION,
+                    severity=Severity.LOW,
+                    confidence=Confidence.HIGH,
+                    affected_url=urls[0],
+                    http_method="GET",
+                    evidence=evidence,
+                    expected_behavior="The response applies an appropriate Strict-Transport-Security policy.",
+                    observed_behavior=(
+                        f"HTTP {status_code} omitted Strict-Transport-Security across {len(urls)} inspected pages."
+                        if len(urls) > 1
+                        else f"HTTP {status_code} omitted Strict-Transport-Security or supplied no usable directive."
+                    ),
+                    potential_impact=(
+                        "This is a configuration observation, not proof of exploitability; "
+                        "the practical impact depends on the application and response content."
+                    ),
+                    remediation="Review whether Strict-Transport-Security is appropriate and configure a policy that matches the application's requirements.",
+                    legacy_message="Missing Security Header: HSTS",
+                )
+            elif grp["kind"] == "invalid":
+                cleaned_hsts = grp["value"]
+                evidence = self._multi_page_evidence(
+                    {
+                        "status_code": status_code,
+                        "header": "Strict-Transport-Security",
+                        "value": cleaned_hsts,
+                    },
+                    urls,
+                )
+                self.record_finding(
+                    title="HSTS policy has no effective max-age",
+                    description="The response included HSTS, but its max-age directive was absent, invalid, or zero.",
+                    category=FindingCategory.CONFIGURATION,
+                    severity=Severity.LOW,
+                    confidence=Confidence.HIGH,
+                    affected_url=urls[0],
+                    http_method="GET",
+                    evidence=evidence,
+                    expected_behavior="HSTS has a positive max-age appropriate to the deployment.",
+                    observed_behavior=f"Strict-Transport-Security was {cleaned_hsts!r}.",
+                    potential_impact="Browsers may not persist an HTTPS-only policy; this check does not assess the site's full deployment topology.",
+                    remediation="Set a deliberate positive max-age after reviewing subdomain and preload requirements.",
+                    legacy_message="Misconfigured Security Header: HSTS",
+                )
+            else:
+                evidence = self._multi_page_evidence(
+                    {
+                        "status_code": status_code,
+                        "header": "Strict-Transport-Security",
+                        "max_age_seconds": grp["max_age"],
+                        "value": grp["value"],
+                    },
+                    urls,
+                )
+                self.record_finding(
+                    title="HSTS max-age is shorter than recommended baseline",
+                    description="Strict-Transport-Security is enabled, but its max-age is below 180 days.",
+                    category=FindingCategory.CONFIGURATION,
+                    severity=Severity.INFORMATIONAL,
+                    confidence=Confidence.HIGH,
+                    affected_url=urls[0],
+                    http_method="GET",
+                    evidence=evidence,
+                    expected_behavior="HSTS max-age is typically at least 15552000-31536000 seconds once HTTPS stability is verified.",
+                    observed_behavior=f"Strict-Transport-Security set max-age={grp['max_age']}.",
+                    potential_impact="Browsers expire the cached HTTPS-only policy sooner than standard baselines.",
+                    remediation="Increase max-age to at least 15552000 (or 31536000) after verifying subdomain readiness.",
+                    validation_status=ValidationStatus.OBSERVED,
+                )
+
+    @staticmethod
+    def _parse_csp_directives(csp: str) -> Dict[str, List[str]]:
+        directives: Dict[str, List[str]] = {}
+        for raw_directive in csp.split(";"):
+            parts = raw_directive.strip().split()
+            if not parts:
+                continue
+            name = parts[0].lower()
+            if name not in directives:
+                directives[name] = parts[1:]
+        return directives
+
+    def _evaluate_csp_issues(self, directives: Dict[str, List[str]]) -> List[str]:
+        issues: List[str] = []
+        script_tokens = directives.get("script-src") or directives.get("default-src") or []
+        script_lower = [token.lower() for token in script_tokens]
+        has_nonce_or_hash = any(
+            token.startswith(("'nonce-", "'sha256-", "'sha384-", "'sha512-"))
+            for token in script_lower
+        )
+        if "'unsafe-inline'" in script_lower and not has_nonce_or_hash:
+            issues.append("script execution allows 'unsafe-inline' without nonce/hash")
+        if "'unsafe-eval'" in script_lower:
+            issues.append("script execution allows 'unsafe-eval'")
+        if "*" in script_lower:
+            issues.append("script/default directive allows wildcard '*'")
+        if urlparse(self.url).scheme == "https" and "http:" in script_lower:
+            issues.append("script/default directive permits cleartext 'http:'")
+        if "*" in directives.get("object-src", []):
+            issues.append("object-src allows wildcard '*'")
+        return issues
+
+    def _audit_csp_policy(self, response, directives: Dict[str, List[str]]) -> None:
+        issues = self._evaluate_csp_issues(directives)
+        if issues:
+            issues_str = "; ".join(issues)
+            self._emit_csp_groups(
+                {issues_str: {"issues": issues_str, "status_code": str(response.status_code), "urls": [self.report_target]}}
+            )
+
+    def _emit_csp_groups(self, csp_weak_groups: Dict[str, Dict]) -> None:
+        for grp in csp_weak_groups.values():
+            urls = grp["urls"]
+            issues_str = grp["issues"]
+            self.record_finding(
+                title="Content-Security-Policy permits potentially unsafe directives",
+                description=(
+                    "The Content-Security-Policy header includes directives that weaken "
+                    "script or plugin execution restrictions."
+                ),
+                category=FindingCategory.CONFIGURATION,
+                severity=Severity.LOW,
+                confidence=Confidence.MEDIUM,
+                cwe="CWE-693",
+                affected_url=urls[0],
+                http_method="GET",
+                evidence=self._multi_page_evidence(
+                    {"status_code": grp["status_code"], "issues": issues_str},
+                    urls,
+                ),
+                expected_behavior="CSP avoids 'unsafe-inline', 'unsafe-eval', and broad wildcards for script execution.",
+                observed_behavior="CSP contains: " + issues_str + ".",
+                potential_impact=(
+                    "Permissive CSP directives reduce defense-in-depth against script injection; "
+                    "practical impact depends on application code and escaping."
+                ),
+                remediation="Replace 'unsafe-inline'/'unsafe-eval'/wildcards with nonces, hashes, and explicit origins.",
+                validation_status=ValidationStatus.NEEDS_REVIEW,
+                deduplication_key="csp_weak_directives",
+            )
+
+    def _emit_header_and_metadata_findings(
+        self,
+        *,
+        missing_groups: Dict[str, Dict],
+        unexpected_groups: Dict[Tuple[str, str], Dict],
+        hsts_groups: Dict[Tuple[str, str], Dict],
+        csp_weak_groups: Dict[str, Dict],
+        unsafe_referrer_urls: List[str],
+        unsafe_referrer_meta: Optional[Tuple[str, str]],
+        banner_groups: Dict[Tuple[str, str], Dict],
+        cookie_groups: Dict[Tuple[str, str, str, Tuple[str, ...]], Dict],
+        error_groups: Dict[str, Dict],
+        prefix_groups: Optional[Dict[Tuple[str, Tuple[str, ...]], Dict]] = None,
+    ) -> None:
+        prefix_groups = prefix_groups or {}
+        self._emit_hsts_groups(hsts_groups)
+
+        for header, grp in missing_groups.items():
+            urls = grp["urls"]
+            evidence = {
+                "status_code": grp["status_code"],
+                "header": header,
+                "observed": "absent or no usable directive",
+            }
+            if grp["extra"]:
+                evidence.update(grp["extra"])
+            evidence = self._multi_page_evidence(evidence, urls)
+            self.record_finding(
+                title=f"{grp['display_name']} header absent or ineffective",
+                description=f"The HTTP response did not provide an effective {header} policy.",
+                category=FindingCategory.CONFIGURATION,
+                severity=Severity.LOW,
+                confidence=Confidence.HIGH,
+                affected_url=urls[0],
+                http_method="GET",
+                evidence=evidence,
+                expected_behavior=f"The response applies an appropriate {header} policy.",
+                observed_behavior=(
+                    f"HTTP {grp['status_code']} omitted {header} or supplied no usable directive across {len(urls)} inspected pages."
+                    if len(urls) > 1
+                    else f"HTTP {grp['status_code']} omitted {header} or supplied no usable directive."
+                ),
+                potential_impact=(
+                    "This is a configuration observation, not proof of exploitability; "
+                    "the practical impact depends on the application and response content."
+                ),
+                remediation=(
+                    f"Review whether {header} is appropriate and configure a policy "
+                    "that matches the application's requirements."
+                ),
+                legacy_message=grp["legacy_message"],
+            )
+
+        for grp in unexpected_groups.values():
+            urls = grp["urls"]
+            self.record_finding(
+                title=f"{grp['display_name']} header has an unexpected value",
+                description=(
+                    f"The {grp['header']} header was present, but its value did not "
+                    "match the expected directive."
+                ),
+                category=FindingCategory.CONFIGURATION,
+                severity=Severity.LOW,
+                confidence=Confidence.HIGH,
+                affected_url=urls[0],
+                http_method="GET",
+                evidence=self._multi_page_evidence(
+                    {
+                        "status_code": grp["status_code"],
+                        "header": grp["header"],
+                        "value": grp["value"],
+                    },
+                    urls,
+                ),
+                expected_behavior=f"{grp['header']} uses an appropriate supported value.",
+                observed_behavior=f"{grp['header']} was {grp['value']!r}.",
+                potential_impact=(
+                    "The browser may not apply the intended protection; actual "
+                    "impact depends on the response content and browser behavior."
+                ),
+                remediation=f"Set {grp['header']} to the documented value appropriate for the application.",
+                legacy_message=grp["legacy_message"],
+            )
+
+        self._emit_csp_groups(csp_weak_groups)
+
+        if unsafe_referrer_urls and unsafe_referrer_meta is not None:
+            status_code, raw_val = unsafe_referrer_meta
+            self.record_finding(
+                title="Referrer-Policy uses unsafe-url",
+                description="The Referrer-Policy header sends full URLs across cross-origin navigations.",
+                category=FindingCategory.CONFIGURATION,
+                severity=Severity.INFORMATIONAL,
+                confidence=Confidence.HIGH,
+                affected_url=unsafe_referrer_urls[0],
+                http_method="GET",
+                evidence=self._multi_page_evidence(
+                    {"status_code": status_code, "header": "Referrer-Policy", "value": raw_val},
+                    unsafe_referrer_urls,
+                ),
+                expected_behavior="Referrer-Policy restricts full URL leakage to third parties.",
+                observed_behavior="Referrer-Policy was set to 'unsafe-url'.",
+                potential_impact="Cross-origin requests may receive full origin, path, and query parameters in the Referer header.",
+                remediation="Prefer 'strict-origin-when-cross-origin' or 'no-referrer'.",
+                validation_status=ValidationStatus.OBSERVED,
+            )
+
+        for grp in banner_groups.values():
+            urls = grp["urls"]
+            hdr = grp["header"]
+            self.record_finding(
+                title=f"{hdr} banner observed",
+                description=(
+                    f"The response included a {hdr} header identifying software or infrastructure."
+                    if hdr == "Server"
+                    else "The response included an X-Powered-By implementation hint."
+                ),
+                category=FindingCategory.INFORMATION_DISCLOSURE,
+                severity=Severity.INFORMATIONAL,
+                confidence=Confidence.HIGH,
+                affected_url=urls[0],
+                http_method=grp["method"],
+                evidence=self._multi_page_evidence(
+                    {"header": hdr, "value": grp["value"]},
+                    urls,
+                ),
+                expected_behavior="Response headers disclose no more implementation detail than intended.",
+                observed_behavior=f"{hdr} header value was {grp['value']!r}.",
+                potential_impact=(
+                    "A banner can aid technology fingerprinting but does not establish "
+                    "that the identified software is vulnerable."
+                ),
+                remediation=(
+                    "Remove or minimize unnecessary version details if operationally appropriate."
+                    if hdr == "Server"
+                    else "Remove or minimize unnecessary implementation details if appropriate."
+                ),
+                legacy_message=grp["legacy_message"],
+            )
+
+        for cookie_key, grp in cookie_groups.items():
+            cookie_name, domain, path, issues = cookie_key
+            urls = grp["urls"]
+            self.record_finding(
+                title="Cookie security attributes missing",
+                description="A response cookie omitted one or more browser security attributes.",
+                category=FindingCategory.COOKIE,
+                severity=Severity.INFORMATIONAL,
+                confidence=Confidence.HIGH,
+                affected_url=urls[0],
+                http_method=grp["method"],
+                evidence=self._multi_page_evidence(
+                    {
+                        "cookie_name": cookie_name,
+                        "missing_attributes": ", ".join(issues),
+                        "secure": grp["secure"],
+                        "httponly": grp["httponly"],
+                        "samesite": grp["samesite"],
+                    },
+                    urls,
+                ),
+                expected_behavior="Sensitive cookies use Secure, HttpOnly, and an appropriate SameSite policy.",
+                observed_behavior=f"Cookie {cookie_name!r} lacked: {', '.join(issues)}.",
+                potential_impact=(
+                    "Risk depends on whether the cookie is sensitive and how the "
+                    "application uses it; this check does not infer cookie purpose."
+                ),
+                remediation="Review the cookie's purpose and set applicable security attributes.",
+                deduplication_key=":".join((cookie_name, domain, path)),
+                legacy_message=f"Cookie Security Observation '{cookie_name}': {', '.join(issues)}.",
+            )
+
+        for prefix_key, grp in prefix_groups.items():
+            cookie_name, prefix_violations = prefix_key
+            urls = grp["urls"]
+            self.record_finding(
+                title="Cookie security prefix contract violated",
+                description="A response cookie used a browser __Host- or __Secure- prefix without meeting RFC 6265bis attribute requirements.",
+                category=FindingCategory.COOKIE,
+                severity=Severity.LOW,
+                confidence=Confidence.HIGH,
+                cwe="CWE-1004",
+                affected_url=urls[0],
+                http_method=grp["method"],
+                evidence=self._multi_page_evidence(
+                    {
+                        "cookie_name": cookie_name,
+                        "prefix_violations": ", ".join(prefix_violations),
+                        "secure": grp["secure"],
+                        "path": grp["path"],
+                    },
+                    urls,
+                ),
+                expected_behavior="__Host- requires Secure, Path=/, and no Domain attribute; __Secure- requires Secure.",
+                observed_behavior=f"Cookie {cookie_name!r} violated prefix contract: {', '.join(prefix_violations)}.",
+                potential_impact="Browsers reject malformed prefixed cookies or weaken cookie origin isolation.",
+                remediation="Configure exact Secure, Path=/, and Domain attributes required by the cookie prefix.",
+                validation_status=ValidationStatus.OBSERVED,
+                deduplication_key=f"cookie_prefix:{cookie_name}:{','.join(prefix_violations)}",
+            )
+
+        self._emit_error_disclosure_groups(error_groups)
+
+    def _emit_error_disclosure_groups(self, error_groups: Dict[str, Dict]) -> None:
+        for signature_name, grp in error_groups.items():
+            urls = grp["urls"]
+            self.record_finding(
+                title="Server error or debug trace indicator observed",
+                description="The HTTP response body matched a stack-trace or framework debugger signature.",
+                category=FindingCategory.INFORMATION_DISCLOSURE,
+                severity=Severity.LOW,
+                confidence=Confidence.MEDIUM,
+                cwe="CWE-209",
+                affected_url=urls[0],
+                http_method=grp["method"],
+                evidence=self._multi_page_evidence(
+                    {
+                        "signature": signature_name,
+                        "status_code": grp["status_code"],
+                        "content_type": grp["content_type"],
+                    },
+                    urls,
+                ),
+                expected_behavior="Production applications return generic error pages without debug traces.",
+                observed_behavior=(
+                    f"Response body matched {signature_name} diagnostic text across {len(urls)} inspected pages."
+                    if len(urls) > 1
+                    else f"Response body matched {signature_name} diagnostic text."
+                ),
+                potential_impact=(
+                    "Stack traces and debug pages can expose internal paths, library versions, "
+                    "or configuration context."
+                ),
+                remediation="Disable interactive debuggers and verbose error output in production.",
+                validation_status=ValidationStatus.NEEDS_REVIEW,
+                deduplication_key=f"error_trace:{signature_name}",
+            )
+
+    def _collect_response_metadata(
+        self,
+        page_url: str,
+        response,
+        banner_groups: Dict[Tuple[str, str], Dict],
+        cookie_groups: Dict[Tuple[str, str, str, Tuple[str, ...]], Dict],
+        error_groups: Dict[str, Dict],
+        prefix_groups: Optional[Dict[Tuple[str, Tuple[str, ...]], Dict]] = None,
+    ) -> None:
+        method = getattr(getattr(response, "request", None), "method", "GET") or "GET"
+        server = (response.headers.get("Server") or "").strip()
+        powered_by = (response.headers.get("X-Powered-By") or "").strip()
+        if server:
+            grp = banner_groups.setdefault(
+                ("Server", server),
+                {
+                    "header": "Server",
+                    "value": server,
+                    "method": method,
+                    "legacy_message": f"Information Disclosure: Server header reveals '{server}'.",
+                    "urls": [],
+                },
+            )
+            grp["urls"].append(page_url)
+        if powered_by:
+            grp = banner_groups.setdefault(
+                ("X-Powered-By", powered_by),
+                {
+                    "header": "X-Powered-By",
+                    "value": powered_by,
+                    "method": method,
+                    "legacy_message": f"Information Disclosure: X-Powered-By header reveals '{powered_by}'.",
+                    "urls": [],
+                },
+            )
+            grp["urls"].append(page_url)
+
+        responses_to_inspect = list(getattr(response, "history", ()) or ()) + [response]
+        seen_on_response = set()
+        for hop_response in responses_to_inspect:
+            hop_method = getattr(getattr(hop_response, "request", None), "method", method) or "GET"
+            for cookie in getattr(hop_response, "cookies", ()):
+                cookie_name = str(cookie.name).strip() or "(unnamed)"
+                cookie_path = str(getattr(cookie, "path", "") or "")
+                ident = (cookie_name, str(getattr(cookie, "domain", "")), cookie_path)
+                if ident in seen_on_response:
+                    continue
+                seen_on_response.add(ident)
+                issues = []
+                if not cookie.secure:
+                    issues.append("Missing Secure")
+                cookie_flags = {
+                    str(key).lower(): ("" if value is None else str(value).strip().lower())
+                    for key, value in getattr(cookie, "_rest", {}).items()
+                }
+                if "httponly" not in cookie_flags:
+                    issues.append("Missing HttpOnly")
+                same_site_value = cookie_flags.get("samesite", "")
+                if same_site_value not in ("lax", "strict", "none"):
+                    issues.append("Missing or invalid SameSite")
+                elif same_site_value == "none" and not cookie.secure:
+                    issues.append("SameSite=None requires Secure")
+                if issues:
+                    group_key = (ident[0], ident[1], ident[2], tuple(issues))
+                    cgrp = cookie_groups.setdefault(
+                        group_key,
+                        {
+                            "secure": str(bool(cookie.secure)).lower(),
+                            "httponly": str("httponly" in cookie_flags).lower(),
+                            "samesite": same_site_value or "absent",
+                            "method": hop_method,
+                            "urls": [],
+                        },
+                    )
+                    cgrp["urls"].append(page_url)
+
+                if prefix_groups is not None:
+                    prefix_violations: List[str] = []
+                    if cookie_name.startswith("__Host-"):
+                        if not cookie.secure:
+                            prefix_violations.append("__Host- requires Secure")
+                        if cookie_path.strip() != "/":
+                            prefix_violations.append("__Host- requires Path=/")
+                        if bool(getattr(cookie, "domain_specified", False)):
+                            prefix_violations.append("__Host- must omit Domain attribute")
+                    elif cookie_name.startswith("__Secure-") and not cookie.secure:
+                        prefix_violations.append("__Secure- requires Secure")
+                    if prefix_violations:
+                        pgrp = prefix_groups.setdefault(
+                            (cookie_name, tuple(prefix_violations)),
+                            {
+                                "secure": str(bool(cookie.secure)).lower(),
+                                "path": cookie_path or "absent",
+                                "method": hop_method,
+                                "urls": [],
+                            },
+                        )
+                        pgrp["urls"].append(page_url)
+
+        if getattr(response, "_content_consumed", False) or getattr(response, "_content", None):
+            body = response.text or ""
+            if body:
+                self.check_statuses["error_disclosure"] = "completed"
+                content_type = (response.headers.get("Content-Type") or "").strip() or "unknown"
+                for signature_name, pattern in ERROR_DISCLOSURE_PATTERNS:
+                    if pattern.search(body):
+                        egrp = error_groups.setdefault(
+                            signature_name,
+                            {
+                                "status_code": str(response.status_code),
+                                "content_type": content_type,
+                                "method": method,
+                                "urls": [],
+                            },
+                        )
+                        egrp["urls"].append(page_url)
+            else:
+                self.check_statuses.setdefault("error_disclosure", "skipped (empty)")
+        else:
+            self.check_statuses.setdefault("error_disclosure", "skipped (empty)")
+
+    def _record_missing_header(
+        self,
+        response,
+        header: str,
+        display_name: str,
+        legacy_message: str,
+        extra_evidence: Optional[Dict[str, str]] = None,
+    ) -> None:
+        evidence = {
+            "status_code": str(response.status_code),
+            "header": header,
+            "observed": "absent or no usable directive",
+        }
+        if extra_evidence:
+            evidence.update(extra_evidence)
+        self.record_finding(
+            title=f"{display_name} header absent or ineffective",
+            description=f"The HTTP response did not provide an effective {header} policy.",
+            category=FindingCategory.CONFIGURATION,
+            severity=Severity.LOW,
+            confidence=Confidence.HIGH,
+            affected_url=self.report_target,
+            http_method="GET",
+            evidence=evidence,
+            expected_behavior=f"The response applies an appropriate {header} policy.",
+            observed_behavior=f"HTTP {response.status_code} omitted {header} or supplied no usable directive.",
+            potential_impact=(
+                "This is a configuration observation, not proof of exploitability; "
+                "the practical impact depends on the application and response content."
+            ),
+            remediation=(
+                f"Review whether {header} is appropriate and configure a policy "
+                "that matches the application's requirements."
+            ),
+            legacy_message=legacy_message,
+        )
+
+    def analyze_response_metadata(self, response) -> None:
+        self.log("Analyzing Response Metadata...")
+        if response.is_redirect or response.is_permanent_redirect:
+            raw_location = response.headers.get("Location", "")
+            safe_location = (
+                self.redact_sensitive_text(urljoin(self.report_target, raw_location))
+                if raw_location
+                else ""
+            )
+            self.log(f"Target returned a redirect to: {safe_location}; it was not followed.", "SCAN")
+
+        banner_groups: Dict[Tuple[str, str], Dict] = {}
+        cookie_groups: Dict[Tuple[str, str, str, Tuple[str, ...]], Dict] = {}
+        prefix_groups: Dict[Tuple[str, Tuple[str, ...]], Dict] = {}
+        error_groups: Dict[str, Dict] = {}
+        self._collect_response_metadata(
+            self.report_target,
+            response,
+            banner_groups,
+            cookie_groups,
+            error_groups,
+            prefix_groups=prefix_groups,
+        )
+        self._emit_header_and_metadata_findings(
+            missing_groups={},
+            unexpected_groups={},
+            hsts_groups={},
+            csp_weak_groups={},
+            unsafe_referrer_urls=[],
+            unsafe_referrer_meta=None,
+            banner_groups=banner_groups,
+            cookie_groups=cookie_groups,
+            prefix_groups=prefix_groups,
+            error_groups=error_groups,
+        )
+
+    def analyze_tls(self) -> None:
+        parsed = urlparse(self.url)
+        if parsed.scheme != "https":
+            self.check_statuses["tls"] = "skipped (http)"
+            self.record_finding(
+                title="Target URL uses HTTP",
+                description="The supplied target URL uses cleartext HTTP rather than HTTPS.",
+                category=FindingCategory.TLS,
+                severity=Severity.LOW,
+                confidence=Confidence.HIGH,
+                affected_url=self.report_target,
+                evidence={"scheme": parsed.scheme, "port": str(self.target_port)},
+                expected_behavior="Sensitive application traffic is served over verified HTTPS.",
+                observed_behavior="The configured target URL uses HTTP.",
+                potential_impact=(
+                    "Data sent over this URL may lack transport confidentiality; this "
+                    "check does not determine whether sensitive data is submitted."
+                ),
+                remediation="Use HTTPS with a valid certificate and redirect HTTP to HTTPS.",
+                cwe="CWE-319",
+                legacy_message="Transport Security: Target is not using HTTPS.",
+            )
+            return
+
+        self.log("Analyzing TLS Certificate...")
+        try:
+            self.scope_policy.validate_port(self.target_port)
+            current_addresses = self.validate_dns_scope()
+            address = self.scope_policy.choose_approved_address(current_addresses)
+            context = ssl.create_default_context()
+            timeout = min(10.0, self._remaining_time() / 2)
+            with socket.create_connection(
+                (address, self.target_port),
+                timeout=timeout,
+            ) as sock:
+                with context.wrap_socket(
+                    sock,
+                    server_hostname=self.scope_policy.approved_hostname,
+                ) as tls:
+                    certificate = tls.getpeercert()
+                    cipher = tls.cipher()
+                    protocol = tls.version()
+
+            if certificate:
+                subject = dict(item for pair in certificate.get("subject", []) for item in pair)
+                issuer = dict(item for pair in certificate.get("issuer", []) for item in pair)
+                subject_name = subject.get("commonName") or "unknown"
+                issuer_name = issuer.get("organizationName") or issuer.get("commonName") or "unknown"
+                self.log(
+                    f"TLS Certificate: subject={subject_name}, issuer={issuer_name}",
+                    "SCAN",
+                )
+            else:
+                subject_name = "unavailable"
+                issuer_name = "unavailable"
+            if cipher:
+                cipher_name = str(cipher[0])
+                cipher_bits = cipher[2] if len(cipher) > 2 else None
+                self.log(f"TLS Cipher: {cipher_name}, protocol={protocol}", "SCAN")
+            else:
+                cipher_name = "unavailable"
+                cipher_bits = None
+                protocol = "unavailable"
+
+            evidence = {
+                "certificate_subject": subject_name,
+                "certificate_issuer": issuer_name,
+                "protocol": str(protocol or "unavailable"),
+                "cipher": cipher_name,
+            }
+            if cipher_bits is not None:
+                evidence["cipher_bits"] = str(cipher_bits)
+            if certificate:
+                san_entries = [
+                    f"{kind}:{value}"
+                    for kind, value in certificate.get("subjectAltName", ())[:10]
+                ]
+                if san_entries:
+                    evidence["subject_alt_names"] = ", ".join(san_entries)
+                self._inspect_certificate_validity(certificate, evidence)
+
+            self.record_finding(
+                title="TLS connection details observed",
+                description=(
+                    "A verified TLS connection completed and exposed certificate and "
+                    "negotiation metadata."
+                ),
+                category=FindingCategory.TLS,
+                severity=Severity.INFORMATIONAL,
+                confidence=Confidence.HIGH,
+                affected_url=self.report_target,
+                evidence=evidence,
+                expected_behavior="The endpoint presents a valid certificate and negotiates modern TLS.",
+                observed_behavior=(
+                    f"TLS negotiation used {protocol or 'unavailable'} with {cipher_name}."
+                ),
+                potential_impact=(
+                    "These are connection observations only; this check does not enumerate "
+                    "every cipher suite supported by the server."
+                ),
+                remediation="Review TLS policy and certificate lifecycle against organizational standards.",
+                validation_status=ValidationStatus.OBSERVED,
+            )
+
+            if protocol in DEPRECATED_TLS_PROTOCOLS:
+                self.record_finding(
+                    title="Deprecated TLS protocol negotiated",
+                    description="The TLS handshake negotiated an obsolete protocol version.",
+                    category=FindingCategory.TLS,
+                    severity=Severity.MEDIUM,
+                    confidence=Confidence.HIGH,
+                    cwe="CWE-326",
+                    affected_url=self.report_target,
+                    evidence={"protocol": str(protocol), "cipher": cipher_name},
+                    expected_behavior="Endpoints negotiate TLS 1.2 or TLS 1.3 only.",
+                    observed_behavior=f"Handshake negotiated deprecated protocol {protocol}.",
+                    potential_impact="Older SSL/TLS protocols suffer from known cryptographic weaknesses.",
+                    remediation="Disable SSLv3, TLS 1.0, and TLS 1.1; enforce TLS 1.2 and TLS 1.3.",
+                    validation_status=ValidationStatus.OBSERVED,
+                )
+
+            upper_cipher = cipher_name.upper()
+            weak_cipher_reason = None
+            if any(token in upper_cipher for token in WEAK_CIPHER_TOKENS):
+                weak_cipher_reason = "legacy or broken cipher component"
+            elif isinstance(cipher_bits, int) and cipher_bits < 128:
+                weak_cipher_reason = f"short key length ({cipher_bits} bits)"
+            if weak_cipher_reason:
+                self.record_finding(
+                    title="Weak TLS cipher suite negotiated",
+                    description="The TLS handshake negotiated a cipher suite with weak cryptographic properties.",
+                    category=FindingCategory.TLS,
+                    severity=Severity.MEDIUM,
+                    confidence=Confidence.HIGH,
+                    cwe="CWE-327",
+                    affected_url=self.report_target,
+                    evidence={
+                        "cipher": cipher_name,
+                        "cipher_bits": str(cipher_bits or "unknown"),
+                        "reason": weak_cipher_reason,
+                    },
+                    expected_behavior="Endpoints negotiate strong AEAD cipher suites with at least 128-bit security.",
+                    observed_behavior=f"Negotiated cipher {cipher_name} ({weak_cipher_reason}).",
+                    potential_impact="Weak ciphers may allow traffic decryption or integrity downgrade.",
+                    remediation="Restrict server cipher suites to modern TLS 1.2/1.3 AEAD suites.",
+                    validation_status=ValidationStatus.OBSERVED,
+                )
+            self.check_statuses["tls"] = "completed"
+        except FATAL_SCAN_ERRORS:
+            self.check_statuses["tls"] = "aborted"
+            raise
+        except ssl.SSLCertVerificationError as e:
+            self.check_statuses["tls"] = "completed (verification-failed)"
+            err_text = str(e).strip() or type(e).__name__
+            self.add_error(f"TLS Certificate Verification Error: {err_text}")
+            self.log(f"TLS Certificate Verification Error: {err_text}", "WARN")
+            self.record_finding(
+                title="TLS certificate verification failed",
+                description="Python TLS verification rejected the server certificate.",
+                category=FindingCategory.TLS,
+                severity=Severity.HIGH,
+                confidence=Confidence.HIGH,
+                cwe="CWE-295",
+                affected_url=self.report_target,
+                evidence={"verification_error": err_text},
+                expected_behavior="HTTPS endpoints present a trusted, valid certificate matching the target hostname.",
+                observed_behavior=f"TLS verification raised: {err_text}",
+                potential_impact="Clients cannot verify server authenticity, enabling interception if bypassed.",
+                remediation="Install a valid certificate issued by a trusted CA matching the hostname.",
+                validation_status=ValidationStatus.OBSERVED,
+                deduplication_key="tls_cert_verification_failed",
+                legacy_message="TLS Error: Certificate verification failed.",
+            )
+        except Exception as e:
+            self.check_statuses["tls"] = "error"
+            self.add_error(f"TLS Analysis Error: {e}")
+            self.log(f"TLS Analysis Error: {e}", "WARN")
+
+    def _inspect_certificate_validity(self, certificate: Dict, evidence: Dict[str, str]) -> None:
+        now = time.time()
+        not_before_str = certificate.get("notBefore")
+        not_after_str = certificate.get("notAfter")
+        if not_before_str:
+            try:
+                not_before_ts = ssl.cert_time_to_seconds(not_before_str)
+                evidence["not_before"] = not_before_str
+                if not_before_ts > now:
+                    self.record_finding(
+                        title="TLS certificate is not yet valid",
+                        description="The server certificate's notBefore timestamp is in the future.",
+                        category=FindingCategory.TLS,
+                        severity=Severity.HIGH,
+                        confidence=Confidence.HIGH,
+                        cwe="CWE-295",
+                        affected_url=self.report_target,
+                        evidence={"not_before": not_before_str},
+                        expected_behavior="Active certificates have a notBefore date in the past.",
+                        observed_behavior=f"Certificate notBefore is {not_before_str}.",
+                        potential_impact="Clients reject the certificate as invalid until its validity window starts.",
+                        remediation="Deploy a certificate valid at the current UTC time and verify server clocks.",
+                        validation_status=ValidationStatus.OBSERVED,
+                    )
+            except (ValueError, TypeError):
+                pass
+        if not_after_str:
+            try:
+                not_after_ts = ssl.cert_time_to_seconds(not_after_str)
+                days_remaining = (not_after_ts - now) / 86400.0
+                evidence["not_after"] = not_after_str
+                evidence["days_remaining"] = f"{days_remaining:.1f}"
+                if days_remaining < 0:
+                    self.record_finding(
+                        title="TLS certificate is expired",
+                        description="The server certificate's notAfter timestamp is in the past.",
+                        category=FindingCategory.TLS,
+                        severity=Severity.HIGH,
+                        confidence=Confidence.HIGH,
+                        cwe="CWE-295",
+                        affected_url=self.report_target,
+                        evidence={"not_after": not_after_str, "days_remaining": f"{days_remaining:.1f}"},
+                        expected_behavior="HTTPS endpoints present an unexpired certificate.",
+                        observed_behavior=f"Certificate expired at {not_after_str}.",
+                        potential_impact="Browsers and API clients will fail TLS validation or display security warnings.",
+                        remediation="Renew and deploy a valid certificate immediately.",
+                        validation_status=ValidationStatus.OBSERVED,
+                    )
+                elif days_remaining <= TLS_EXPIRY_WARNING_DAYS:
+                    self.record_finding(
+                        title="TLS certificate expires soon",
+                        description="The server certificate is approaching expiration.",
+                        category=FindingCategory.TLS,
+                        severity=Severity.MEDIUM if days_remaining <= 7 else Severity.LOW,
+                        confidence=Confidence.HIGH,
+                        cwe="CWE-295",
+                        affected_url=self.report_target,
+                        evidence={"not_after": not_after_str, "days_remaining": f"{days_remaining:.1f}"},
+                        expected_behavior="Certificates are renewed well before expiration.",
+                        observed_behavior=f"Certificate expires in {days_remaining:.1f} days ({not_after_str}).",
+                        potential_impact="Imminent expiration can cause outages or TLS verification failures.",
+                        remediation="Renew the certificate or verify automated ACME/PKI renewal.",
+                        validation_status=ValidationStatus.OBSERVED,
+                    )
+            except (ValueError, TypeError):
+                pass
+
+    def analyze_cors(self) -> None:
+        self.log("Analyzing CORS Policy...")
+        try:
+            synthetic_origin = "https://scanner-invalid.example"
+            probe_requests = (
+                ("GET", {"Origin": synthetic_origin}, synthetic_origin),
+                (
+                    "OPTIONS",
+                    {"Origin": synthetic_origin, "Access-Control-Request-Method": "GET"},
+                    synthetic_origin,
+                ),
+                ("GET", {"Origin": "null"}, "null"),
+            )
+            for req_method, req_headers, expected_origin in probe_requests:
+                response = self.request(req_method, self.url, headers=req_headers)
+                raw_allow_origin = (response.headers.get("Access-Control-Allow-Origin") or "").strip()
+                allow_origin = (
+                    raw_allow_origin.rstrip("/").lower()
+                    if raw_allow_origin
+                    else None
+                )
+                allow_credentials = (response.headers.get("Access-Control-Allow-Credentials") or "").strip().lower()
+                vary_header = (response.headers.get("Vary") or "").strip() or "absent"
+                method = getattr(getattr(response, "request", None), "method", req_method) or req_method
+
+                if req_method == "OPTIONS":
+                    self._inspect_advertised_methods(response, method)
+
+                evidence = {
+                    "status_code": str(response.status_code),
+                    "request_method": str(method),
+                    "access_control_allow_origin": raw_allow_origin or "absent",
+                    "access_control_allow_credentials": allow_credentials or "absent",
+                    "vary": vary_header,
+                    "test_origin": expected_origin,
+                }
+                if allow_origin == "*" and allow_credentials == "true":
+                    self.log(
+                        "CORS returns wildcard origin with credentials; browsers reject this combination.",
+                        "WARN",
+                    )
+                    self.record_finding(
+                        title="CORS wildcard and credentials combination observed",
+                        description=(
+                            "The response included wildcard Access-Control-Allow-Origin "
+                            "and Access-Control-Allow-Credentials: true."
+                        ),
+                        category=FindingCategory.CORS,
+                        severity=Severity.INFORMATIONAL,
+                        confidence=Confidence.HIGH,
+                        affected_url=self.report_target,
+                        http_method=method,
+                        evidence=evidence,
+                        expected_behavior=(
+                            "CORS policy reflects only intended origins and uses credentials "
+                            "only where required."
+                        ),
+                        observed_behavior=(
+                            "The response combined a wildcard origin with credentials; "
+                            "browsers reject this combination."
+                        ),
+                        potential_impact=(
+                            "This exact combination is not accepted for credentialed browser "
+                            "access; other CORS behavior was not inferred."
+                        ),
+                        remediation="Review the CORS policy and avoid wildcard-plus-credentials settings.",
+                        validation_status=ValidationStatus.OBSERVED,
+                    )
+                elif allow_origin == "*":
+                    self.log("CORS allows all origins.", "SCAN")
+                    self.record_finding(
+                        title="CORS wildcard origin observed",
+                        description="The response allows any origin for this request.",
+                        category=FindingCategory.CORS,
+                        severity=Severity.INFORMATIONAL,
+                        confidence=Confidence.HIGH,
+                        affected_url=self.report_target,
+                        http_method=method,
+                        evidence=evidence,
+                        expected_behavior="Only intended origins receive access to cross-origin responses.",
+                        observed_behavior="Access-Control-Allow-Origin was '*'.",
+                        potential_impact=(
+                            "Wildcard access may be intentional for public resources; this "
+                            "response alone does not establish exposure of sensitive data."
+                        ),
+                        remediation="Confirm that public cross-origin access is intentional.",
+                        validation_status=ValidationStatus.OBSERVED,
+                    )
+                elif expected_origin == "null" and allow_origin == "null":
+                    is_cred = allow_credentials == "true"
+                    self.record_finding(
+                        title=(
+                            "CORS permits the null origin with credentials"
+                            if is_cred
+                            else "CORS permits the null origin"
+                        ),
+                        description=(
+                            "The response returned Access-Control-Allow-Origin: null, "
+                            "which sandboxed documents can forge."
+                        ),
+                        category=FindingCategory.CORS,
+                        severity=Severity.MEDIUM if is_cred else Severity.INFORMATIONAL,
+                        confidence=Confidence.HIGH,
+                        cwe="CWE-942" if is_cred else None,
+                        affected_url=self.report_target,
+                        http_method=method,
+                        evidence=evidence,
+                        expected_behavior="Explicit trusted origins are allowed rather than the opaque 'null' origin.",
+                        observed_behavior=f"The response allowed Origin 'null' (credentials={allow_credentials or 'absent'}).",
+                        potential_impact=(
+                            "Sandboxed iframes or local files send Origin: null; credentialed exposure "
+                            "depends on endpoint sensitivity and browser cookie policy."
+                        ),
+                        remediation="Remove 'null' from trusted CORS origins and validate an explicit allowlist.",
+                        validation_status=ValidationStatus.UNVALIDATED if is_cred else ValidationStatus.OBSERVED,
+                    )
+                elif expected_origin != "null" and allow_origin == expected_origin and allow_credentials == "true":
+                    self.record_finding(
+                        title="CORS reflected the test origin with credentials",
+                        description=(
+                            "The response echoed the scanner's untrusted test origin and "
+                            "allowed credentials."
+                        ),
+                        category=FindingCategory.CORS,
+                        severity=Severity.MEDIUM,
+                        confidence=Confidence.HIGH,
+                        cwe="CWE-942",
+                        affected_url=self.report_target,
+                        http_method=method,
+                        evidence=evidence,
+                        expected_behavior=(
+                            "Credentialed CORS responses allow only explicitly trusted origins."
+                        ),
+                        observed_behavior=(
+                            f"The response reflected {expected_origin!r} and enabled credentials "
+                            f"for {method}."
+                        ),
+                        potential_impact=(
+                            "A hostile site could read credentialed response data if the "
+                            "browser sends credentials and the endpoint returns sensitive "
+                            "content; this scanner did not verify either condition."
+                        ),
+                        remediation=(
+                            "Use an explicit trusted-origin allowlist and avoid reflecting "
+                            "arbitrary Origin values; include Vary: Origin."
+                        ),
+                        validation_status=ValidationStatus.UNVALIDATED,
+                        legacy_message=(
+                            "CORS Misconfiguration: arbitrary origin is reflected with "
+                            f"credential access on {method}."
+                        ),
+                    )
+                elif expected_origin != "null" and allow_origin == expected_origin:
+                    self.record_finding(
+                        title="CORS reflected the test origin without credentials",
+                        description=(
+                            "The response echoed the scanner's untrusted test origin but "
+                            "did not allow credentials."
+                        ),
+                        category=FindingCategory.CORS,
+                        severity=Severity.INFORMATIONAL,
+                        confidence=Confidence.HIGH,
+                        affected_url=self.report_target,
+                        http_method=method,
+                        evidence=evidence,
+                        expected_behavior="Only intended origins receive cross-origin access.",
+                        observed_behavior=f"The response reflected {expected_origin!r} without credentials.",
+                        potential_impact=(
+                            "The impact depends on browser access and response sensitivity; "
+                            "credentialed access was not observed."
+                        ),
+                        remediation="Confirm that origin reflection is intentional and include Vary: Origin.",
+                        validation_status=ValidationStatus.OBSERVED,
+                    )
+            self._inspect_passive_multipage_cors()
+            self.check_statuses["cors"] = "completed"
+        except FATAL_SCAN_ERRORS:
+            self.check_statuses["cors"] = "aborted"
+            raise
+        except Exception as e:
+            self.check_statuses["cors"] = "error"
+            self.add_error(f"CORS Analysis Error: {e}")
+            self.log(f"CORS Analysis Error: {e}", "WARN")
+
+    def _inspect_passive_multipage_cors(self) -> None:
+        if self._crawl_result is None or len(self._crawl_result.pages_inspected) <= 1:
+            return
+        wildcard_cred_urls: List[str] = []
+        wildcard_urls: List[str] = []
+        null_urls: List[str] = []
+        for raw_url, response in self._crawl_result.pages_inspected[1:]:
+            raw_acao = (response.headers.get("Access-Control-Allow-Origin") or "").strip()
+            acao = raw_acao.rstrip("/").lower() if raw_acao else ""
+            acac = (response.headers.get("Access-Control-Allow-Credentials") or "").strip().lower()
+            if not acao:
+                continue
+            page_url = self._page_label(raw_url)
+            if acao == "*" and acac == "true":
+                wildcard_cred_urls.append(page_url)
+            elif acao == "*":
+                wildcard_urls.append(page_url)
+            elif acao == "null":
+                null_urls.append(page_url)
+
+        if wildcard_cred_urls:
+            self.record_finding(
+                title="Passive CORS wildcard with credentials observed on crawled pages",
+                description="One or more crawled responses returned Access-Control-Allow-Origin: * with credentials enabled.",
+                category=FindingCategory.CORS,
+                severity=Severity.INFORMATIONAL,
+                confidence=Confidence.HIGH,
+                affected_url=wildcard_cred_urls[0],
+                http_method="GET",
+                evidence=self._multi_page_evidence(
+                    {"access_control_allow_origin": "*", "access_control_allow_credentials": "true"},
+                    wildcard_cred_urls,
+                ),
+                expected_behavior="CORS policies use explicit origin allowlists when credentials are enabled.",
+                observed_behavior=f"Crawled GET responses returned wildcard ACAO with credentials on {len(wildcard_cred_urls)} page(s).",
+                potential_impact="Browsers reject '*' combined with credentials, indicating policy misconfiguration.",
+                remediation="Review CORS headers on crawled endpoints and configure explicit origins where needed.",
+                validation_status=ValidationStatus.OBSERVED,
+                deduplication_key="passive_cors:wildcard_creds",
+            )
+        if wildcard_urls:
+            self.record_finding(
+                title="Passive CORS wildcard origin observed on crawled pages",
+                description="One or more crawled GET responses included Access-Control-Allow-Origin: *.",
+                category=FindingCategory.CORS,
+                severity=Severity.INFORMATIONAL,
+                confidence=Confidence.HIGH,
+                affected_url=wildcard_urls[0],
+                http_method="GET",
+                evidence=self._multi_page_evidence(
+                    {"access_control_allow_origin": "*"},
+                    wildcard_urls,
+                ),
+                expected_behavior="Only intended public endpoints permit wildcard cross-origin reads.",
+                observed_behavior=f"Crawled GET responses returned Access-Control-Allow-Origin: * on {len(wildcard_urls)} page(s).",
+                potential_impact="Intended public assets are safe to expose via '*'; verify these pages contain no private content.",
+                remediation="Confirm wildcard cross-origin access is intentional for the listed endpoints.",
+                validation_status=ValidationStatus.OBSERVED,
+                deduplication_key="passive_cors:wildcard",
+            )
+        if null_urls:
+            self.record_finding(
+                title="Passive CORS null origin observed on crawled pages",
+                description="One or more crawled GET responses returned Access-Control-Allow-Origin: null.",
+                category=FindingCategory.CORS,
+                severity=Severity.LOW,
+                confidence=Confidence.MEDIUM,
+                affected_url=null_urls[0],
+                http_method="GET",
+                evidence=self._multi_page_evidence(
+                    {"access_control_allow_origin": "null"},
+                    null_urls,
+                ),
+                expected_behavior="Explicit trusted origins are allowed rather than 'null'.",
+                observed_behavior=f"Crawled GET responses allowed the 'null' origin on {len(null_urls)} page(s).",
+                potential_impact="Sandboxed frames send Origin: null; exposure depends on endpoint behavior.",
+                remediation="Avoid allowing the opaque 'null' origin in CORS policies.",
+                validation_status=ValidationStatus.NEEDS_REVIEW,
+                deduplication_key="passive_cors:null",
+            )
+
+    def _inspect_advertised_methods(self, response, method: str) -> None:
+        raw_allow = response.headers.get("Allow", "")
+        raw_acam = response.headers.get("Access-Control-Allow-Methods", "")
+        advertised = {
+            token.strip().upper()
+            for header_val in (raw_allow, raw_acam)
+            for token in header_val.split(",")
+            if token.strip()
+        }
+        risky = sorted(advertised & RISKY_HTTP_METHODS)
+        if risky:
+            self.record_finding(
+                title="Potentially risky HTTP methods advertised",
+                description="An OPTIONS response advertised HTTP methods beyond standard read/form verbs.",
+                category=FindingCategory.CONFIGURATION,
+                severity=Severity.INFORMATIONAL,
+                confidence=Confidence.HIGH,
+                cwe="CWE-749",
+                affected_url=self.report_target,
+                http_method=method,
+                evidence={
+                    "status_code": str(response.status_code),
+                    "risky_methods": ", ".join(risky),
+                    "allow": raw_allow or "absent",
+                    "access_control_allow_methods": raw_acam or "absent",
+                },
+                expected_behavior="Only explicitly required HTTP methods are enabled and advertised.",
+                observed_behavior=f"OPTIONS headers advertised: {', '.join(risky)}.",
+                potential_impact=(
+                    "Methods such as TRACE or unauthenticated PUT/DELETE can expand attack surface "
+                    "if actually handled by the server; no state-changing request was sent."
+                ),
+                remediation="Disable unneeded HTTP methods (especially TRACE/TRACK) at the server or proxy.",
+                validation_status=ValidationStatus.NEEDS_REVIEW,
+                deduplication_key=",".join(risky),
+            )
+
+    def analyze_discovery_files(self) -> None:
+        self.log("Checking robots.txt and sitemap.xml...")
+        for path in ("robots.txt", "sitemap.xml", ".well-known/security.txt"):
+            try:
+                response = self.request(
+                    "GET",
+                    urljoin(self.url, "/" + path),
+                )
+                if response.status_code == 200:
+                    body = response.text or ""
+                    stripped_lower = body.lstrip()[:256].lower()
+                    is_html_soft_404 = stripped_lower.startswith(("<!doctype html", "<html"))
+                    self.log(f"Discovery file found: /{path}", "SCAN")
+                    evidence: Dict[str, str] = {
+                        "path": "/" + path,
+                        "status_code": str(response.status_code),
+                    }
+                    if is_html_soft_404:
+                        evidence["possible_soft_404"] = "true"
+
+                    if path == "robots.txt" and not is_html_soft_404:
+                        disallowed = re.findall(
+                            r"(?im)^Disallow:\s*(\S+)",
+                            body,
+                        )
+                        for route in disallowed[:20]:
+                            self.log(
+                                f"robots.txt lists {route}; this is discovery information, not access control.",
+                                "SCAN",
+                            )
+                        evidence["robots_disallow_rules"] = ", ".join(disallowed[:20]) or "none"
+                    elif path == "sitemap.xml" and not is_html_soft_404:
+                        lower_body = body.lower()
+                        if "<!entity" not in lower_body and "<!doctype" not in lower_body:
+                            loc_urls = re.findall(r"<loc>\s*([^<\s][^<]{0,500})\s*</loc>", body, re.IGNORECASE)
+                            for loc in loc_urls[: MAX_ALLOWED_CRAWL_PAGES * 2]:
+                                norm_loc, loc_ext = normalize_crawl_url(self.url, loc.strip(), self.scope_policy)
+                                if not loc_ext and norm_loc and norm_loc not in self._sitemap_seed_urls:
+                                    self._sitemap_seed_urls.append(norm_loc)
+                            if self._sitemap_seed_urls:
+                                evidence["sitemap_same_origin_urls"] = str(len(self._sitemap_seed_urls))
+                    elif path == ".well-known/security.txt" and not is_html_soft_404:
+                        contacts = re.findall(r"(?im)^Contact:\s*(\S+)", body)
+                        expires = re.search(r"(?im)^Expires:\s*(.+)$", body)
+                        evidence["security_txt_contacts"] = str(len(contacts))
+                        if expires:
+                            expires_raw = expires.group(1).strip()
+                            evidence["security_txt_expires"] = expires_raw
+                            try:
+                                parsed_exp = parsedate_to_datetime(expires_raw)
+                                if parsed_exp.tzinfo is None:
+                                    parsed_exp = parsed_exp.replace(tzinfo=timezone.utc)
+                                if parsed_exp < datetime.now(timezone.utc):
+                                    evidence["security_txt_expired"] = "true"
+                            except (ValueError, TypeError):
+                                try:
+                                    iso_exp = datetime.fromisoformat(expires_raw.replace("Z", "+00:00"))
+                                    if iso_exp.tzinfo is None:
+                                        iso_exp = iso_exp.replace(tzinfo=timezone.utc)
+                                    if iso_exp < datetime.now(timezone.utc):
+                                        evidence["security_txt_expired"] = "true"
+                                except ValueError:
+                                    pass
+
+                        if evidence.get("security_txt_expired") == "true":
+                            self.record_finding(
+                                title="security.txt policy file is expired",
+                                description="The /.well-known/security.txt file contains an Expires timestamp in the past.",
+                                category=FindingCategory.DISCOVERY,
+                                severity=Severity.INFORMATIONAL,
+                                confidence=Confidence.HIGH,
+                                affected_url=urljoin(self.report_target, "/" + path),
+                                http_method="GET",
+                                evidence={
+                                    "path": "/" + path,
+                                    "expires": evidence.get("security_txt_expires", "unknown"),
+                                },
+                                expected_behavior="RFC 9116 security.txt Expires directives are kept current.",
+                                observed_behavior=f"security.txt Expires ({evidence.get('security_txt_expires')}) is in the past.",
+                                potential_impact="Security researchers may be uncertain whether contact details are still monitored.",
+                                remediation="Review security contact details and update the Expires timestamp.",
+                                validation_status=ValidationStatus.OBSERVED,
+                            )
+
+                    self.record_finding(
+                        title=f"Discovery file available: /{path}",
+                        description=(
+                            "The target returned HTTP 200 for a standard discovery file."
+                        ),
+                        category=FindingCategory.DISCOVERY,
+                        severity=Severity.INFORMATIONAL,
+                        confidence=Confidence.HIGH,
+                        affected_url=urljoin(self.report_target, "/" + path),
+                        http_method="GET",
+                        evidence=evidence,
+                        expected_behavior=(
+                            "Public discovery files contain only information intended for "
+                            "public indexing or security contact."
+                        ),
+                        observed_behavior=(
+                            f"GET /{path} returned HTTP {response.status_code}"
+                            + (" (HTML content suggests a possible soft-404)." if is_html_soft_404 else ".")
+                        ),
+                        potential_impact=(
+                            "Discovery files can reveal routes or contact details, but their "
+                            "presence is not itself an access-control failure."
+                        ),
+                        remediation=(
+                            "Review the file contents and do not rely on robots.txt to "
+                            "protect restricted routes."
+                        ),
+                        validation_status=ValidationStatus.OBSERVED,
+                    )
+            except FATAL_SCAN_ERRORS:
+                self.check_statuses["discovery_files"] = "aborted"
+                raise
+            except Exception as e:
+                self.check_statuses["discovery_files"] = "error"
+                self.add_error(f"Discovery file check error for {path}: {e}")
+        self.check_statuses.setdefault("discovery_files", "completed")
+
+    def analyze_dns_and_mixed_content(self) -> None:
+        self.log("Analyzing DNS and page resources...")
+        try:
+            addresses = sorted(self.validate_dns_scope())
+            public_addresses = []
+            for address in addresses:
+                parsed_address = ipaddress.ip_address(address)
+                if not (
+                    parsed_address.is_private
+                    or parsed_address.is_loopback
+                    or parsed_address.is_link_local
+                ):
+                    public_addresses.append(address)
+            self.log(
+                "DNS resolved to: " + ", ".join(addresses),
+                "SCAN",
+            )
+            if public_addresses:
+                self.log(
+                    "Public IP addresses found: " + ", ".join(public_addresses),
+                    "SCAN",
+                )
+        except FATAL_SCAN_ERRORS:
+            self.check_statuses["mixed_content_and_sri"] = "aborted"
+            raise
+        except Exception as e:
+            self.add_error(f"DNS Analysis Error: {e}")
+            self.log(f"DNS Analysis Error: {e}", "WARN")
+
+        scheme = urlparse(self.url).scheme
+        try:
+            pages = self._inspected_pages()
+            html_pages = [
+                (self.report_target if len(pages) == 1 else self._page_label(raw_url), resp)
+                for raw_url, resp in pages
+                if self._is_html_response(resp)
+            ]
+            if scheme == "https" and not html_pages:
+                self.check_statuses["mixed_content_and_sri"] = "skipped (non-html)"
+                self.log(
+                    "Skipping mixed-content parsing because the response is not HTML.",
+                    "INFO",
+                )
+                return
+
+            mixed_groups: Dict[Tuple[str, str, str], Dict] = {}
+            sri_groups: Dict[Tuple[str, str, str], Dict] = {}
+            resource_checks = (
+                ("src", ("script", "img", "iframe", "source", "video", "audio", "embed")),
+                ("poster", ("video",)),
+                ("data", ("object",)),
+                ("action", ("form",)),
+                ("href", ("link",)),
+            )
+
+            for page_url, response in html_pages:
+                soup = BeautifulSoup(response.text, "html.parser")
+                if scheme == "https":
+                    for attribute, tags in resource_checks:
+                        for tag in soup.find_all(tags):
+                            if tag.name == "link":
+                                rel_values = {token.lower() for token in (tag.get("rel") or [])}
+                                if not (rel_values & ACTIVE_LINK_RELS):
+                                    continue
+                            raw_resource = tag.get(attribute)
+                            resource = raw_resource.strip() if isinstance(raw_resource, str) else ""
+                            if resource.lower().startswith("http://"):
+                                grp = mixed_groups.setdefault(
+                                    (tag.name, attribute, resource),
+                                    {
+                                        "tag": tag.name,
+                                        "attribute": attribute,
+                                        "resource_url": resource,
+                                        "urls": [],
+                                    },
+                                )
+                                grp["urls"].append(page_url)
+
+                self._collect_subresource_integrity(page_url, soup, sri_groups)
+
+            for grp in mixed_groups.values():
+                urls = grp["urls"]
+                resource = grp["resource_url"]
+                tag_name = grp["tag"]
+                attribute = grp["attribute"]
+                self.record_finding(
+                    title="HTTP resource referenced by an HTTPS page",
+                    description="The inspected HTML contains a resource URL using HTTP.",
+                    category=FindingCategory.MIXED_CONTENT,
+                    severity=Severity.LOW,
+                    confidence=Confidence.HIGH,
+                    cwe="CWE-319",
+                    affected_url=urls[0],
+                    http_method="GET",
+                    evidence=self._multi_page_evidence(
+                        {
+                            "tag": tag_name,
+                            "attribute": attribute,
+                            "resource_url": resource,
+                        },
+                        urls,
+                    ),
+                    expected_behavior=(
+                        "Resources embedded in HTTPS pages use HTTPS or an "
+                        "appropriate same-origin secure URL."
+                    ),
+                    observed_behavior=(
+                        f"The HTML {tag_name} element references {resource!r} "
+                        "over HTTP; the resource itself was not fetched."
+                    ),
+                    potential_impact=(
+                        "If loaded by a browser, the resource may be blocked or "
+                        "expose content to modification; this scan did not test "
+                        "whether it loads."
+                    ),
+                    remediation=(
+                        "Use HTTPS resource URLs and verify third-party resource "
+                        "integrity and ownership."
+                    ),
+                    validation_status=ValidationStatus.UNVALIDATED,
+                    deduplication_key=f"{tag_name}:{attribute}:{resource}",
+                    legacy_message=(
+                        f"Mixed Content: {tag_name} references insecure HTTP "
+                        f"resource {resource}."
+                    ),
+                )
+
+            self._emit_sri_groups(sri_groups)
+
+            if scheme == "https":
+                self.check_statuses["mixed_content_and_sri"] = "completed"
+            elif sri_groups:
+                self.check_statuses["mixed_content_and_sri"] = "completed (sri-only; http target)"
+            else:
+                self.check_statuses["mixed_content_and_sri"] = "skipped (http)"
+        except FATAL_SCAN_ERRORS:
+            self.check_statuses["mixed_content_and_sri"] = "aborted"
+            raise
+        except Exception as e:
+            self.check_statuses["mixed_content_and_sri"] = "error"
+            self.add_error(f"Mixed Content Analysis Error: {e}")
+
+    def _collect_subresource_integrity(
+        self,
+        page_url: str,
+        soup: BeautifulSoup,
+        sri_groups: Dict[Tuple[str, str, str], Dict],
+    ) -> None:
+        for tag_name, attr in (("script", "src"), ("link", "href")):
+            for tag in soup.find_all(tag_name):
+                if tag_name == "link":
+                    rel_values = {token.lower() for token in (tag.get("rel") or [])}
+                    if "stylesheet" not in rel_values:
+                        continue
+                raw_url = tag.get(attr)
+                resource = raw_url.strip() if isinstance(raw_url, str) else ""
+                if not resource.lower().startswith("https://"):
+                    continue
+                parsed_res = urlparse(resource)
+                if not parsed_res.hostname:
+                    continue
+                try:
+                    res_host = ScopePolicy.normalize_hostname(parsed_res.hostname)
+                except ScopeViolation:
+                    continue
+                if res_host == self.domain:
+                    continue
+                if not tag.get("integrity"):
+                    grp = sri_groups.setdefault(
+                        (tag_name, res_host, parsed_res.path),
+                        {
+                            "tag": tag_name,
+                            "resource_url": resource,
+                            "external_host": res_host,
+                            "path": parsed_res.path,
+                            "urls": [],
+                        },
+                    )
+                    grp["urls"].append(page_url)
+
+    def _emit_sri_groups(self, sri_groups: Dict[Tuple[str, str, str], Dict]) -> None:
+        for grp in sri_groups.values():
+            urls = grp["urls"]
+            tag_name = grp["tag"]
+            resource = grp["resource_url"]
+            res_host = grp["external_host"]
+            self.record_finding(
+                title="External subresource lacks Subresource Integrity",
+                description=(
+                    "An external script or stylesheet is referenced over HTTPS without an integrity attribute."
+                ),
+                category=FindingCategory.CONFIGURATION,
+                severity=Severity.INFORMATIONAL,
+                confidence=Confidence.HIGH,
+                cwe="CWE-829",
+                affected_url=urls[0],
+                http_method="GET",
+                evidence=self._multi_page_evidence(
+                    {
+                        "tag": tag_name,
+                        "resource_url": resource,
+                        "external_host": res_host,
+                    },
+                    urls,
+                ),
+                expected_behavior="Third-party static scripts/stylesheets use Subresource Integrity (SRI) hashes.",
+                observed_behavior=f"<{tag_name}> loads external resource {resource!r} without an integrity attribute.",
+                potential_impact=(
+                    "Compromise of the external origin or CDN could alter script/style behavior "
+                    "without browser hash verification."
+                ),
+                remediation="Add an SRI integrity hash and crossorigin attribute, or self-host trusted assets.",
+                validation_status=ValidationStatus.OBSERVED,
+                deduplication_key=f"sri:{tag_name}:{res_host}:{grp['path']}",
+            )
+
+    def _check_subresource_integrity(self, soup: BeautifulSoup) -> None:
+        sri_groups: Dict[Tuple[str, str, str], Dict] = {}
+        self._collect_subresource_integrity(self.report_target, soup, sri_groups)
+        self._emit_sri_groups(sri_groups)
+
+    def scan_for_secrets(self) -> None:
+        self.log("Scanning HTML/JS for Leaked Secrets...")
+        try:
+            pages = self._inspected_pages()
+            html_pages = [
+                (self.report_target if len(pages) == 1 else self._page_label(raw_url), resp)
+                for raw_url, resp in pages
+                if self._is_html_response(resp)
+            ]
+            if not html_pages:
+                self.check_statuses["secret_scan"] = "skipped (non-html)"
+                self.log(
+                    "Skipping secret-pattern checks because the response is not HTML.",
+                    "INFO",
+                )
+                return
+
+            matched_groups: Dict[str, Dict] = {}
+            for page_url, response in html_pages:
+                soup = BeautifulSoup(response.text, "html.parser")
+                comments = [
+                    str(node)
+                    for node in soup.find_all(string=lambda text: isinstance(text, Comment))
+                    if str(node).strip()
+                ]
+                scripts = [script.get_text() for script in soup.find_all("script") if script.get_text()]
+                for tag in soup.find_all(["script", "style"]):
+                    tag.decompose()
+                visible_text = soup.get_text(separator=" ")
+
+                regions = (
+                    ("visible text", visible_text),
+                    ("inline script", "\n".join(scripts)),
+                    ("html comment", "\n".join(comments)),
+                )
+
+                for pattern_name, pattern in SECRET_PATTERNS:
+                    matched_region = None
+                    matched_label = None
+                    for region_name, region_text in regions:
+                        if not region_text:
+                            continue
+                        match = next(
+                            (
+                                candidate
+                                for candidate in pattern.finditer(region_text)
+                                if not self._is_placeholder_secret(candidate.group("value"))
+                            ),
+                            None,
+                        )
+                        if match is not None:
+                            matched_region = region_name
+                            matched_label = (match.groupdict().get("label") or "").strip() or pattern_name
+                            break
+                    if matched_region is not None:
+                        grp = matched_groups.setdefault(
+                            pattern_name,
+                            {
+                                "matched_label": str(matched_label),
+                                "source_region": matched_region,
+                                "urls": [],
+                            },
+                        )
+                        grp["urls"].append(page_url)
+
+            for pattern_name, grp in matched_groups.items():
+                urls = grp["urls"]
+                matched_label = grp["matched_label"]
+                matched_region = grp["source_region"]
+                self.record_finding(
+                    title="Credential-like pattern found in page source",
+                    description=(
+                        "Visible page text or an inline script matched a limited "
+                        "credential-pattern heuristic."
+                    ),
+                    category=FindingCategory.SECRET,
+                    severity=Severity.INFORMATIONAL,
+                    confidence=Confidence.LOW,
+                    affected_url=urls[0],
+                    http_method="GET",
+                    evidence=self._multi_page_evidence(
+                        {
+                            "pattern": pattern_name,
+                            "matched_label": matched_label,
+                            "source_region": matched_region,
+                            "matched_value": "not stored",
+                        },
+                        urls,
+                    ),
+                    expected_behavior=(
+                        "No live credentials or secrets are embedded in public page content."
+                    ),
+                    observed_behavior=(
+                        f"Page content ({matched_region}) matched the {pattern_name} pattern; "
+                        "the candidate value was not recorded or used."
+                    ),
+                    potential_impact=(
+                        "If the candidate is a live credential, it may permit unauthorized "
+                        "access; manual validation is required."
+                    ),
+                    remediation=(
+                        "Verify through the approved secret-management process and rotate "
+                        "only if confirmed; do not test the candidate credential."
+                    ),
+                    validation_status=ValidationStatus.NEEDS_REVIEW,
+                    deduplication_key=pattern_name,
+                    legacy_message=f"Potential Secret Leak: {matched_label}",
+                )
+            self.check_statuses["secret_scan"] = "completed"
+        except FATAL_SCAN_ERRORS:
+            self.check_statuses["secret_scan"] = "aborted"
+            raise
+        except Exception as e:
+            self.check_statuses["secret_scan"] = "error"
+            self.add_error(f"Secret Scan Error: {e}")
+            self.log(f"Secret Scan Error: {e}", "WARN")
+
+    def _collect_error_signatures_for_response(
+        self,
+        page_url: str,
+        response,
+        error_groups: Dict[str, Dict],
+    ) -> None:
+        if not getattr(response, "_content_consumed", False) and not getattr(response, "_content", None):
+            self.check_statuses.setdefault("error_disclosure", "skipped (empty)")
+            return
+        body = response.text or ""
+        if not body:
+            self.check_statuses.setdefault("error_disclosure", "skipped (empty)")
+            return
+        self.check_statuses["error_disclosure"] = "completed"
+        method = getattr(getattr(response, "request", None), "method", "GET") or "GET"
+        content_type = (response.headers.get("Content-Type") or "").strip() or "unknown"
+        for signature_name, pattern in ERROR_DISCLOSURE_PATTERNS:
+            if pattern.search(body):
+                grp = error_groups.setdefault(
+                    signature_name,
+                    {
+                        "status_code": str(response.status_code),
+                        "content_type": content_type,
+                        "method": method,
+                        "urls": [],
+                    },
+                )
+                grp["urls"].append(page_url)
+
+    def _inspect_error_disclosure(self, response) -> None:
+        error_groups: Dict[str, Dict] = {}
+        self._collect_error_signatures_for_response(self.report_target, response, error_groups)
+        self._emit_error_disclosure_groups(error_groups)
+
+    def analyze_error_disclosure(self) -> None:
+        self.log("Checking for verbose error or debug traces...")
+        try:
+            pages = self._inspected_pages()
+            error_groups: Dict[str, Dict] = {}
+            for raw_url, response in pages:
+                page_url = self.report_target if len(pages) == 1 else self._page_label(raw_url)
+                self._collect_error_signatures_for_response(page_url, response, error_groups)
+            self._emit_error_disclosure_groups(error_groups)
+        except FATAL_SCAN_ERRORS:
+            self.check_statuses["error_disclosure"] = "aborted"
+            raise
+        except Exception as e:
+            self.check_statuses["error_disclosure"] = "error"
+            self.add_error(f"Error Disclosure Analysis Error: {e}")
+
+    @staticmethod
+    def _is_html_response(response) -> bool:
+        content_type = response.headers.get("Content-Type", "")
+        media_type = content_type.split(";", 1)[0].strip().lower()
+        return media_type in ("text/html", "application/xhtml+xml")
+
+    @staticmethod
+    def _is_placeholder_secret(value: str) -> bool:
+        stripped = (value or "").strip()
+        if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", stripped, re.IGNORECASE):
+            return True
+        normalized = re.sub(r"[^a-z0-9]", "", stripped.lower())
+        placeholder_values = {
+            "boolean",
+            "change",
+            "changeme",
+            "confirm",
+            "current",
+            "default",
+            "dummy",
+            "empty",
+            "enter",
+            "example",
+            "false",
+            "forgot",
+            "hidden",
+            "invalid",
+            "missing",
+            "none",
+            "null",
+            "number",
+            "optional",
+            "passwd",
+            "password",
+            "placeholder",
+            "redacted",
+            "required",
+            "reset",
+            "sample",
+            "secret",
+            "string",
+            "test",
+            "token",
+            "true",
+            "unavailable",
+            "undefined",
+            "unknown",
+            "yourapikeyhere",
+            "yourpasswordhere",
+            "yourtokenhere",
+        }
+        placeholder_prefixes = (
+            "changeme",
+            "dummy",
+            "example",
+            "placeholder",
+            "redacted",
+            "replace",
+            "sample",
+            "test",
+            "your",
+        )
+        return (
+            not normalized
+            or normalized in placeholder_values
+            or normalized.startswith(placeholder_prefixes)
+            or len(set(normalized)) <= 2
+        )
+
+    def run_sqlmap(self) -> None:
+        self.log("Running SQL Injection Test (sqlmap)...")
+        if not self.active:
+            self.check_statuses["sqlmap"] = "disabled"
+            self.log(
+                "Active SQL injection testing is disabled; use --active for an authorized assessment.",
+                "INFO",
+            )
+            return
+        if self.check_tool_available("sqlmap"):
+            if not self._target_is_ip_literal():
+                self.check_statuses["sqlmap"] = "skipped (dns-target)"
+                message = (
+                    "sqlmap was skipped because DNS-name targets cannot be pinned "
+                    "for the external process; use an IP-literal target to keep it "
+                    "within the validated address scope."
+                )
+                self.add_error(message)
+                self.log(message, "WARN")
+                return
+            try:
+                with tempfile.TemporaryDirectory(
+                    prefix="pentestee-sqlmap-"
+                ) as output_dir:
+                    cmd = [
+                        "sqlmap",
+                        "-u",
+                        self.url,
+                        "--batch",
+                        "--level=1",
+                        "--risk=1",
+                        "--ignore-redirects",
+                        f"--output-dir={output_dir}",
+                    ]
+                    self.validate_dns_scope()
+                    self.log("Executing sqlmap (this may take a while)...")
+                    result = run_bounded_process(
+                        cmd,
+                        timeout=min(300.0, self._remaining_time()),
+                        max_output_bytes=MAX_SUBPROCESS_OUTPUT_BYTES,
+                        workspace_path=output_dir,
+                        max_workspace_bytes=MAX_SQLMAP_WORKSPACE_BYTES,
+                    )
+                    output = result.output
+                    if result.returncode != 0:
+                        self.check_statuses["sqlmap"] = "error"
+                        self.add_error(
+                            f"sqlmap exited with status {result.returncode}; "
+                            "temporary tool output was discarded."
+                        )
+                    elif (
+                        "is vulnerable" in output.lower()
+                        or "sqlmap identified the following" in output.lower()
+                    ):
+                        self.check_statuses["sqlmap"] = "completed"
+                        self.record_finding(
+                            title="SQLMap reported a possible SQL injection",
+                            description=(
+                                "SQLMap output contained a marker associated with an injection "
+                                "result; the scanner did not independently verify it."
+                            ),
+                            category=FindingCategory.INJECTION,
+                            severity=Severity.MEDIUM,
+                            confidence=Confidence.LOW,
+                            cwe="CWE-89",
+                            affected_url=self.report_target,
+                            evidence={
+                                "tool": "SQLMap",
+                                "return_code": str(result.returncode),
+                                "matched_output_marker": "possible injection indicator",
+                                "tool_output_saved": "no; temporary output is removed",
+                            },
+                            expected_behavior="Untrusted input is handled with parameterized queries.",
+                            observed_behavior=(
+                                "SQLMap emitted a possible-injection marker; no exploitability "
+                                "or data access was verified."
+                            ),
+                            potential_impact=(
+                                "If confirmed, SQL injection may expose or alter application data; "
+                                "this automated indicator requires review."
+                            ),
+                            remediation=(
+                                "Review the affected input handling and use parameterized queries; "
+                                "validate only in an authorized test environment."
+                            ),
+                            validation_status=ValidationStatus.TOOL_REPORTED,
+                            legacy_message=(
+                                "SQL Injection: sqlmap identified a possible vulnerability."
+                            ),
+                        )
+                    else:
+                        self.check_statuses["sqlmap"] = "completed"
+                        self.log(
+                            "sqlmap completed; no definitive vulnerability was identified.",
+                            "SCAN",
+                        )
+            except FATAL_SCAN_ERRORS:
+                self.check_statuses["sqlmap"] = "aborted"
+                raise
+            except subprocess.TimeoutExpired as e:
+                self.check_statuses["sqlmap"] = "error"
+                self.add_error(f"sqlmap exceeded its execution timeout: {e}")
+            except OutputLimitExceeded as e:
+                self.check_statuses["sqlmap"] = "error"
+                self.add_error(f"sqlmap stopped because output exceeded its limit: {e}")
+            except WorkspaceLimitExceeded as e:
+                self.check_statuses["sqlmap"] = "error"
+                self.add_error(f"sqlmap stopped because its temporary workspace exceeded its limit: {e}")
+            except (FileNotFoundError, OSError, ValueError, RuntimeError) as e:
+                self.check_statuses["sqlmap"] = "error"
+                self.add_error(f"sqlmap execution error: {e}")
+        else:
+            self.check_statuses["sqlmap"] = "skipped (not-installed)"
+            self.log("sqlmap not found; no SQL injection payload was sent.", "WARN")
+
+    def run_directory_bruteforce(self) -> None:
+        self.log("Running Directory/Path Bruteforce...")
+        if not self.active:
+            self.check_statuses["directory_paths"] = "disabled"
+            self.log(
+                "Active path discovery is disabled; use --active for an authorized assessment.",
+                "INFO",
+            )
+            return
+        if self.check_tool_available("dirb"):
+            message = (
+                "Dirb was not launched because its redirect traffic cannot be "
+                "constrained to the approved origin; using the built-in path list."
+            )
+            self.add_error(message)
+            self.log(message, "WARN")
+        else:
+            self.log("Dirb not found. Using Python-based common path check.", "WARN")
+
+        had_error = False
+        common_paths = [
+            "/admin", "/login", "/.env", "/config.php",
+            "/backup", "/db.sql", "/wp-login.php", "/api", "/debug",
+        ]
+        for path in common_paths:
+            try:
+                response = self.request("GET", urljoin(self.url, path), timeout=5)
+                if response.status_code in (200, 301, 302):
+                    body_lower = (response.text or "").lstrip()[:256].lower()
+                    is_html = body_lower.startswith(("<!doctype html", "<html"))
+                    evidence = {
+                        "path": path,
+                        "status_code": str(response.status_code),
+                        "source": "built-in path check",
+                    }
+                    if path in ("/.env", "/config.php", "/db.sql", "/backup") and is_html:
+                        evidence["possible_soft_404"] = "true"
+                    self.record_finding(
+                        title="Directory discovery path responded",
+                        description=(
+                            "The built-in path check received a successful or redirect response."
+                        ),
+                        category=FindingCategory.DIRECTORY,
+                        severity=Severity.INFORMATIONAL,
+                        confidence=Confidence.HIGH,
+                        affected_url=urljoin(self.report_target, path),
+                        http_method="GET",
+                        evidence=evidence,
+                        expected_behavior=(
+                            "Only intentionally public paths are exposed; status alone "
+                            "does not determine sensitivity."
+                        ),
+                        observed_behavior=(
+                            f"GET {path} returned HTTP {response.status_code}."
+                        ),
+                        potential_impact=(
+                            "A responding path may be expected or sensitive; the content "
+                            "and access-control behavior were not assessed."
+                        ),
+                        remediation=(
+                            "Review the path and its authorization requirements manually."
+                        ),
+                        validation_status=ValidationStatus.UNVALIDATED,
+                        deduplication_key=path,
+                        legacy_message=(
+                            f"Potential Exposed Path: {path} "
+                            f"(Status: {response.status_code})"
+                        ),
+                    )
+            except FATAL_SCAN_ERRORS:
+                self.check_statuses["directory_paths"] = "aborted"
+                raise
+            except Exception as error:
+                had_error = True
+                self.add_error(f"Directory check error for {path}: {error}")
+        self.check_statuses["directory_paths"] = "error" if had_error else "completed"
+
+    def crawl_target(self) -> None:
+        self.log("Running Bounded Same-Origin Crawl...")
+        if not self.enable_crawl:
+            self._crawl_result = None
+            self.check_statuses["crawl"] = "disabled"
+            self.log("Same-origin crawling is disabled (--no-crawl).", "INFO")
+            return
+        try:
+            initial_response = self._get_landing_response()
+            reserved = self._reserved_downstream_requests("crawl")
+            result = run_bounded_crawl(
+                start_url=self.url,
+                initial_response=initial_response,
+                scope_policy=self.scope_policy,
+                request_fn=self.request,
+                remaining_budget_fn=self._remaining_request_budget,
+                budget_exception_cls=ScanBudgetExceeded,
+                fatal_exceptions=FATAL_SCAN_ERRORS,
+                seed_urls=self._sitemap_seed_urls,
+                max_depth=self.crawl_max_depth,
+                max_pages=self.crawl_max_pages,
+                max_resources=self.crawl_max_resources,
+                reserved_requests=reserved,
+                on_error=lambda msg: self.add_error(msg),
+            )
+            self._crawl_result = result
+            self.log(
+                f"Crawl summary: {len(result.pages_inspected)} page(s) inspected, "
+                f"{len(result.pages_discovered)} discovered, {len(result.forms)} form(s), "
+                f"{len(result.same_origin_scripts)} same-origin script(s).",
+                "SCAN",
+            )
+            if result.truncated_reasons:
+                reasons = "; ".join(result.truncated_reasons)
+                self.check_statuses["crawl"] = "completed (truncated)"
+                self.log(f"Crawl stopped at configured limits: {reasons}", "INFO")
+                self.record_finding(
+                    title="Same-origin crawl reached configured bounds",
+                    description="The crawler halted before visiting every discovered route due to safety bounds.",
+                    category=FindingCategory.DISCOVERY,
+                    severity=Severity.INFORMATIONAL,
+                    confidence=Confidence.HIGH,
+                    affected_url=self.report_target,
+                    http_method="GET",
+                    evidence={
+                        "pages_discovered": str(len(result.pages_discovered)),
+                        "pages_inspected": str(len(result.pages_inspected)),
+                        "truncation_reasons": reasons,
+                    },
+                    expected_behavior="Crawl coverage is bounded deliberately to avoid excessive target load.",
+                    observed_behavior=f"Crawler stopped due to: {reasons}.",
+                    potential_impact="Undiscovered deeper routes were not assessed in this scan.",
+                    remediation="Increase --max-depth, --max-pages, or --max-requests only if wider authorized coverage is needed.",
+                    validation_status=ValidationStatus.OBSERVED,
+                    deduplication_key="crawl_truncated",
+                )
+            else:
+                self.check_statuses["crawl"] = "completed"
+        except FATAL_SCAN_ERRORS:
+            self.check_statuses["crawl"] = "aborted"
+            raise
+        except Exception as e:
+            self.check_statuses["crawl"] = "error"
+            self.add_error(f"Crawl Error: {e}")
+            self.log(f"Crawl Error: {e}", "WARN")
+
+    def analyze_forms(self) -> None:
+        self.log("Inspecting HTML Forms Passively (no form submission)...")
+        try:
+            if self._crawl_result is not None and self._crawl_result.pages_inspected:
+                forms = list(self._crawl_result.forms)
+            else:
+                from crawler import _extract_forms
+
+                landing = self._get_landing_response()
+                if not self._is_html_response(landing):
+                    self.check_statuses["forms"] = "skipped (non-html)"
+                    return
+                forms = _extract_forms(
+                    self.report_target,
+                    BeautifulSoup(landing.text or "", "html.parser"),
+                    self.scope_policy,
+                )
+
+            if not forms:
+                self.check_statuses["forms"] = "completed (none found)"
+                return
+
+            self.check_statuses["forms"] = "completed"
+            sample_summaries = [
+                f"{form.method} {self._page_label(form.action_url)} fields={','.join(form.input_names[:8]) or 'none'}"
+                for form in forms[:10]
+            ]
+            form_pages = [self._page_label(form.page_url) for form in forms]
+            self.record_finding(
+                title="HTML forms discovered (passively inventoried)",
+                description="One or more HTML forms were discovered and cataloged without submitting any inputs.",
+                category=FindingCategory.DISCOVERY,
+                severity=Severity.INFORMATIONAL,
+                confidence=Confidence.HIGH,
+                affected_url=form_pages[0],
+                http_method="GET",
+                evidence=self._multi_page_evidence(
+                    {
+                        "forms_count": str(len(forms)),
+                        "sample_forms": " | ".join(sample_summaries),
+                    },
+                    form_pages,
+                ),
+                expected_behavior="Forms and input surfaces are reviewed as part of authorized application assessment.",
+                observed_behavior=f"Discovered {len(forms)} form(s) statically; no form submissions were made.",
+                potential_impact="Discovered forms define interactive entry points requiring authorization and input-validation review.",
+                remediation="Verify server-side validation, CSRF protection, and transport encryption for sensitive forms.",
+                validation_status=ValidationStatus.OBSERVED,
+                deduplication_key="discovered_forms_summary",
+            )
+
+            cleartext_pw_pages: List[str] = []
+            get_pw_pages: List[str] = []
+            uncached_pw_pages: List[str] = []
+            cross_origin_actions: List[str] = []
+            page_resp_map = {
+                self._page_label(raw_url): resp
+                for raw_url, resp in self._inspected_pages()
+            }
+            for form in forms:
+                page_lbl = self._page_label(form.page_url)
+                action_lbl = self._page_label(form.action_url)
+                if form.has_password_input and (
+                    form.page_url.lower().startswith("http://")
+                    or form.action_url.lower().startswith("http://")
+                ):
+                    cleartext_pw_pages.append(page_lbl)
+                if form.has_password_input and form.method == "GET":
+                    get_pw_pages.append(page_lbl)
+                if form.has_password_input:
+                    resp_for_page = page_resp_map.get(page_lbl)
+                    if resp_for_page is not None:
+                        cc_header = (resp_for_page.headers.get("Cache-Control") or "").lower()
+                        cc_tokens = {tok.strip() for tok in cc_header.split(",") if tok.strip()}
+                        if "no-store" not in cc_tokens:
+                            uncached_pw_pages.append(page_lbl)
+                try:
+                    self.scope_policy.validate_url(form.action_url)
+                except ScopeViolation:
+                    cross_origin_actions.append(action_lbl)
+
+            if cleartext_pw_pages:
+                self.record_finding(
+                    title="Form with password input transmitted or hosted over cleartext HTTP",
+                    description="An HTML form containing a password field appears on or targets an HTTP URL.",
+                    category=FindingCategory.CONFIGURATION,
+                    severity=Severity.MEDIUM,
+                    confidence=Confidence.HIGH,
+                    cwe="CWE-319",
+                    affected_url=cleartext_pw_pages[0],
+                    http_method="GET",
+                    evidence=self._multi_page_evidence({"input_type": "password"}, cleartext_pw_pages),
+                    expected_behavior="Authentication and password forms are served and submitted strictly over HTTPS.",
+                    observed_behavior="A form containing <input type='password'> uses cleartext HTTP page or action URL.",
+                    potential_impact="Credentials entered into cleartext HTTP forms may be exposed in transit.",
+                    remediation="Serve all authentication pages and form targets exclusively over HTTPS.",
+                    validation_status=ValidationStatus.OBSERVED,
+                    deduplication_key="form_cleartext_password",
+                )
+
+            if get_pw_pages:
+                self.record_finding(
+                    title="Password form uses HTTP GET method",
+                    description="An HTML form with a password field declares method='GET'.",
+                    category=FindingCategory.CONFIGURATION,
+                    severity=Severity.MEDIUM,
+                    confidence=Confidence.HIGH,
+                    cwe="CWE-598",
+                    affected_url=get_pw_pages[0],
+                    http_method="GET",
+                    evidence=self._multi_page_evidence({"form_method": "GET"}, get_pw_pages),
+                    expected_behavior="Credential forms submit data using POST over HTTPS, never GET query parameters.",
+                    observed_behavior="HTML form containing a password input specifies method='GET'.",
+                    potential_impact="Submitting credentials via GET places secrets in browser history, Referer headers, and server logs.",
+                    remediation="Change the form method to POST over HTTPS (no submission was attempted by this scan).",
+                    validation_status=ValidationStatus.OBSERVED,
+                    deduplication_key="form_get_password",
+                )
+
+            if uncached_pw_pages:
+                self.record_finding(
+                    title="Page containing password form omits Cache-Control: no-store",
+                    description="A page rendering a password input did not return Cache-Control: no-store.",
+                    category=FindingCategory.CONFIGURATION,
+                    severity=Severity.LOW,
+                    confidence=Confidence.HIGH,
+                    cwe="CWE-525",
+                    affected_url=uncached_pw_pages[0],
+                    http_method="GET",
+                    evidence=self._multi_page_evidence({"cache_control_no_store": "absent"}, uncached_pw_pages),
+                    expected_behavior="Sensitive authentication or password pages set Cache-Control: no-store.",
+                    observed_behavior="HTTP response containing a password form lacked a 'no-store' Cache-Control directive.",
+                    potential_impact="Shared proxies or local browser caches may retain HTML markup of authentication pages.",
+                    remediation="Add 'Cache-Control: no-store' on authentication and password-entry responses.",
+                    validation_status=ValidationStatus.OBSERVED,
+                    deduplication_key="form_missing_no_store",
+                )
+
+            if cross_origin_actions:
+                unique_ext = list(dict.fromkeys(cross_origin_actions))
+                self.record_finding(
+                    title="Form action points outside the approved origin",
+                    description="An HTML form targets a URL outside the target origin.",
+                    category=FindingCategory.DISCOVERY,
+                    severity=Severity.INFORMATIONAL,
+                    confidence=Confidence.HIGH,
+                    affected_url=form_pages[0],
+                    http_method="GET",
+                    evidence={"external_actions": ", ".join(unique_ext[:10])},
+                    expected_behavior="Form submission targets belong to intended first-party or approved third-party destinations.",
+                    observed_behavior=f"Found external form action URL(s): {', '.join(unique_ext[:5])}.",
+                    potential_impact="External form actions may reflect SSO/CDN integrations or misconfigured links.",
+                    remediation="Confirm the external form destination is expected and trusted.",
+                    validation_status=ValidationStatus.NEEDS_REVIEW,
+                    deduplication_key="form_external_action",
+                )
+        except FATAL_SCAN_ERRORS:
+            self.check_statuses["forms"] = "aborted"
+            raise
+        except Exception as e:
+            self.check_statuses["forms"] = "error"
+            self.add_error(f"Form Inspection Error: {e}")
+
+    def analyze_javascript(self) -> None:
+        self.log("Analyzing Same-Origin JavaScript and Source Maps Statically...")
+        if not self.enable_js_analysis:
+            self._js_result = None
+            self.check_statuses["javascript"] = "disabled"
+            self.log("JavaScript static analysis is disabled (--no-js-analysis).", "INFO")
+            return
+        try:
+            pages = self._inspected_pages()
+            scripts = list(self._crawl_result.same_origin_scripts) if self._crawl_result else []
+            if not scripts:
+                for raw_url, resp in pages:
+                    if not self._is_html_response(resp):
+                        continue
+                    soup = BeautifulSoup(resp.text or "", "html.parser")
+                    for tag in soup.find_all("script"):
+                        src = tag.get("src")
+                        if isinstance(src, str) and src.strip():
+                            norm_script, ext = normalize_crawl_url(raw_url, src, self.scope_policy)
+                            if not ext and norm_script and norm_script not in scripts:
+                                scripts.append(norm_script)
+
+            result = run_js_analysis(
+                pages_inspected=pages,
+                same_origin_scripts=scripts,
+                scope_policy=self.scope_policy,
+                request_fn=self.request,
+                remaining_budget_fn=self._remaining_request_budget,
+                budget_exception_cls=ScanBudgetExceeded,
+                fatal_exceptions=FATAL_SCAN_ERRORS,
+                is_placeholder_fn=self._is_placeholder_secret,
+                max_js_files=self.max_js_files,
+                max_source_maps=DEFAULT_MAX_SOURCE_MAPS,
+                reserved_requests=self._reserved_downstream_requests("javascript"),
+                on_error=lambda msg: self.add_error(msg),
+            )
+            self._js_result = result
+            self.check_statuses["javascript"] = (
+                "completed (truncated)" if result.truncated_reasons else "completed"
+            )
+
+            for sm in result.source_maps_analyzed:
+                safe_js = self._page_label(sm.source_js_url)
+                safe_map = self._page_label(sm.map_url)
+                self.record_finding(
+                    title="JavaScript source map accessible",
+                    description="A source map file or inline source map payload was discovered for client-side JavaScript.",
+                    category=FindingCategory.DISCOVERY,
+                    severity=Severity.INFORMATIONAL,
+                    confidence=Confidence.HIGH,
+                    cwe="CWE-540",
+                    affected_url=safe_js,
+                    http_method="GET",
+                    evidence={
+                        "map_url": safe_map,
+                        "sources_count": str(sm.sources_count),
+                        "sample_sources": ", ".join(sm.sample_sources[:8]) or "none",
+                        "has_sources_content": str(sm.has_sources_content).lower(),
+                    },
+                    expected_behavior="Production builds omit source maps unless intentionally published for authorized debugging.",
+                    observed_behavior=(
+                        f"Source map ({safe_map}) lists {sm.sources_count} original source file(s); "
+                        f"embedded source code present={sm.has_sources_content}."
+                    ),
+                    potential_impact="Public source maps reveal original module names, routing structure, and unminified logic.",
+                    remediation="Restrict source map access to internal build artifact stores in production.",
+                    validation_status=ValidationStatus.OBSERVED,
+                    deduplication_key=f"sourcemap:{safe_map}",
+                )
+
+            if result.api_routes_found:
+                self.record_finding(
+                    title="API routes extracted statically from client-side JavaScript",
+                    description="Static regex inspection of JavaScript identified potential backend route strings.",
+                    category=FindingCategory.DISCOVERY,
+                    severity=Severity.INFORMATIONAL,
+                    confidence=Confidence.MEDIUM,
+                    affected_url=self.report_target,
+                    http_method="GET",
+                    evidence={
+                        "routes_count": str(len(result.api_routes_found)),
+                        "sample_routes": ", ".join(self._page_label(r) for r in result.api_routes_found[:20]),
+                        "invoked": "false",
+                    },
+                    expected_behavior="Client bundles reference only intended public API paths.",
+                    observed_behavior=(
+                        f"Extracted {len(result.api_routes_found)} candidate API route pattern(s) statically; "
+                        "none of these routes were invoked."
+                    ),
+                    potential_impact="Client-side route discovery helps scope manual authorization testing.",
+                    remediation="Verify server-side authentication and authorization on all backend API endpoints.",
+                    validation_status=ValidationStatus.OBSERVED,
+                    deduplication_key="js_static_routes",
+                )
+
+            if result.internal_endpoints:
+                self.record_finding(
+                    title="Internal or non-public endpoint URLs referenced in JavaScript",
+                    description="Client-side JavaScript contains URLs targeting internal, loopback, or private-network hosts.",
+                    category=FindingCategory.INFORMATION_DISCLOSURE,
+                    severity=Severity.LOW,
+                    confidence=Confidence.MEDIUM,
+                    cwe="CWE-200",
+                    affected_url=self._page_label(result.internal_endpoints[0][0]),
+                    http_method="GET",
+                    evidence={
+                        "count": str(len(result.internal_endpoints)),
+                        "samples": ", ".join(
+                            f"{self._page_label(src)} -> {self._page_label(ep)}"
+                            for src, ep in result.internal_endpoints[:10]
+                        ),
+                    },
+                    expected_behavior="Production client assets omit internal development or staging hostnames.",
+                    observed_behavior=f"Found {len(result.internal_endpoints)} internal/private endpoint string(s) statically.",
+                    potential_impact="Internal hostnames or ports reveal architecture details useful for reconnaissance.",
+                    remediation="Remove development/staging URLs via environment-specific build configuration.",
+                    validation_status=ValidationStatus.NEEDS_REVIEW,
+                    deduplication_key="js_internal_endpoints",
+                )
+
+            if result.debug_references:
+                self.record_finding(
+                    title="Development or debug configuration references in JavaScript",
+                    description="Client-side code contains development flags or process.env style configuration references.",
+                    category=FindingCategory.DISCOVERY,
+                    severity=Severity.INFORMATIONAL,
+                    confidence=Confidence.LOW,
+                    affected_url=self._page_label(result.debug_references[0][0]),
+                    http_method="GET",
+                    evidence={
+                        "count": str(len(result.debug_references)),
+                        "samples": ", ".join(
+                            f"{self._page_label(src)}: {marker}"
+                            for src, marker in result.debug_references[:10]
+                        ),
+                    },
+                    expected_behavior="Production client builds strip development-only toggles cleanly.",
+                    observed_behavior=f"Static JavaScript scan noted {len(result.debug_references)} debug/env marker(s).",
+                    potential_impact="Debug flags may simply reflect bundler artifacts or left-in development settings.",
+                    remediation="Ensure production builds run with production optimizations enabled.",
+                    validation_status=ValidationStatus.NEEDS_REVIEW,
+                    deduplication_key="js_debug_references",
+                )
+
+            for match in result.secret_matches:
+                is_high_signal = match.signal_tier == "high_signal"
+                safe_src = self._page_label(match.source_url)
+                if match.source_kind == "inline_script" and not is_high_signal:
+                    continue
+                self.record_finding(
+                    title=(
+                        "Potentially exposed high-signal secret pattern in JavaScript"
+                        if is_high_signal
+                        else "Suspicious credential-like string in JavaScript"
+                    ),
+                    description=(
+                        "Static inspection of client-side JavaScript matched a "
+                        + (
+                            "vendor/key token prefix."
+                            if is_high_signal
+                            else "generic credential assignment heuristic."
+                        )
+                    ),
+                    category=FindingCategory.SECRET,
+                    severity=Severity.LOW if is_high_signal else Severity.INFORMATIONAL,
+                    confidence=Confidence.MEDIUM if is_high_signal else Confidence.LOW,
+                    cwe="CWE-798" if is_high_signal else None,
+                    affected_url=safe_src,
+                    http_method="GET",
+                    evidence={
+                        "pattern": match.pattern_name,
+                        "signal_tier": match.signal_tier,
+                        "matched_label": match.matched_label,
+                        "source_kind": match.source_kind,
+                        "matched_value": f"not stored (len={match.value_length})",
+                    },
+                    expected_behavior="Private credentials and secret keys are never embedded in client-side code.",
+                    observed_behavior=(
+                        f"{match.source_kind} at {safe_src} matched {match.pattern_name} "
+                        f"({match.signal_tier}); candidate value was redacted and NOT tested or stored."
+                    ),
+                    potential_impact=(
+                        "If valid and privileged, an exposed key may permit unauthorized access; "
+                        "public client keys (for example, publishable keys) may be intentional."
+                    ),
+                    remediation="Review the referenced file in source control and rotate if it is a confidential credential.",
+                    validation_status=ValidationStatus.NEEDS_REVIEW,
+                    deduplication_key=f"js_secret:{match.pattern_name}:{safe_src}",
+                )
+        except FATAL_SCAN_ERRORS:
+            self.check_statuses["javascript"] = "aborted"
+            raise
+        except Exception as e:
+            self.check_statuses["javascript"] = "error"
+            self.add_error(f"JavaScript Analysis Error: {e}")
+            self.log(f"JavaScript Analysis Error: {e}", "WARN")
+
+    def discover_apis(self) -> None:
+        self.log("Discovering API Specifications (Static Parse Only)...")
+        if not self.enable_api_discovery:
+            self._api_result = None
+            self.check_statuses["api_discovery"] = "disabled"
+            self.log("API specification discovery is disabled (--no-api-discovery).", "INFO")
+            return
+        try:
+            extra_hints: List[str] = []
+            if self._crawl_result:
+                extra_hints.extend(self._crawl_result.api_hints)
+            if self._js_result:
+                extra_hints.extend(self._js_result.api_doc_hints)
+
+            result = run_api_discovery(
+                base_url=self.url,
+                scope_policy=self.scope_policy,
+                request_fn=self.request,
+                remaining_budget_fn=self._remaining_request_budget,
+                budget_exception_cls=ScanBudgetExceeded,
+                fatal_exceptions=FATAL_SCAN_ERRORS,
+                extra_hints=extra_hints,
+                max_specs=self.max_api_specs,
+                reserved_requests=self._reserved_downstream_requests("api_discovery"),
+                on_error=lambda msg: self.add_error(msg),
+            )
+            self._api_result = result
+            self.check_statuses["api_discovery"] = (
+                "completed (truncated)" if result.truncated_reasons else "completed"
+            )
+
+            for spec in result.specs_discovered:
+                safe_spec_url = self._page_label(spec.spec_url)
+                sample_routes = ", ".join(
+                    f"{','.join(ep.methods)} {ep.path}" for ep in spec.endpoints[:15]
+                )
+                self.record_finding(
+                    title="OpenAPI/Swagger specification discovered (static routes cataloged)",
+                    description="An OpenAPI or Swagger document was fetched and parsed safely without calling any endpoints.",
+                    category=FindingCategory.DISCOVERY,
+                    severity=Severity.INFORMATIONAL,
+                    confidence=Confidence.HIGH,
+                    affected_url=safe_spec_url,
+                    http_method="GET",
+                    evidence={
+                        "spec_format": spec.spec_format,
+                        "spec_version": spec.spec_version,
+                        "api_title": spec.title,
+                        "endpoint_count": str(spec.endpoint_count),
+                        "sample_routes": sample_routes or "none",
+                        "endpoints_invoked": "false",
+                    },
+                    expected_behavior="API documentation is published intentionally and aligned with access controls.",
+                    observed_behavior=(
+                        f"Parsed {spec.spec_format} specification ({spec.endpoint_count} route(s)) at {safe_spec_url}; "
+                        "discovered routes were NOT invoked."
+                    ),
+                    potential_impact="Public API specifications document routes, parameters, and authentication metadata.",
+                    remediation="Confirm whether API documentation should be publicly exposed and verify route authorization.",
+                    validation_status=ValidationStatus.OBSERVED,
+                    deduplication_key=f"api_spec:{safe_spec_url}",
+                )
+
+                if spec.unauthenticated_endpoints:
+                    self.record_finding(
+                        title="API specification declares routes without declared authentication",
+                        description="One or more documented operations omit security requirements in the specification.",
+                        category=FindingCategory.DISCOVERY,
+                        severity=Severity.LOW,
+                        confidence=Confidence.MEDIUM,
+                        cwe="CWE-306",
+                        affected_url=safe_spec_url,
+                        http_method="GET",
+                        evidence={
+                            "count": str(len(spec.unauthenticated_endpoints)),
+                            "sample_routes": ", ".join(spec.unauthenticated_endpoints[:12]),
+                            "runtime_tested": "false",
+                        },
+                        expected_behavior="Protected API operations declare appropriate security schemes in the specification.",
+                        observed_behavior=(
+                            f"{len(spec.unauthenticated_endpoints)} operation(s) in {safe_spec_url} omit security definitions; "
+                            "runtime enforcement was not tested."
+                        ),
+                        potential_impact="If not enforced out-of-band by gateway/middleware, unauthenticated callers might access routes.",
+                        remediation="Review authentication enforcement and add accurate security schemas to OpenAPI definitions.",
+                        validation_status=ValidationStatus.NEEDS_REVIEW,
+                        deduplication_key=f"api_unauth:{safe_spec_url}",
+                    )
+
+                if spec.sensitive_endpoints:
+                    self.record_finding(
+                        title="API specification lists potentially sensitive route names",
+                        description="Static parsing found documented paths referencing administrative, debug, auth, or export functions.",
+                        category=FindingCategory.DISCOVERY,
+                        severity=Severity.INFORMATIONAL,
+                        confidence=Confidence.HIGH,
+                        affected_url=safe_spec_url,
+                        http_method="GET",
+                        evidence={
+                            "count": str(len(spec.sensitive_endpoints)),
+                            "sample_routes": ", ".join(spec.sensitive_endpoints[:12]),
+                            "runtime_tested": "false",
+                        },
+                        expected_behavior="Privileged and operational API routes require strict authentication and authorization.",
+                        observed_behavior=(
+                            f"Specification lists {len(spec.sensitive_endpoints)} sensitive-keyword path(s); none were invoked."
+                        ),
+                        potential_impact="Administrative or debug routes require verification of role-based access control.",
+                        remediation="Confirm privileged API capabilities are gated properly and removed from public builds if unneeded.",
+                        validation_status=ValidationStatus.NEEDS_REVIEW,
+                        deduplication_key=f"api_sensitive:{safe_spec_url}",
+                    )
+
+                if spec.insecure_servers:
+                    self.record_finding(
+                        title="API specification declares cleartext HTTP server URLs",
+                        description="The specification's servers/schemes metadata includes plain HTTP endpoints.",
+                        category=FindingCategory.CONFIGURATION,
+                        severity=Severity.LOW,
+                        confidence=Confidence.HIGH,
+                        cwe="CWE-319",
+                        affected_url=safe_spec_url,
+                        http_method="GET",
+                        evidence={"insecure_servers": ", ".join(self._page_label(s) for s in spec.insecure_servers)},
+                        expected_behavior="API server definitions specify HTTPS endpoints.",
+                        observed_behavior=f"OpenAPI metadata lists HTTP server URL(s): {', '.join(spec.insecure_servers)}.",
+                        potential_impact="Generated clients using HTTP base URLs could transmit tokens or payloads without encryption.",
+                        remediation="Update OpenAPI servers/schemes to enforce HTTPS.",
+                        validation_status=ValidationStatus.OBSERVED,
+                        deduplication_key=f"api_http_server:{safe_spec_url}",
+                    )
+
+                if spec.weak_auth_schemes:
+                    self.record_finding(
+                        title="API specification declares weak or query-string security scheme",
+                        description="Security scheme definitions include HTTP Basic auth or API keys transmitted in query strings.",
+                        category=FindingCategory.CONFIGURATION,
+                        severity=Severity.LOW,
+                        confidence=Confidence.HIGH,
+                        cwe="CWE-598",
+                        affected_url=safe_spec_url,
+                        http_method="GET",
+                        evidence={"schemes": ", ".join(spec.weak_auth_schemes)},
+                        expected_behavior="API authentication passes credentials in headers/tokens over HTTPS rather than query strings.",
+                        observed_behavior=f"Specification securitySchemes included: {', '.join(spec.weak_auth_schemes)}.",
+                        potential_impact="Query-string credentials leak into server logs, proxies, and browser history; Basic auth offers limited session control.",
+                        remediation="Use header-based bearer/OAuth tokens and avoid apiKey in query parameters.",
+                        validation_status=ValidationStatus.OBSERVED,
+                        deduplication_key=f"api_weak_auth:{safe_spec_url}",
+                    )
+
+                if spec.internal_servers:
+                    self.record_finding(
+                        title="API specification references internal or non-public server URLs",
+                        description="The specification metadata exposes localhost, RFC1918, or internal corporate hostnames.",
+                        category=FindingCategory.INFORMATION_DISCLOSURE,
+                        severity=Severity.LOW,
+                        confidence=Confidence.HIGH,
+                        cwe="CWE-200",
+                        affected_url=safe_spec_url,
+                        http_method="GET",
+                        evidence={"internal_servers": ", ".join(self._page_label(s) for s in spec.internal_servers)},
+                        expected_behavior="Public API documentation specifies only public production endpoints.",
+                        observed_behavior=f"OpenAPI server metadata referenced: {', '.join(spec.internal_servers)}.",
+                        potential_impact="Internal infrastructure names or ports assist attackers with topology mapping.",
+                        remediation="Remove non-public development/staging server URLs before publishing OpenAPI specs.",
+                        validation_status=ValidationStatus.OBSERVED,
+                        deduplication_key=f"api_internal_servers:{safe_spec_url}",
+                    )
+
+            for malformed in result.malformed_specs:
+                safe_mal = self._page_label(malformed)
+                self.record_finding(
+                    title="Malformed API specification document observed",
+                    description="A candidate OpenAPI/Swagger URL returned content that failed safe JSON/YAML parsing.",
+                    category=FindingCategory.DISCOVERY,
+                    severity=Severity.INFORMATIONAL,
+                    confidence=Confidence.HIGH,
+                    affected_url=safe_mal,
+                    http_method="GET",
+                    evidence={"detail": safe_mal},
+                    expected_behavior="Published API specification files validate cleanly as JSON or YAML.",
+                    observed_behavior=f"Parsing failed safely for {safe_mal}.",
+                    potential_impact="Malformed schema documents cannot be audited automatically or consumed by tooling.",
+                    remediation="Validate published OpenAPI files or restrict incomplete documentation endpoints.",
+                    validation_status=ValidationStatus.OBSERVED,
+                    deduplication_key=f"api_malformed:{safe_mal}",
+                )
+        except FATAL_SCAN_ERRORS:
+            self.check_statuses["api_discovery"] = "aborted"
+            raise
+        except Exception as e:
+            self.check_statuses["api_discovery"] = "error"
+            self.add_error(f"API Discovery Error: {e}")
+            self.log(f"API Discovery Error: {e}", "WARN")
+
+    def _build_coverage_and_limitations(self) -> Tuple[Dict[str, object], List[str]]:
+        cov = default_coverage_summary()
+        limits_reached: List[str] = []
+
+        if self._crawl_result is not None:
+            pages_disc = [self._page_label(u) for u in self._crawl_result.pages_discovered]
+            pages_insp = [self._page_label(u) for u, _ in self._crawl_result.pages_inspected]
+            cov["pages_discovered_count"] = len(pages_disc)
+            cov["pages_discovered"] = pages_disc[:30]
+            cov["pages_inspected_count"] = len(pages_insp)
+            cov["pages_inspected"] = pages_insp[:30]
+            cov["resources_discovered_count"] = len(self._crawl_result.resources_discovered)
+            cov["forms_discovered_count"] = len(self._crawl_result.forms)
+            cov["skipped_external_urls_count"] = self._crawl_result.skipped_external_urls_count
+            limits_reached.extend(self._crawl_result.truncated_reasons)
+        elif self._cached_landing_response is not None or self.check_statuses.get("headers") == "completed":
+            cov["pages_discovered_count"] = 1
+            cov["pages_discovered"] = [self.report_target]
+            cov["pages_inspected_count"] = 1
+            cov["pages_inspected"] = [self.report_target]
+
+        if self._js_result is not None:
+            js_urls = [self._page_label(u) for u in self._js_result.js_files_analyzed]
+            cov["js_files_analyzed_count"] = len(js_urls)
+            cov["js_files_analyzed"] = js_urls[:20]
+            cov["inline_scripts_analyzed_count"] = self._js_result.inline_scripts_analyzed
+            cov["source_maps_analyzed_count"] = len(self._js_result.source_maps_analyzed)
+            limits_reached.extend(self._js_result.truncated_reasons)
+
+        if self._api_result is not None:
+            spec_urls = [self._page_label(s.spec_url) for s in self._api_result.specs_discovered]
+            cov["api_specs_discovered_count"] = len(spec_urls)
+            cov["api_specs_discovered"] = spec_urls[:20]
+            cov["api_routes_discovered_count"] = self._api_result.total_routes_discovered
+            limits_reached.extend(self._api_result.truncated_reasons)
+
+        cov["crawl_limits_reached"] = list(dict.fromkeys(limits_reached))
+
+        limitations = [
+            "HTTP requests are restricted to bodyless GET/OPTIONS on a single approved origin.",
+            "HTML forms are discovered passively and never submitted.",
+            "JavaScript files and source maps are analyzed statically without execution.",
+            "Secret-pattern matches are redacted, unvalidated, and never used to authenticate.",
+            "Discovered API specification routes are parsed statically and never invoked.",
+        ]
+        if not self.active:
+            limitations.append("Active port scanning, SQLMap, and built-in path checks were disabled (--active not set).")
+        if self._aborted_reason:
+            limitations.append(f"Scan terminated early: {self._aborted_reason}")
+        return cov, limitations
+
+    def execute_full_scan(self) -> None:
+        self._scan_started_monotonic = time.monotonic()
+        self.scan_deadline = self._scan_started_monotonic + self.max_scan_seconds
+        try:
+            self._execute_full_scan()
+        finally:
+            self._in_full_scan = False
+            self._cached_landing_response = None
+            self.session.close()
+
+    def _target_is_ip_literal(self) -> bool:
+        return self.scope_policy.target_is_ip_literal
+
+    def _execute_full_scan(self) -> None:
+        started_at = self._scan_started_monotonic or time.monotonic()
+        self._aborted_reason = None
+        self.check_statuses.clear()
+        self.omitted_findings_count = 0
+        self._crawl_result = None
+        self._js_result = None
+        self._api_result = None
+        self._sitemap_seed_urls = []
+        self.validate_target()
+
+        if "txt" in self.report_formats:
+            self._ensure_parent_dir(self.report_file)
+            header_text = format_txt_header(
+                target=self.report_target,
+                active_checks_enabled=self.active,
+                allow_private=self.allow_private,
+                resolved_addresses=self.resolved_addresses,
+                authorization_ref=self.authorization_ref,
+                assessor=self.assessor,
+            )
+            with open(self.report_file, "w", encoding="utf-8") as f:
+                f.write(header_text)
+
+        self.log(f"Starting Full Scan on {self.report_target}")
+
+        self._in_full_scan = True
+        self._cached_landing_response = None
+        interrupted_error: Optional[KeyboardInterrupt] = None
+        try:
+            self.run_port_scan()
+            self.analyze_tls()
+            self.analyze_discovery_files()
+            self.crawl_target()
+            self.analyze_headers()
+            self.analyze_cors()
+            self.analyze_dns_and_mixed_content()
+            self.scan_for_secrets()
+            self.analyze_forms()
+            self.analyze_javascript()
+            self.discover_apis()
+            self.run_sqlmap()
+            self.run_directory_bruteforce()
+        except KeyboardInterrupt as interrupt_exc:
+            interrupted_error = interrupt_exc
+            self._aborted_reason = "Scan interrupted by user (KeyboardInterrupt)."
+            self.add_error(f"Scan stopped early: {self._aborted_reason}")
+            self.log(f"Scan stopped early: {self._aborted_reason}", "WARN")
+        except FATAL_SCAN_ERRORS as fatal_error:
+            self._aborted_reason = self.redact_sensitive_text(str(fatal_error))
+            self.add_error(f"Scan stopped early: {self._aborted_reason}")
+            self.log(f"Scan stopped early: {self._aborted_reason}", "WARN")
+        finally:
+            self._in_full_scan = False
+            self._cached_landing_response = None
+            self._scan_duration_seconds = max(0.0, time.monotonic() - started_at)
+
+        try:
+            self._write_reports()
+        except OSError:
+            if interrupted_error is not None:
+                raise interrupted_error
+            raise
+        if interrupted_error is not None:
+            raise interrupted_error
+
+    def _write_reports(self) -> None:
+        report_findings = [
+            self.redact_sensitive_text(finding) for finding in self.findings
+        ]
+        report_errors = [
+            self.redact_sensitive_text(error) for error in self.errors
+        ]
+        coverage, scan_limitations = self._build_coverage_and_limitations()
+        summary = build_scan_summary(
+            structured_findings=self.structured_findings,
+            errors=report_errors,
+            http_requests=self.http_request_count,
+            active_checks_enabled=self.active,
+            resolved_addresses=self.resolved_addresses,
+            duration_seconds=self._scan_duration_seconds,
+            aborted_reason=self._aborted_reason,
+            authorization_ref=self.authorization_ref,
+            assessor=self.assessor,
+            check_statuses=self.check_statuses,
+            omitted_findings_count=self.omitted_findings_count,
+            coverage=coverage,
+            scan_limitations=scan_limitations,
+        )
+
+        generated_files: List[str] = []
+        write_failures: List[str] = []
+
+        if "txt" in self.report_formats:
+            try:
+                self._ensure_parent_dir(self.report_file)
+                footer = format_txt_footer(
+                    report_findings=report_findings,
+                    structured_findings=self.structured_findings,
+                    report_errors=report_errors,
+                    summary=summary,
+                )
+                with open(self.report_file, "a", encoding="utf-8") as f:
+                    f.write(footer)
+                generated_files.append(self.report_file)
+            except OSError as err:
+                write_failures.append(f"txt ({err})")
+
+        if "json" in self.report_formats:
+            try:
+                self._ensure_parent_dir(self.json_report_file)
+                payload = build_json_report(
+                    target=self.report_target,
+                    report_findings=report_findings,
+                    structured_findings=self.structured_findings,
+                    report_errors=report_errors,
+                    summary=summary,
+                    max_http_requests=self.max_requests,
+                    max_scan_seconds=self.max_scan_seconds,
+                )
+                with open(self.json_report_file, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, indent=2)
+                generated_files.append(self.json_report_file)
+            except OSError as err:
+                write_failures.append(f"json ({err})")
+
+        if "sarif" in self.report_formats:
+            try:
+                self._ensure_parent_dir(self.sarif_report_file)
+                sarif_payload = build_sarif_report(
+                    target=self.report_target,
+                    structured_findings=self.structured_findings,
+                    summary=summary,
+                )
+                with open(self.sarif_report_file, "w", encoding="utf-8") as f:
+                    json.dump(sarif_payload, f, indent=2)
+                generated_files.append(self.sarif_report_file)
+            except OSError as err:
+                write_failures.append(f"sarif ({err})")
+
+        if "md" in self.report_formats:
+            try:
+                self._ensure_parent_dir(self.markdown_report_file)
+                markdown_text = build_markdown_report(
+                    target=self.report_target,
+                    structured_findings=self.structured_findings,
+                    report_errors=report_errors,
+                    summary=summary,
+                )
+                with open(self.markdown_report_file, "w", encoding="utf-8") as f:
+                    f.write(markdown_text)
+                generated_files.append(self.markdown_report_file)
+            except OSError as err:
+                write_failures.append(f"md ({err})")
+
+        if generated_files:
+            print(f"\nScan complete.\nReports saved to: {', '.join(generated_files)}")
+        if write_failures:
+            raise OSError(f"Failed to write report output(s): {'; '.join(write_failures)}")
+
+
+if __name__ == "__main__":
+    pass

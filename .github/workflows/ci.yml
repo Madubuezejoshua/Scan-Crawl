@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Compile Python modules
+        run: >
+          python -m py_compile start.py scanner.py scope.py findings.py
+          reporting.py subprocess_utils.py crawler.py js_analyzer.py
+          api_discovery.py test_start.py test_scope.py test_findings.py
+          test_reporting.py test_subprocess_utils.py test_scanner_safety.py
+          test_task2_capabilities.py
+      - name: Verify CLI help entrypoint
+        run: python start.py --help
+      - name: Run unit tests
+        run: >
+          python -m unittest -v test_start test_subprocess_utils test_scope
+          test_findings test_reporting test_scanner_safety
+          test_task2_capabilities
