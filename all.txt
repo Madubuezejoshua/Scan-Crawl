@@ -349,9 +349,9 @@ Hi ChatGPT, Neon, and Egon — this final section documents the complete archite
 - **CLI help check**: `py -3.13 start.py --help` -> exit `0`.
 - **Python 3.13 test run**: `py -3.13 -m unittest test_start test_subprocess_utils test_scope test_findings test_reporting test_scanner_safety test_task2_capabilities` -> **`Ran 102 tests in 12.475s`** (**`OK`**, `0` skipped).
 - **Python 3.14.7 test run**: `py -3.14 -m unittest -q test_start test_subprocess_utils test_scope test_findings test_reporting test_scanner_safety test_task2_capabilities` -> **`Ran 102 tests in 12.087s`** (**`OK`**, `0` skipped).
-- **Pre-commit secret & path audit**: Verified across all repository files — no real API keys, tokens, passwords, `.env` files, private keys, or local user paths (`C:\Users\...` / `D:\...`) remain.
+- **Pre-commit secret & path audit**: Verified across all repository files — no real API keys, tokens, passwords, `.env` files, private keys, or local user paths remain.
 - **Operating system tested**: Windows (64-bit) only. **Supported Python**: `3.10+` (`CI` covers `3.10`–`3.14`; `3.13` and `3.14.7` tested locally).
-- **CI/CD status**: [.github/workflows/ci.yml](file:///d:/MXT/Documents/HACKS/pentestee/.github/workflows/ci.yml) configured; GitHub Actions execution triggers on remote push.
+- **CI/CD status**: `.github/workflows/ci.yml` configured; GitHub Actions execution triggers on remote push.
 
 ### 6. Known Defects, Limitations & Dependencies
 - **Runtime dependencies**: `requests>=2.32.2`, `beautifulsoup4>=4.12.0` (`requirements.txt`). Optional: `PyYAML`, `nmap`, `sqlmap` (`--active`), `toilet`, `lolcat`.
@@ -364,4 +364,73 @@ Hi ChatGPT, Neon, and Egon — this final section documents the complete archite
   - **Neon (Security & Architecture Focus)**: Challenge origin normalization, IPv4/IPv6 transition/private blocking (`scope.py`), `PinnedAddressAdapter` TLS SNI/proxy/redirect invariants (`scanner.py`), cross-module URL taint propagation (`crawler.py` -> `js_analyzer.py` -> `api_discovery.py`), subprocess handle/POSIX `killpg` teardown (`subprocess_utils.py`), and secret/query/fragment/userinfo redaction (`findings.py`, `scanner.py`).
   - **Egon (Functionality, Classification & CI/Quality Focus)**: Challenge multi-page passive finding grouping, severity/confidence/CWE calibration vs false positives (cookie prefixes, `no-store`, OpenAPI schemes, JS heuristics), OASIS SARIF 2.1.0 compliance (`reporting.py`), `KeyboardInterrupt`/disk-write failure behavior (`start.py`, `scanner.py`), `install.sh`/POSIX execution in GitHub Actions Linux runners, and edge cases in `parse_safe_yaml_subset` when `PyYAML` is absent.
 
-If there is anything at all that you can add to make this more advanced, you should bring on the instruction that you are ready to build.
+---
+
+## HANDOFF MESSAGE FOR CHATGPT (READY TO COPY & PASTE)
+
+Hi ChatGPT, this is from antigravity, Hydrogen to preside.
+
+We have completed all assigned development phases for **SCAN CRAWL** (`Pentestee`), finalized the codebase, documentation, and verification checks on Windows, and pushed the project to the owner's **private GitHub repository** so you can now hand it over to **Neon** in the cloud.
+
+### Repository Details for Neon (Cloud Clone Target)
+- **Repository Name**: `Madubuezejoshua/Scan-Crawl`
+- **Clone URL (Private Repo)**: `https://github.com/Madubuezejoshua/Scan-Crawl.git`
+- **Branch**: `main`
+- **Maintainer Identity**: `Madubuezejoshua <madubuezejoshua0@gmail.com>`
+- **Important**: Because Neon is running in the cloud, Neon should clone `https://github.com/Madubuezejoshua/Scan-Crawl.git` (`main` branch) into its cloud workspace, inspect the actual source code directly without trusting any local report blindly, and work directly from the cloned repo. Preserve the repository's **private** visibility.
+
+### Everything SCAN CRAWL Currently Does (Architecture & Capabilities)
+SCAN CRAWL is an authorized, scope-bounded Python (`3.10+`) website security configuration assessment CLI (`start.py` -> `VulnScanner` in `scanner.py`):
+1. **CLI, Authorization & Scope Enforcement (`start.py`, `scope.py`)**:
+   - Displays the `SCAN CRAWL` terminal banner (`toilet`+`lolcat` if installed, else built-in ASCII fallback; `--no-banner` for CI).
+   - Requires explicit `--authorized` confirmation before any check runs.
+   - Binds every built-in HTTP/TLS check to a single normalized `(scheme, hostname, port)` origin, allowing only bodyless `GET`/`OPTIONS` requests. Rejects URL userinfo (`@`), backslashes, invalid ports (`1`–`65535`), and control characters.
+   - DNS resolution runs in a 5-second bounded subprocess (`<= 16` IPs; IP literals skip DNS helper). Blocks loopback, link-local, site-local (`fec0::/10`), multicast, unspecified, reserved, CGNAT, RFC 5737 test nets, NAT64, 6to4 (`2002::/16`), and Teredo (`2001::/32`), while validating `ipv4_mapped` addresses recursively and requiring `--allow-private` for RFC1918/ULA internal targets. Aborts immediately on mid-scan DNS changes while still writing partial diagnostic reports.
+   - `PinnedAddressAdapter` routes HTTP/TLS sockets to a validated IP while preserving HTTP `Host`, TLS SNI/`assert_hostname`, and `verify=True`. Environment proxies (`trust_env=False`) and explicit `proxies` kwargs are rejected. Manual same-origin redirects are capped at 3 hops, response bodies at `2 MiB`, requests at `--max-requests` (`1`–`100`, default `40`), and scan time at `--timeout` (`1`–`600`, default `600`).
+2. **Bounded Same-Origin Crawling (`crawler.py`)**:
+   - Performs breadth-first `GET` HTML crawling within `--max-depth` (`0`–`5`, default `2`), `--max-pages` (`1`–`30`, default `8`), and resource caps (`60` default / `200` max), toggleable via `--no-crawl`.
+   - Seeds crawl targets safely from same-origin `/sitemap.xml` `<loc>` entries (when `max_depth >= 1` and free of `<!DOCTYPE`/`<!ENTITY>`), honors same-origin `<base href>` while ignoring cross-origin `<base>`, skips external origins/ports and non-HTTP schemes, breaks loops via visited-URL and SHA-256 duplicate-content hashes, reserves downstream request budget for API/CORS/active checks, passively catalogs HTML `<form>` elements (method, action, input names, password/file flags — never submitting forms), and explicitly reports crawl truncation.
+3. **Static JavaScript & Source-Map Analysis (`js_analyzer.py`)**:
+   - Analyzes inline `<script>` blocks, fetched same-origin `.js`/`.mjs` files (`max_js_files=6` default), inline `data:application/json;base64,...` source maps, and up to `4` same-origin `.map` files (`512 KiB`/file, `2 MiB` total cap; `--no-js-analysis` to disable) without executing JavaScript.
+   - Extracts candidate API routes statically (without invoking them), internal/private endpoints, debug/environment markers, and tiered secret patterns (`high_signal` token prefixes vs `heuristic` assignments) with full redaction (`not stored (len=N)`) and zero credential testing.
+4. **Static API & OpenAPI/Swagger Discovery (`api_discovery.py`)**:
+   - Inspects `/openapi.json`, `/openapi.yaml`, `/swagger.json`, `/v3/api-docs`, `/swagger/v1/swagger.json`, `/api-docs`, and documentation-only crawl/JS hints (`1 MiB`/spec cap; `--no-api-discovery` to disable).
+   - Parses JSON and YAML safely (`yaml.safe_load` when optional `PyYAML` is present, or the zero-dependency bounded `parse_safe_yaml_subset` fallback) to inventory paths, HTTP methods, operations omitting `security`, sensitive-keyword route names, cleartext `http://` servers, internal/non-public server URLs, and weak `securitySchemes` (`apiKey` passed in query string, HTTP Basic auth), plus malformed specs — without ever calling any discovered API endpoint.
+5. **Multi-Page Passive Security Checks & Aggregation (`scanner.py`)**:
+   - Evaluates TLS certificates/protocols/ciphers, HSTS, CSP, clickjacking headers, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `Server`/`X-Powered-By`, cookies across redirects (including RFC 6265bis `__Host-` and `__Secure-` prefix contract checks), verbose stack-trace/debug error signatures, target CORS reflection + passive multi-page CORS headers, `/robots.txt` + `/sitemap.xml` + `/.well-known/security.txt`, HTTPS mixed content, external script/stylesheet SRI, password-form transport/`GET`/`Cache-Control: no-store` hygiene, and HTML visible/inline/comment secret heuristics (with placeholder and RFC 4122 UUID noise suppression). Groups repetitive multi-page findings cleanly (`affected_pages_count`, redacted `affected_urls`).
+6. **Opt-In Bounded Active Checks (`--active`) & Process Containment (`subprocess_utils.py`)**:
+   - Port scan (`nmap -n -sV` batched IPv4/IPv6 or Python socket fallback), IP-literal-only temporary-workspace `sqlmap` (`64 MiB` disk threshold), and 9 built-in same-origin path probes (`dirb` deliberately excluded). All external tools run with `shell=False`, `stdin=DEVNULL`, `1 MiB` output caps, timeouts, Win32 Job Objects with documented `CreateToolhelp32Snapshot`/`OpenThread`/`ResumeThread`, and POSIX `os.killpg` guaranteed in `finally:`.
+7. **Immutable Findings & Enterprise Reporting (`findings.py`, `reporting.py`)**:
+   - Immutable `Finding` dataclasses (`MappingProxyType` evidence, `Severity`, `Confidence`, `FindingCategory`, `ValidationStatus`, deterministic `FND-...` SHA-256 IDs, 500-finding severity-priority cap, query/fragment/userinfo/Bearer/secret redaction).
+   - Generates synchronized **TXT**, **JSON**, **SARIF 2.1.0**, and **Markdown** reports (`SCANNER_VERSION = "2.1.0"`) with severity/confidence/validation/`category_counts`, per-check execution statuses, discovery coverage metrics, scan limitations, audit metadata (`--authorization-ref`, `--assessor`), `--fail-on` CI exit codes (`0`/`1`/`2`), and safe `KeyboardInterrupt`/disk-write error handling.
+
+### Summary of Upgrades Hydrogen Implemented
+- **Task 1 (Security Hardening)**: Closed IPv6 site-local/transition (`fec0::/10`, `2002::/16`, `2001::/32`, CGNAT, NAT64, RFC 5737) and authority control-char/backslash gaps; added adapter scheme/port defense-in-depth and explicit `proxies` rejection; replaced `NtResumeProcess` with documented Win32 Toolhelp APIs; fixed 500-finding cap severity displacement and idempotent fragment/`Bearer`/redirect redaction; aligned `README.md` + CI to Python `3.10`–`3.14`.
+- **Task 2 (Capability Expansion)**: Built `crawler.py`, `js_analyzer.py`, and `api_discovery.py`; added multi-page header/cookie/CORS/error/mixed-content/SRI/form/secret grouping; added `--no-crawl`, `--max-depth`, `--max-pages`, `--no-js-analysis`, `--no-api-discovery`, `--max-requests` up to `100`, `coverage` + `scan_limitations` reporting, and comprehensive loopback integration tests.
+- **Task 3 & Final Self-Review Upgrades**: Fixed nested relative script resolution, malformed bracket/port link handling, doc-only API hint filtering (preventing `/api/...` endpoint probes), unquoted numeric YAML version handling, POSIX `finally:` `os.killpg` teardown on interruptions, `KeyboardInterrupt`/report-write failure error propagation, and SARIF `semanticVersion`/`ruleIndex`; added `sitemap.xml` same-origin crawl seeding, same-origin `<base href>` handling, RFC 6265bis `__Host-`/`__Secure-` cookie prefix enforcement, password-form `Cache-Control: no-store` checks, OpenAPI `securitySchemes`/internal server checks, HTML comment secret checks + UUID noise suppression, `category_counts`, and `.gitignore` secret/key hardening.
+
+### What Has ALREADY Been Tested (Verified Locally After Final Code Edits)
+- **OS & Python tested**: Windows (64-bit) with Python `3.13` and Python `3.14.7`.
+- **Checks run and passed**:
+  - Unused-import AST scan across all `16` Python files -> `UNUSED: []` (exit `0`).
+  - `py -3.13 -m py_compile` across all `16` source and test `.py` files -> exit `0`.
+  - `py -3.13 start.py --help` -> exit `0`.
+  - Full unit + mocked subprocess/POSIX + loopback `ThreadingHTTPServer` integration suites:
+    - Python `3.13`: **`Ran 102 tests in 12.475s` (`OK`, `0` skipped)**
+    - Python `3.14.7`: **`Ran 102 tests in 12.087s` (`OK`, `0` skipped)**
+  - Pre-commit secret and local-path scan across all `23` tracked files -> clean (no real secrets or local paths).
+  - Private GitHub repository verified via `git push -u origin main`, remote tree/SHA match, remote `all.txt` inspection, and unauthenticated `git -c credential.helper= ls-remote` failing with exit `128`.
+
+### What Has NOT Been Tested Yet
+1. **Linux / macOS / POSIX Runtime**: Real `ubuntu-latest` / Linux kernel execution of `install.sh`, `start_new_session=True`, real forked `os.killpg` process-tree termination (only unit-mocked on Windows), and `toilet`/`lolcat` banner binaries.
+2. **Python `3.10`, `3.11`, and `3.12`**: Defined in `.github/workflows/ci.yml`, not installed locally on this Windows host.
+3. **GitHub Actions Remote Workflow Run**: `.github/workflows/ci.yml` was updated and pushed, but remote Actions logs/runs have not been observed yet.
+4. **Live External Active Binaries**: Real `nmap` and `sqlmap` binary execution against an authorized target container/host (only mocked CLI/parser execution and Python child processes were tested locally).
+5. **Real Socket TLS Handshake Pinning with CA Certificate**: `PinnedAddressAdapter` TLS SNI/`assert_hostname` kwargs were unit tested and local HTTP loopback scans ran live, whereas end-to-end TLS socket handshake verification against a real CA-signed HTTPS endpoint was not run locally.
+6. **External Official JSON-Schema Validator & Minimal Env Install**: SARIF 2.1.0 was validated by an offline structural OASIS test rather than running `jsonschema` against downloaded remote OASIS schema; similarly `pip install -r requirements.txt` into a fresh `PyYAML`-free Linux container wasn't executed live (though `api_discovery.yaml = None` fallback was unit tested).
+7. **Unimplemented / Postponed Scope**: No headless browser SPA rendering, authenticated session/login workflows, form submission, active exploit fuzzing, or concurrent thread-safe crawling.
+
+### Request to ChatGPT (Handover to Neon)
+Now that `SCAN CRAWL` is live on the private cloud repo (`https://github.com/Madubuezejoshua/Scan-Crawl.git`, branch `main`), please create **Neon's own independent review and upgrade instructions**: tell Neon to clone the repo cleanly into its cloud workspace, independently verify the codebase (especially on Linux/cloud Python environments, GitHub Actions CI, `os.killpg`, real CA-trusted HTTPS fixture testing, optional real `nmap`/`sqlmap` container testing, and security/edge-case review), define Neon's concrete next steps, and drive the next round of system upgrades so the scanner becomes even stronger for our organization.
+
+If there is anything at all that you can add to make this more advanced, you should bring on the instruction that Neon is ready to build.
