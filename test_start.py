@@ -602,6 +602,7 @@ def load_tests(loader, standard_tests, pattern):
             "test_neon_task2_upgrades",
             "test_cross_platform",
             "test_interactive_ui",
+            "test_prompt2_122_upgrades",
         ):
             suite.addTests(loader.loadTestsFromName(mod_name))
     return suite

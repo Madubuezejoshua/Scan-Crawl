@@ -45,11 +45,63 @@ def classify_finding_owasp(finding: Finding) -> Tuple[str, ...]:
     elif cat == FindingCategory.SECRET:
         tags.append("OWASP-A02:2021")
         tags.append("OWASP-A05:2021")
+        tags.append("OWASP-A07:2021")
     elif cat == FindingCategory.INJECTION:
         tags.append("OWASP-A03:2021")
+        tags.append("OWASP-ASVS-V5")
     elif cat == FindingCategory.DIRECTORY:
         tags.append("OWASP-A01:2021")
         tags.append("OWASP-A05:2021")
+    elif cat == FindingCategory.AUTHENTICATION:
+        tags.append("OWASP-A07:2021")
+        tags.append("OWASP-API2:2023")
+        tags.append("OWASP-ASVS-V2")
+        tags.append("OWASP-ASVS-V3")
+    elif cat == FindingCategory.MFA:
+        tags.append("OWASP-A07:2021")
+        tags.append("OWASP-API2:2023")
+        tags.append("OWASP-ASVS-V2")
+    elif cat == FindingCategory.AUTHORIZATION:
+        tags.append("OWASP-A01:2021")
+        tags.append("OWASP-API1:2023")
+        tags.append("OWASP-API5:2023")
+        tags.append("OWASP-ASVS-V4")
+    elif cat == FindingCategory.BUSINESS_LOGIC:
+        tags.append("OWASP-A04:2021")
+        tags.append("OWASP-A01:2021")
+        tags.append("OWASP-API6:2023")
+        tags.append("OWASP-ASVS-V11")
+    elif cat == FindingCategory.API:
+        tags.append("OWASP-API8:2023")
+        tags.append("OWASP-API9:2023")
+        tags.append("OWASP-ASVS-V13")
+        if any(tok in title_l for tok in ("unauthenticated", "token", "auth")):
+            tags.append("OWASP-API2:2023")
+            tags.append("OWASP-A07:2021")
+        if any(tok in title_l for tok in ("role", "bfla", "bola", "method")):
+            tags.append("OWASP-API5:2023")
+            tags.append("OWASP-A01:2021")
+        if "rate" in title_l:
+            tags.append("OWASP-API4:2023")
+    elif cat == FindingCategory.GRAPHQL:
+        tags.append("OWASP-A05:2021")
+        tags.append("OWASP-API8:2023")
+        tags.append("OWASP-API9:2023")
+        tags.append("OWASP-ASVS-V13")
+    elif cat == FindingCategory.CLIENT_SIDE:
+        tags.append("OWASP-A03:2021")
+        tags.append("OWASP-A05:2021")
+        tags.append("OWASP-ASVS-V5")
+    elif cat == FindingCategory.FORM:
+        tags.append("OWASP-A03:2021")
+        tags.append("OWASP-A04:2021")
+        tags.append("OWASP-ASVS-V5")
+        if "csrf" in title_l:
+            tags.append("OWASP-A01:2021")
+            tags.append("OWASP-ASVS-V4")
+    elif cat == FindingCategory.DNS:
+        tags.append("OWASP-A05:2021")
+        tags.append("OWASP-ASVS-V14")
     elif cat == FindingCategory.INFORMATION_DISCLOSURE:
         tags.append("OWASP-A05:2021")
         if any(tok in title_l for tok in ("openapi", "swagger", "api")):
@@ -95,6 +147,27 @@ def classify_finding_owasp(finding: Finding) -> Tuple[str, ...]:
             tags.append("OWASP-A02:2021")
 
     return tuple(dict.fromkeys(tags))
+
+
+def classify_company_policy_tags(finding: Finding) -> Tuple[str, ...]:
+    """Map a finding to internal enterprise security policy categories (#121)."""
+    cat = finding.category
+    policies: List[str] = []
+    if cat in (FindingCategory.AUTHENTICATION, FindingCategory.COOKIE, FindingCategory.SECRET):
+        policies.append("COMPANY-IDENTITY-AND-AUTH-POLICY")
+    if cat == FindingCategory.MFA:
+        policies.append("COMPANY-MFA-ENFORCEMENT-POLICY")
+    if cat in (FindingCategory.AUTHORIZATION, FindingCategory.BUSINESS_LOGIC):
+        policies.append("COMPANY-ACCESS-CONTROL-POLICY")
+    if cat in (FindingCategory.TLS, FindingCategory.MIXED_CONTENT, FindingCategory.DNS):
+        policies.append("COMPANY-TRANSPORT-AND-DNS-POLICY")
+    if cat in (FindingCategory.API, FindingCategory.GRAPHQL):
+        policies.append("COMPANY-API-GOVERNANCE-POLICY")
+    if cat in (FindingCategory.INJECTION, FindingCategory.CLIENT_SIDE, FindingCategory.FORM):
+        policies.append("COMPANY-INPUT-AND-CLIENT-DEFENSE-POLICY")
+    if not policies:
+        policies.append("COMPANY-BASELINE-HARDENING-POLICY")
+    return tuple(dict.fromkeys(policies))
 
 
 def build_owasp_coverage_matrix(

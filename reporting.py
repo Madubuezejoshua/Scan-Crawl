@@ -1,10 +1,19 @@
 import hashlib
+import html
 import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
-from findings import Confidence, Finding, FindingCategory, Severity, ValidationStatus
-from owasp import classify_finding_owasp
+from evidence import compute_risk_priority
+from findings import (
+    Confidence,
+    Finding,
+    FindingCategory,
+    Severity,
+    ValidationStatus,
+    classify_verification_tier,
+)
+from owasp import classify_company_policy_tags, classify_finding_owasp
 
 SCANNER_NAME = "Pentestee"
 SCANNER_VERSION = "2.3.0"
@@ -12,7 +21,8 @@ SARIF_SCHEMA_URI = (
     "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/"
     "sarif-2.1/schema/sarif-schema-2.1.0.json"
 )
-VALID_REPORT_FORMATS = ("txt", "json", "sarif", "md")
+DEFAULT_ALL_REPORT_FORMATS = ("txt", "json", "sarif", "md")
+VALID_REPORT_FORMATS = ("txt", "json", "sarif", "md", "html")
 
 
 def default_coverage_summary() -> Dict[str, Any]:
@@ -90,24 +100,56 @@ def build_scan_summary(
     lifecycle: Optional[Dict[str, Any]] = None,
     app_intelligence: Optional[Dict[str, Any]] = None,
     history: Optional[Dict[str, Any]] = None,
+    attack_surface: Optional[Dict[str, Any]] = None,
+    dns_security: Optional[Dict[str, Any]] = None,
+    graphql_discovery: Optional[Dict[str, Any]] = None,
+    advanced_tls: Optional[Dict[str, Any]] = None,
+    remediation_verification: Optional[Dict[str, Any]] = None,
+    historical_comparison: Optional[Dict[str, Any]] = None,
+    audit_trail: Optional[Dict[str, Any]] = None,
+    resource_metrics: Optional[Dict[str, Any]] = None,
+    dependency_security: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Build an aggregate summary dictionary suitable for JSON, Markdown, and TXT reports."""
+    """Build an aggregate summary dictionary suitable for JSON, Markdown, HTML, and TXT reports."""
     severity_counts = {severity.value: 0 for severity in reversed(list(Severity))}
     validation_counts = {status.value: 0 for status in ValidationStatus}
     confidence_counts = {confidence.value: 0 for confidence in Confidence}
     category_counts = {category.value: 0 for category in FindingCategory}
+    verification_tier_counts = {
+        "confirmed": 0,
+        "strongly_suspected": 0,
+        "potential": 0,
+        "informational": 0,
+        "requires_manual_validation": 0,
+    }
+    risk_priorities: List[Dict[str, Any]] = []
     cwe_set = set()
     highest = None
 
-    for finding in structured_findings:
+    for finding in sort_findings(structured_findings):
         severity_counts[finding.severity.value] += 1
         validation_counts[finding.validation_status.value] += 1
         confidence_counts[finding.confidence.value] += 1
         category_counts[finding.category.value] += 1
+        tier = classify_verification_tier(finding)
+        verification_tier_counts[tier] = verification_tier_counts.get(tier, 0) + 1
+        prio = compute_risk_priority(finding)
+        risk_priorities.append(
+            {
+                "finding_id": finding.finding_id,
+                "title": finding.title,
+                "category": finding.category.value,
+                "severity": finding.severity.value,
+                "verification_tier": tier,
+                **prio,
+            }
+        )
         if finding.cwe:
             cwe_set.add(finding.cwe)
         if highest is None or finding.severity.rank() > highest.rank():
             highest = finding.severity
+
+    risk_priorities.sort(key=lambda item: (-float(item.get("score", 0.0)), item.get("finding_id", "")))
 
     merged_coverage = default_coverage_summary()
     if coverage:
@@ -119,7 +161,9 @@ def build_scan_summary(
         "severity_counts": severity_counts,
         "confidence_counts": confidence_counts,
         "validation_counts": validation_counts,
+        "verification_tier_counts": verification_tier_counts,
         "category_counts": category_counts,
+        "risk_priorities": risk_priorities[:50],
         "unique_cwes": sorted(cwe_set),
         "findings_truncated": omitted_findings_count > 0,
         "omitted_findings_count": omitted_findings_count,
@@ -148,6 +192,24 @@ def build_scan_summary(
         result["app_intelligence"] = app_intelligence
     if history is not None:
         result["history"] = history
+    if attack_surface is not None:
+        result["attack_surface"] = attack_surface
+    if dns_security is not None:
+        result["dns_security"] = dns_security
+    if graphql_discovery is not None:
+        result["graphql_discovery"] = graphql_discovery
+    if advanced_tls is not None:
+        result["advanced_tls"] = advanced_tls
+    if remediation_verification is not None:
+        result["remediation_verification"] = remediation_verification
+    if historical_comparison is not None:
+        result["historical_comparison"] = historical_comparison
+    if audit_trail is not None:
+        result["audit_trail"] = audit_trail
+    if resource_metrics is not None:
+        result["resource_metrics"] = resource_metrics
+    if dependency_security is not None:
+        result["dependency_security"] = dependency_security
     return result
 
 
@@ -400,6 +462,9 @@ def build_json_report(
     for finding in ordered:
         entry = finding.to_dict()
         entry["owasp_tags"] = list(classify_finding_owasp(finding))
+        entry["company_policy_tags"] = list(classify_company_policy_tags(finding))
+        entry["verification_tier"] = classify_verification_tier(finding)
+        entry["risk_priority"] = compute_risk_priority(finding)
         state = finding_states.get(finding.finding_id)
         if state:
             entry["lifecycle_status"] = state.get("status")
@@ -475,8 +540,10 @@ def build_sarif_report(
             "severity": finding.severity.value,
             "confidence": finding.confidence.value,
             "validation_status": finding.validation_status.value,
+            "verification_tier": classify_verification_tier(finding),
             "cwe": finding.cwe,
             "owasp": list(owasp_tags),
+            "company_policies": list(classify_company_policy_tags(finding)),
             "http_method": finding.http_method,
             "evidence": dict(finding.evidence),
             "expected_behavior": finding.expected_behavior,
@@ -829,3 +896,223 @@ def build_markdown_report(
         lines.append("No scan errors recorded.")
     lines.append("")
     return "\n".join(lines)
+
+
+def _esc(val: Any) -> str:
+    return html.escape(str(val if val is not None else ""), quote=True)
+
+
+def build_html_report(
+    *,
+    target: str,
+    structured_findings: Sequence[Finding],
+    report_errors: Sequence[str],
+    summary: Dict[str, Any],
+) -> str:
+    """Build a 100% self-contained, offline HTML5 security assessment report (#117).
+
+    Contains inline CSS only, zero external CDN/font/script requests, and strict
+    HTML escaping on all target data, evidence, and finding metadata.
+    """
+    ordered = sort_findings(structured_findings)
+    sev_counts = summary.get("severity_counts") or {}
+    tier_counts = summary.get("verification_tier_counts") or {}
+    cov = summary.get("coverage") or default_coverage_summary()
+    generated_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    sev_color = {
+        "Critical": "#dc2626",
+        "High": "#ea580c",
+        "Medium": "#d97706",
+        "Low": "#2563eb",
+        "Informational": "#475569",
+    }
+
+    finding_rows_html: List[str] = []
+    finding_cards_html: List[str] = []
+
+    for finding in ordered:
+        sev = finding.severity.value
+        badge_bg = sev_color.get(sev, "#475569")
+        tier = classify_verification_tier(finding)
+        prio = compute_risk_priority(finding)
+        owasp_tags = ", ".join(classify_finding_owasp(finding)) or "None"
+        policy_tags = ", ".join(classify_company_policy_tags(finding)) or "None"
+
+        finding_rows_html.append(
+            "<tr>"
+            f"<td><code>{_esc(finding.finding_id)}</code></td>"
+            f"<td><span class='badge' style='background:{badge_bg}'>{_esc(sev)}</span></td>"
+            f"<td>{_esc(finding.confidence.value)}</td>"
+            f"<td><code>{_esc(tier)}</code></td>"
+            f"<td><strong>{_esc(prio['score'])}</strong> (<code>{_esc(prio['priority_band'])}</code>)</td>"
+            f"<td><code>{_esc(finding.category.value)}</code></td>"
+            f"<td>{_esc(finding.title)}</td>"
+            "</tr>"
+        )
+
+        evidence_str = ", ".join(f"{k}={v}" for k, v in dict(finding.evidence).items())
+        finding_cards_html.append(
+            "<div class='card'>"
+            "<div class='card-header'>"
+            f"<span class='badge' style='background:{badge_bg}'>{_esc(sev)}</span> "
+            f"<strong>{_esc(finding.finding_id)} — {_esc(finding.title)}</strong>"
+            f"<span class='tier-pill'>{_esc(tier)} | Priority {_esc(prio['priority_band'])} ({_esc(prio['score'])})</span>"
+            "</div>"
+            "<div class='card-body'>"
+            f"<p><strong>Category:</strong> <code>{_esc(finding.category.value)}</code> | "
+            f"<strong>Confidence:</strong> {_esc(finding.confidence.value)} | "
+            f"<strong>Validation:</strong> <code>{_esc(finding.validation_status.value)}</code> | "
+            f"<strong>CWE:</strong> <code>{_esc(finding.cwe or 'N/A')}</code></p>"
+            f"<p><strong>OWASP Standards:</strong> <code>{_esc(owasp_tags)}</code> | "
+            f"<strong>Company Policies:</strong> <code>{_esc(policy_tags)}</code></p>"
+            + (
+                f"<p><strong>Target Endpoint:</strong> <code>{_esc(finding.http_method or 'GET')} {_esc(finding.affected_url)}</code></p>"
+                if finding.affected_url
+                else ""
+            )
+            + f"<p><strong>Description:</strong> {_esc(finding.description)}</p>"
+            f"<p><strong>Observed Behavior:</strong> {_esc(finding.observed_behavior)}</p>"
+            f"<p><strong>Expected Behavior:</strong> {_esc(finding.expected_behavior)}</p>"
+            f"<p><strong>Potential Impact:</strong> {_esc(finding.potential_impact)}</p>"
+            f"<p><strong>Remediation:</strong> {_esc(finding.remediation)}</p>"
+            f"<pre class='evidence-box'>{_esc(evidence_str)}</pre>"
+            "</div></div>"
+        )
+
+    remediation_html = ""
+    rem_ver = summary.get("remediation_verification")
+    if isinstance(rem_ver, dict):
+        remediation_html = (
+            "<section><h2>Remediation Verification Summary</h2>"
+            "<p>"
+            f"Checked: <strong>{_esc(rem_ver.get('total_checked', 0))}</strong> | "
+            f"Verified Fixed: <strong>{_esc(rem_ver.get('verified_fixed_count', 0))}</strong> | "
+            f"Partially Mitigated: <strong>{_esc(rem_ver.get('partially_mitigated_count', 0))}</strong> | "
+            f"Still Present: <strong>{_esc(rem_ver.get('still_present_count', 0))}</strong> | "
+            f"Regressed: <strong>{_esc(rem_ver.get('regressed_count', 0))}</strong> | "
+            f"Remediation Rate: <strong>{_esc(rem_ver.get('remediation_rate_percent', 100.0))}%</strong>"
+            "</p></section>"
+        )
+
+    errors_html = (
+        "<ul>" + "".join(f"<li>{_esc(err)}</li>" for err in report_errors) + "</ul>"
+        if report_errors
+        else "<p>No scan errors recorded.</p>"
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
+<title>{_esc(SCANNER_NAME)} Security Assessment Report — {_esc(target)}</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; line-height: 1.5; }}
+  .container {{ max-width: 1180px; margin: 0 auto; }}
+  header {{ border-bottom: 2px solid #1e293b; padding-bottom: 16px; margin-bottom: 24px; }}
+  h1 {{ color: #38bdf8; margin: 0 0 8px 0; font-size: 26px; }}
+  h2 {{ color: #f8fafc; border-bottom: 1px solid #334155; padding-bottom: 8px; margin-top: 28px; font-size: 19px; }}
+  .meta-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; background: #1e293b; padding: 16px; border-radius: 8px; }}
+  .sev-grid {{ display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; margin-top: 14px; }}
+  .sev-box {{ background: #1e293b; padding: 12px; border-radius: 6px; text-align: center; border-top: 4px solid #475569; }}
+  .sev-box strong {{ display: block; font-size: 22px; }}
+  table {{ width: 100%; border-collapse: collapse; margin-top: 12px; background: #1e293b; border-radius: 6px; overflow: hidden; }}
+  th, td {{ padding: 10px 12px; text-align: left; border-bottom: 1px solid #334155; font-size: 13.5px; }}
+  th {{ background: #0f172a; color: #94a3b8; font-weight: 600; }}
+  .badge {{ display: inline-block; padding: 2px 8px; border-radius: 4px; color: #fff; font-weight: 600; font-size: 12px; }}
+  .tier-pill {{ float: right; font-size: 12px; color: #94a3b8; }}
+  .card {{ background: #1e293b; border: 1px solid #334155; border-radius: 8px; margin-bottom: 16px; overflow: hidden; }}
+  .card-header {{ background: #0f172a; padding: 12px 16px; border-bottom: 1px solid #334155; }}
+  .card-body {{ padding: 14px 16px; font-size: 14px; }}
+  .card-body p {{ margin: 6px 0; }}
+  .evidence-box {{ background: #020617; color: #38bdf8; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 12.5px; margin-top: 8px; }}
+  code {{ background: #020617; padding: 2px 5px; border-radius: 4px; color: #7dd3fc; font-size: 12.5px; }}
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <h1>SCAN CRAWL ({_esc(SCANNER_NAME)} v{_esc(SCANNER_VERSION)}) — Offline Security Assessment Report</h1>
+    <div class="meta-grid">
+      <div><strong>Target:</strong> <code>{_esc(target)}</code></div>
+      <div><strong>Generated (UTC):</strong> <code>{_esc(generated_utc)}</code></div>
+      <div><strong>Profile:</strong> <code>{_esc(summary.get('profile', 'standard'))}</code></div>
+      <div><strong>Active Checks:</strong> <code>{'enabled' if summary.get('active_checks_enabled') else 'disabled'}</code></div>
+      <div><strong>HTTP Requests:</strong> <code>{_esc(summary.get('http_requests', 0))}</code></div>
+      <div><strong>Validated IPs:</strong> <code>{_esc(', '.join(summary.get('resolved_addresses') or []) or 'none')}</code></div>
+    </div>
+  </header>
+
+  <section>
+    <h2>Executive Severity & Verification Summary</h2>
+    <div class="sev-grid">
+      <div class="sev-box" style="border-color:#dc2626"><span>Critical</span><strong>{_esc(sev_counts.get('Critical', 0))}</strong></div>
+      <div class="sev-box" style="border-color:#ea580c"><span>High</span><strong>{_esc(sev_counts.get('High', 0))}</strong></div>
+      <div class="sev-box" style="border-color:#d97706"><span>Medium</span><strong>{_esc(sev_counts.get('Medium', 0))}</strong></div>
+      <div class="sev-box" style="border-color:#2563eb"><span>Low</span><strong>{_esc(sev_counts.get('Low', 0))}</strong></div>
+      <div class="sev-box" style="border-color:#475569"><span>Info</span><strong>{_esc(sev_counts.get('Informational', 0))}</strong></div>
+      <div class="sev-box" style="border-color:#38bdf8"><span>Total</span><strong>{_esc(summary.get('total_findings', 0))}</strong></div>
+    </div>
+    <p style="margin-top:12px;">
+      <strong>Verification Tiers:</strong>
+      Confirmed: <code>{_esc(tier_counts.get('confirmed', 0))}</code> |
+      Strongly Suspected: <code>{_esc(tier_counts.get('strongly_suspected', 0))}</code> |
+      Potential: <code>{_esc(tier_counts.get('potential', 0))}</code> |
+      Informational: <code>{_esc(tier_counts.get('informational', 0))}</code> |
+      Requires Manual Validation: <code>{_esc(tier_counts.get('requires_manual_validation', 0))}</code>
+    </p>
+  </section>
+
+  <section>
+    <h2>Attack-Surface & Discovery Coverage</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Pages Discovered</th>
+          <th>Pages Inspected</th>
+          <th>Forms</th>
+          <th>JS Files</th>
+          <th>Source Maps</th>
+          <th>API Specs</th>
+          <th>API Routes</th>
+          <th>External Skipped</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>{_esc(cov.get('pages_discovered_count', 0))}</td>
+          <td>{_esc(cov.get('pages_inspected_count', 0))}</td>
+          <td>{_esc(cov.get('forms_discovered_count', 0))}</td>
+          <td>{_esc(cov.get('js_files_analyzed_count', 0))}</td>
+          <td>{_esc(cov.get('source_maps_analyzed_count', 0))}</td>
+          <td>{_esc(cov.get('api_specs_discovered_count', 0))}</td>
+          <td>{_esc(cov.get('api_routes_discovered_count', 0))}</td>
+          <td>{_esc(cov.get('skipped_external_urls_count', 0))}</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  {remediation_html}
+
+  <section>
+    <h2>Prioritized Findings Overview</h2>
+    {("<table><thead><tr><th>ID</th><th>Severity</th><th>Confidence</th><th>Verification Tier</th><th>Risk Score</th><th>Category</th><th>Title</th></tr></thead><tbody>" + "".join(finding_rows_html) + "</tbody></table>") if finding_rows_html else "<p>No findings recorded by the checks that ran.</p>"}
+  </section>
+
+  <section>
+    <h2>Detailed Finding Evidence & Remediation</h2>
+    {"".join(finding_cards_html) if finding_cards_html else "<p>No structured findings were recorded.</p>"}
+  </section>
+
+  <section>
+    <h2>Errors and Warnings</h2>
+    {errors_html}
+  </section>
+</div>
+</body>
+</html>
+"""
+

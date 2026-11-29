@@ -19,11 +19,17 @@ A cross-platform Python tool (`SCAN CRAWL`, v2.3.0) for authorized, scope-bounde
   - **Port Discovery**: Runs `nmap -n -sV` (with IPv4/IPv6 batching) on validated IPs and approved ports (`80, 443, 8080, 8000, 3000, 5000` plus target port), or a Python socket fallback (also checking `22` and `3306`).
   - **SQL Injection Indicator (`sqlmap`)**: Runs bounded `sqlmap` only for IP-literal targets (`--batch --level=1 --risk=1 --ignore-redirects`).
   - **Built-in Path Check**: Sends same-origin `GET` requests for 9 common administrative/sensitive paths. External `dirb` is deliberately not launched because its redirect traffic cannot be constrained to the approved origin.
-- **Structured Findings & Enterprise Reporting**: Emits stable finding IDs, independent severity/confidence levels, validation status, lifecycle/triage state, CWE & OWASP mappings, redacted evidence, crawl/JS/API/application-intelligence coverage metrics, correlation clusters, OWASP coverage matrix, baseline diffs, scan history trends, explicit scan limitations, and **TXT**, **JSON**, **SARIF 2.1.0** (with native `suppressions` for active risk acceptances), and **Markdown** reports with accepted-risk-aware CI gating (`--fail-on`, `--fail-on-regression`).
+- **Structured Findings & Enterprise Reporting**: Emits stable finding IDs, independent severity/confidence levels, validation status, 5-tier verification classification (`confirmed`, `strongly_suspected`, `potential`, `informational`, `requires_manual_validation`), risk prioritization (`0`–`100` score and `P1-Immediate`..`P5-Informational` bands), lifecycle/triage state, CWE, OWASP & company policy mappings, redacted evidence, attack-surface inventory, DNS security (SPF/DMARC/CAA/DNSSEC), GraphQL discovery, advanced TLS posture, remediation verification, historical run comparison, hash-chained audit trail, and **TXT**, **JSON**, **SARIF 2.1.0**, **Markdown**, and **self-contained offline HTML (`--format html` / `all-html`)** reports.
+- **Modular Company-Authorized Assessment Suite (122 Capabilities)**:
+  - **Authentication & Role-Based Access (`auth_assessment.py`)**: Approved test account login workflows, encrypted session/cookie/token management, bearer tokens, custom auth headers, multi-identity role isolation (`customer`, `employee`, `administrator`), role-based access testing, session expiration detection, and logout/session invalidation checks.
+  - **MFA Security Assessment (`mfa_assessment.py`)**: RFC 6238 TOTP generation, manual operator OTP callback, configurable MFA workflows, and controlled checks for MFA step-skip bypass, expired OTP acceptance, single-code replay, and session rotation without brute-force attacks.
+  - **Optional Contained Browser & Dynamic JS Assessment (`browser_assessment.py`, `dynamic_js_analyzer.py`)**: Optional Playwright headless browser integration with deterministic DOM/SPA fallback (`is_playwright_available()`), strict `BrowserRequestInterceptor` blocking third-party scripts/iframes/WebSockets, SPA route discovery, DOM XSS source-to-sink and synthetic canary tracking, `postMessage` origin checks, Web Storage (`localStorage`/`sessionStorage`) token inspection, and bounded screenshot evidence.
+  - **Controlled Form, API & Business-Logic Testing (`form_assessment.py`, `api_testing.py`, `business_logic.py`)**: Synthetic test-data isolation (`scancrawl-test-*`), HTML5 vs server-side validation checks, active CSRF verification, OpenAPI test case generation, BOLA/IDOR ownership checks, mass-assignment/privilege escalation checks, price/quantity integrity checks, multi-step workflow sequencing, and safe bounded rate-limit checks — with automatic blocking of destructive, deletion, and financial operations.
+  - **Credential Classification & Data Protection (`credential_assessment.py`, `evidence.py`, `network_containment.py`)**: Shannon entropy & placeholder false-positive filtering, zero-knowledge redaction, strict prohibition on testing response-discovered credentials, `CredentialVault` (PBKDF2-HMAC-SHA256 + CTR-HMAC authenticated encryption in memory/temp storage), `SecureTempWorkspace` (`0o700`/`0o600` permissions with zero-fill wipe), `0o600` report access controls, crash recovery checkpoints, resource/disk budgets, and a cryptographically hash-chained `AuditTrailLedger`.
 
 ## Quick Start — Interactive Terminal Workflow
 
-SCAN CRAWL now launches directly into an interactive terminal application with **one command** on every supported platform — no complex Python commands or URL arguments required:
+SCAN CRAWL launches directly into an interactive terminal application with **one command** on every supported platform — no complex Python commands or URL arguments required:
 
 1. **Install once** using your platform's installer (`bash install-termux.sh`, `install.bat`, `install.ps1`, or `./install.sh`).
 2. **Launch with one command** (no URL needed):
@@ -35,7 +41,7 @@ SCAN CRAWL now launches directly into an interactive terminal application with *
 3. **Enter a target URL** at the `Target URL:` prompt (include `http://` or `https://`, e.g., `https://example.com`). Invalid or out-of-scope URLs are explained cleanly so you can retry without silently changing the target. Built-in interactive commands are also available directly at the prompt: `help`, `profile <standard|quick|deep|api-focused|ci>`, `env`, `reports`, and `exit`.
 4. **Confirm authorization** at `Do you have permission to assess this target? [y/N]:` — scanning starts **automatically** as soon as you confirm (`y` / `yes`).
 5. **Monitor live progress**: watch real stage-by-stage progress (`0%`–`100%`), elapsed time, requests completed, pages discovered, and findings identified while the large `SCAN CRAWL` banner remains preserved at the top. Interrupted, unreachable, or stopped-early scans never falsely show `100%` or `COMPLETED` and preserve partial findings in clearly labelled partial reports.
-6. **Review findings & locate exact reports**: when finished, SCAN CRAWL displays the severity breakdown, a **Top Findings Preview**, and exact **absolute paths** to a unique, non-overwriting report directory (e.g., `<project>/reports/scan_2026-11-29_001`) and every generated format (**TXT**, **JSON**, **SARIF**, **Markdown**).
+6. **Review findings & locate exact reports**: when finished, SCAN CRAWL displays the severity breakdown, a **Top Findings Preview**, and exact **absolute paths** to a unique, non-overwriting report directory (e.g., `<project>/reports/scan_2026-11-29_001`) and every generated format (**TXT**, **JSON**, **SARIF**, **Markdown**, and optional **HTML**).
 7. **Post-scan actions**: choose `[1] View report location` (with optional opt-in folder opener where supported), `[2] Run another scan` (resets state and creates a new unique `scan_YYYY-MM-DD_NNN` directory without overwriting prior reports), `[3] Exit`, or `[4] View findings details` (inspect every finding's severity, CWE, URL, and remediation right in the terminal).
 
 *(All direct CLI & CI/CD flags remain 100% supported whenever you pass a target URL on the command line.)*
@@ -209,7 +215,7 @@ python start.py https://your-authorized-host.example \
 
 # Compare a subsequent scan against the baseline with profile, triage ledger, and history tracking
 python start.py https://your-authorized-host.example \
-  --authorized --profile ci --output-dir ./reports --format all \
+  --authorized --profile ci --output-dir ./reports --format all-html \
   --baseline ./baselines/prod-baseline.json \
   --triage-file ./security/triage.json \
   --history-dir ./security/history \
@@ -222,15 +228,18 @@ python start.py https://your-authorized-host.example \
 - `--profile NAME`: Select a reusable scan preset: `standard` (default), `quick`, `deep`, `ci`, or `api-focused`. Precedence is always `CLI > --config > --profile > defaults`, while all hard safety ceilings remain enforced.
 - `--config PATH`: Load non-authorization scan settings from a local JSON file (max 256 KiB, rejects unknown keys and strictly forbids `authorized`).
 - `--active`: Opt into Nmap/socket port checks, SQLMap (IP-literal targets only), and built-in path checks.
-- `--allow-private`: Opt into explicit RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and RFC4193 ULA (`fc00::/7`) private destinations (loopback, link-local, multicast, unspecified, `0.0.0.0/8`, IANA special-use/benchmarking/ORCHID/CGNAT/NAT64/6to4/Teredo, and embedded non-routable IPv4-mapped IPv6 addresses remain strictly blocked).
+- `--enable-module LIST`: Comma-separated list of specific active assessment modules to permit when `--active` is set.
+- `--additional-origin URL`: Explicitly approve an additional in-scope origin (`scheme://host[:port]`) for multi-origin applications (unapproved subdomains remain isolated and blocked).
+- `--allow-private`: Opt into explicit RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and RFC4193 ULA (`fc00::/7`) private destinations (loopback, link-local, cloud metadata `169.254.169.254` / `fd00:ec2::254`, multicast, unspecified, `0.0.0.0/8`, IANA special-use/benchmarking/ORCHID/CGNAT/NAT64/6to4/Teredo, and embedded non-routable IPv4-mapped IPv6 addresses remain strictly blocked).
 - `--output-dir DIR`: Output directory for generated reports (default: `.`).
-- `--format LIST`: Comma-separated subset of `txt,json,sarif,md` or `all` (default from profile: `txt,json`).
+- `--format LIST`: Comma-separated subset of `txt,json,sarif,md,html`, `all` (`txt,json,sarif,md`), or `all-html` (`txt,json,sarif,md,html`) (default from profile: `txt,json`).
 - `--fail-on LEVEL`: Exit with status `2` if any active (non-accepted-risk) finding meets or exceeds `informational`, `low`, `medium`, `high`, or `critical` (default: `none`).
 - `--baseline PATH`: Compare current findings against a sanitized baseline JSON file.
 - `--save-baseline PATH`: Save a sanitized baseline JSON snapshot (no raw evidence or credentials).
 - `--fail-on-regression`: Exit with status `2` if active new or severity-escalated findings appear relative to `--baseline`.
+- `--verify-remediation`: Explicitly verify remediation status (`verified_fixed`, `partially_mitigated`, `still_present`, `regressed`) against `--baseline` or `--history-dir`.
 - `--triage-file PATH`: Load a local JSON triage/risk-acceptance ledger (`entries` list with `finding_id`, `status`, `reason`, optional `owner`, `ticket`, and ISO-8601 `expires_at`). Active `accepted_risk` entries emit SARIF 2.1.0 `suppressions` and are excluded from CI gate failure counts; expired risk acceptances automatically transition to `reopened`.
-- `--history-dir DIR`: Persist sanitized per-target scan history JSON snapshots (bounded to 50 runs/target, zero raw evidence or credentials) to track resolved and reopened findings across runs.
+- `--history-dir DIR`: Persist sanitized per-target scan history JSON snapshots and update `central_history_index.json` across targets (bounded to 50 runs/target, zero raw evidence or credentials) to track resolved and reopened findings across runs.
 - `--max-requests N`: Cap built-in HTTP requests per scan (`1`–`100`, default from profile: `40`).
 - `--timeout SECONDS`: Cap overall scan wall-clock time (`1`–`600`, default from profile: `600`).
 - `--no-crawl`: Disable same-origin multi-page crawling and inspect only the landing page.
@@ -238,6 +247,9 @@ python start.py https://your-authorized-host.example \
 - `--max-pages N`: Maximum crawled HTML pages (`1`–`30`, default from profile: `8`).
 - `--no-js-analysis`: Disable static JavaScript and source-map analysis.
 - `--no-api-discovery`: Disable static OpenAPI/Swagger API discovery.
+- `--no-dns-security`: Disable passive SPF/DMARC/CAA/DNSSEC domain posture evaluation.
+- `--no-graphql-check`: Disable same-origin GraphQL endpoint & introspection discovery.
+- `--enable-browser`: Enable optional contained Playwright / DOM browser assessment within the approved scope.
 - `--authorization-ref TEXT`: Optional ticket/change authorization reference recorded in reports.
 - `--assessor TEXT`: Optional assessor/team identifier recorded in reports.
 - `--no-banner`: Suppress the startup ASCII banner.
@@ -246,14 +258,13 @@ python start.py https://your-authorized-host.example \
 - `--non-interactive`: Disable interactive mode and require target URL and `--authorized` on the command line (useful for automation).
 
 ## Scope & Safety Controls
-- **Origin & Method Enforcement**: Single normalized scheme/hostname/port origin only; embedded URL credentials (including empty `@` authority) are rejected, and case-insensitive `Host` header overrides are stripped. Only bodyless `GET` and `OPTIONS` HTTP requests are permitted. The crawler, JS analyzer, and API discovery modules share the scanner's scope policy, never follow external links or external source maps, never submit forms, never execute JavaScript, never test discovered credentials, and never invoke discovered API routes.
-- **DNS Validation, Cross-Version IPv6 & IP Pinning**: DNS resolution runs in a bounded helper subprocess with a 5-second timeout (IP-literal targets skip the DNS helper). Targets may resolve to at most 16 validated IPs. IPv4-mapped IPv6 addresses are unwrapped before reserve checks and formatted canonically (`::ffff:x.x.x.x`) across Python 3.10–3.14. Built-in HTTP/TLS requests connect to a validated IP while preserving the approved hostname for `Host`, TLS SNI, and CA-verified certificate hostname checks. Any DNS change mid-scan aborts remaining checks immediately while writing diagnostic reports.
-- **Proxy, Redirect & Resource Caps**: Environment proxies are disabled (`trust_env = False`), TLS verification is enforced, and redirects follow at most 3 same-origin hops (malformed `Location` headers safely stop redirect following without crashing). Response bodies are streamed and capped at 2 MiB; scans are bounded by request count, crawl depth/page/resource caps, JS file/total byte caps (512 KiB/file, 2 MiB total), API spec size caps (1 MiB), and wall-clock deadline.
-- **Bounded Subprocesses**: External tools run without a shell (`shell=False`), closed stdin, 1 MiB combined stdout/stderr cap, per-tool timeouts (60s Nmap, 300s SQLMap bounded by overall deadline), and unconditional process-tree cleanup (POSIX `os.killpg` teardown in `finally:` even after parent exit so grandchildren cannot orphan or hang pipes; Windows kill-on-close Job Objects with `CreateToolhelp32Snapshot`/`OpenThread`/`ResumeThread`). SQLMap writes only to a temporary workspace polled against a 64 MiB threshold and cleaned up afterward.
-- **Note on Infrastructure Isolation**: Application-level DNS validation and IP pinning are not a substitute for OS/network egress firewalls when launching external tools (`nmap`, `sqlmap`).
+- **Origin, Subdomain Isolation & Method Enforcement**: Single normalized scheme/hostname/port origin by default (plus any explicitly approved `--additional-origin`); unapproved subdomains, third-party CDN/analytics domains, external form actions, third-party iframes, and unauthorized WebSocket endpoints are strictly blocked and logged in `scope_escape_events`. Embedded URL credentials (including empty `@` authority) are rejected, and case-insensitive `Host` header overrides are stripped. By default only bodyless `GET` and `OPTIONS` HTTP requests are permitted; state-changing operations require explicit active-mode and module permissions, and destructive/financial operations are blocked automatically.
+- **DNS Validation, Cloud Metadata Blocking, Cross-Version IPv6 & IP Pinning**: DNS resolution runs in a bounded helper subprocess with a 5-second timeout (IP-literal targets skip the DNS helper). Cloud metadata endpoints (`169.254.169.254`, `169.254.170.2`, `100.100.100.200`, `fd00:ec2::254`, `metadata.google.internal`) are unconditionally blocked even when `--allow-private` is enabled. Targets may resolve to at most 16 validated IPs. IPv4-mapped IPv6 addresses are unwrapped before reserve checks and formatted canonically (`::ffff:x.x.x.x`) across Python 3.10–3.14. Built-in HTTP/TLS requests connect to a validated IP while preserving the approved hostname for `Host`, TLS SNI, and CA-verified certificate hostname checks. Any DNS change mid-scan aborts remaining checks immediately while writing diagnostic reports.
+- **Proxy, Redirect & Resource Caps**: Environment proxies are disabled (`trust_env = False`), TLS verification is enforced, and redirects follow at most 3 same-origin hops (malformed `Location` headers safely stop redirect following without crashing). Response bodies are streamed and capped at 2 MiB; scans are bounded by request count, crawl depth/page/resource caps, JS file/total byte caps (512 KiB/file, 2 MiB total), API spec size caps (1 MiB), artifact disk budgets (32 MiB cap, 16 MiB free-disk floor), and wall-clock deadline.
+- **Bounded Subprocesses & External Tool Validation**: External tools (`nmap`, `sqlmap`) are pre-validated against `ActiveSafetyController.validate_external_tool_invocation()` and run without a shell (`shell=False`), closed stdin, 1 MiB combined stdout/stderr cap, per-tool timeouts (60s Nmap, 300s SQLMap bounded by overall deadline), and unconditional process-tree cleanup.
 
 ## Output & Testing
-Reports are written as `report_<safe-host>_<port>.{txt,json,sarif,md}` inside `--output-dir`. Query strings, URL fragments, embedded userinfo, `Authorization` (`Bearer` & `Basic`), `Cookie`/`Set-Cookie`, `X-Api-Key`, and matched credential values are redacted from logs, errors, and finding fields. Structured findings are capped at 500 (prioritizing higher-severity findings over lower-severity observations and reporting truncation explicitly), deduplicated by deterministic ID, and include assessment coverage metrics, OWASP coverage matrix, correlation clusters, optional baseline diffs, and explicit scan limitations.
+Reports are written as `report_<safe-host>_<port>.{txt,json,sarif,md,html}` inside `--output-dir` with owner-only `0o600` permissions applied automatically where supported. Query strings, URL fragments, embedded userinfo, `Authorization` (`Bearer` & `Basic`), `Cookie`/`Set-Cookie`, `X-Api-Key`, TOTP seeds, and matched credential values are redacted from logs, errors, evidence, and finding fields.
 
 ### Exit Codes
 - `0`: Scan completed (and no `--fail-on` or `--fail-on-regression` gate triggered).
@@ -261,9 +272,9 @@ Reports are written as `report_<safe-host>_<port>.{txt,json,sarif,md}` inside `-
 - `2`: Policy gate triggered (`--fail-on` severity threshold exceeded or `--fail-on-regression` detected new/escalated findings).
 
 ### Known Scope & Assessment Limitations
-- **Static & Unauthenticated**: Does not execute client-side JavaScript (no headless browser rendering — evaluated and intentionally deferred to avoid heavyweight browser dependencies and untrusted JS execution), log in / submit forms, probe discovered API operations, or test candidate secret values.
+- **Optional Playwright Browser**: Headless browser rendering via `playwright` is strictly optional (`--enable-browser`); when `playwright` is not installed, `BrowserAutomationEngine` uses its deterministic `controlled_dom_adapter` so Termux, Windows, Ubuntu, and Kali work without heavyweight browser downloads.
 - **YAML OpenAPI Parsing**: Uses `yaml.safe_load` when optional `PyYAML` is installed, or the built-in bounded YAML subset parser (`parse_safe_yaml_subset`) when running purely from `requirements.txt`.
-- **Optional External Tools**: `nmap`, `sqlmap`, `toilet`, `figlet`, and `lolcat` are optional; passive scans run cleanly without any external tools installed. The startup and interactive interface automatically use `toilet` (or `figlet`) with `lolcat` gradient colouring when installed, and fall back seamlessly to a large built-in Python ASCII block banner (wide single-line on desktop terminals, stacked `SCAN` / `CRAWL` on narrow Android Termux screens) when they are unavailable.
+- **Optional External Tools**: `nmap`, `sqlmap`, `toilet`, `figlet`, and `lolcat` are optional; passive scans run cleanly without any external tools installed.
 
 Run the local test suite (controlled local/loopback/local-CA fixtures only):
 ```bash
@@ -271,3 +282,4 @@ python -m unittest discover -s . -p "test_*.py" -v
 ```
 
 **Disclaimer:** Use only on systems you own or have explicit permission to assess. A clean first-pass scan does not prove an application is secure.
+

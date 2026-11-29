@@ -1,0 +1,605 @@
+"""Extended asset discovery and assessment modules (Part C Items #113-#116).
+
+Implements:
+- #113 Attack-surface inventory: consolidates pages, dynamic SPA routes, forms,
+  external JS files, source maps, OpenAPI specs & routes, GraphQL endpoints,
+  WebSockets, third-party origins, open ports, and fingerprinted technologies.
+- #114 DNS security assessment: evaluates SPF, DMARC, CAA, and DNSSEC posture
+  using safe resolver callbacks or bounded standard DNS TXT/CAA queries.
+- #115 GraphQL discovery: identifies same-origin GraphQL endpoints and detects
+  unrestricted schema introspection using safe read-only queries.
+- #116 Advanced TLS assessment: evaluates TLS protocol version, forward secrecy,
+  AEAD cipher strength, ALPN, certificate key/signature strength, and SAN posture.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import ipaddress
+import json
+import re
+import shutil
+import subprocess
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from urllib.parse import urljoin, urlparse
+
+from findings import (
+    Confidence,
+    Finding,
+    FindingCategory,
+    Severity,
+    ValidationStatus,
+    create_finding,
+)
+from scope import ScopePolicy, ScopeViolation
+
+
+GRAPHQL_CANDIDATE_PATHS: Tuple[str, ...] = (
+    "/graphql",
+    "/api/graphql",
+    "/v1/graphql",
+    "/query",
+)
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def _default_dns_txt_lookup(qname: str, record_type: str = "TXT", timeout: float = 3.0) -> Tuple[List[str], bool]:
+    """Perform a bounded local DNS lookup using `dig` or `nslookup` when available.
+
+    Returns `(records, dnssec_authenticated_flag)`.
+    Never raises on missing system utilities or offline test environments.
+    """
+    dig_bin = shutil.which("dig")
+    if dig_bin:
+        try:
+            proc = subprocess.run(
+                [dig_bin, "+time=2", "+tries=1", "+dnssec", qname, record_type],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            output = proc.stdout or ""
+            ad_flag = bool(re.search(r"flags:[^;]*\bad\b", output, re.IGNORECASE)) or "RRSIG" in output
+            records: List[str] = []
+            for line in output.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith(";"):
+                    continue
+                if f"\t{record_type}\t" in stripped or f" {record_type} " in stripped:
+                    parts = stripped.split(record_type, 1)
+                    if len(parts) == 2:
+                        val = parts[1].strip().strip('"')
+                        if val:
+                            records.append(val)
+            return records, ad_flag
+        except Exception:
+            return [], False
+    return [], False
+
+
+def assess_dns_security(
+    hostname: str,
+    *,
+    resolver: Optional[Callable[[str, str], Tuple[List[str], bool]]] = None,
+    perform_network_lookup: bool = True,
+) -> Tuple[Dict[str, Any], List[Finding]]:
+    """Evaluate SPF, DMARC, CAA, and DNSSEC configuration for `hostname` (#114)."""
+    clean_host = (hostname or "").strip().lower().rstrip(".")
+    findings: List[Finding] = []
+    if not clean_host or _is_ip_literal(clean_host) or clean_host in {"localhost", "test.local"}:
+        return (
+            {
+                "hostname": clean_host,
+                "status": "skipped",
+                "reason": "IP literal or local hostname does not carry public SPF/DMARC/CAA/DNSSEC records.",
+                "spf": {"present": False, "record": None, "policy": "not_applicable"},
+                "dmarc": {"present": False, "record": None, "policy": "not_applicable"},
+                "caa": {"present": False, "records": []},
+                "dnssec": {"enabled": False},
+            },
+            findings,
+        )
+
+    lookup_fn = resolver or (_default_dns_txt_lookup if perform_network_lookup else (lambda _q, _t: ([], False)))
+
+    txt_records, dnssec_txt = lookup_fn(clean_host, "TXT")
+    dmarc_records, dnssec_dmarc = lookup_fn(f"_dmarc.{clean_host}", "TXT")
+    caa_records, dnssec_caa = lookup_fn(clean_host, "CAA")
+    dnssec_enabled = bool(dnssec_txt or dnssec_dmarc or dnssec_caa)
+
+    # 1. SPF assessment
+    spf_records = [rec for rec in txt_records if "v=spf1" in rec.lower()]
+    spf_record = spf_records[0] if spf_records else None
+    spf_policy = "missing"
+    if spf_record:
+        lowered = spf_record.lower()
+        if "+all" in lowered:
+            spf_policy = "pass_all_insecure"
+            findings.append(
+                create_finding(
+                    category=FindingCategory.DNS,
+                    severity=Severity.HIGH,
+                    confidence=Confidence.HIGH,
+                    title="Overly Permissive SPF Record (+all)",
+                    description=(
+                        f"Domain '{clean_host}' publishes an SPF record ending with '+all', "
+                        "allowing any mail server on the internet to send email on behalf of the domain."
+                    ),
+                    cwe="CWE-290",
+                    affected_url=f"https://{clean_host}",
+                    http_method=None,
+                    evidence={"hostname": clean_host, "spf_record": spf_record},
+                    expected_behavior="SPF record restricts authorized mail senders and terminates with '-all' or '~all'.",
+                    observed_behavior=f"SPF record '{spf_record}' terminates with '+all'.",
+                    potential_impact="Attackers can spoof email from the domain without SPF rejection.",
+                    remediation="Replace '+all' with '-all' (hard fail) or '~all' (soft fail) in the SPF TXT record.",
+                    validation_status=ValidationStatus.CONFIRMED,
+                    deduplication_key=f"dns:spf_pass_all:{clean_host}",
+                )
+            )
+        elif "-all" in lowered:
+            spf_policy = "hard_fail"
+        elif "~all" in lowered:
+            spf_policy = "soft_fail"
+        elif "?all" in lowered:
+            spf_policy = "neutral"
+            findings.append(
+                create_finding(
+                    category=FindingCategory.DNS,
+                    severity=Severity.LOW,
+                    confidence=Confidence.HIGH,
+                    title="Neutral SPF Policy (?all)",
+                    description=f"Domain '{clean_host}' uses a neutral SPF policy ('?all') that does not prevent spoofing.",
+                    cwe="CWE-290",
+                    affected_url=f"https://{clean_host}",
+                    http_method=None,
+                    evidence={"hostname": clean_host, "spf_record": spf_record},
+                    expected_behavior="SPF record terminates with '~all' or '-all'.",
+                    observed_behavior=f"SPF record '{spf_record}' uses '?all'.",
+                    potential_impact="Unlisted mail servers are treated neutrally rather than failing SPF validation.",
+                    remediation="Tighten the SPF policy to '~all' or '-all'.",
+                    validation_status=ValidationStatus.CONFIRMED,
+                    deduplication_key=f"dns:spf_neutral:{clean_host}",
+                )
+            )
+        else:
+            spf_policy = "present_without_all"
+    else:
+        findings.append(
+            create_finding(
+                category=FindingCategory.DNS,
+                severity=Severity.LOW,
+                confidence=Confidence.MEDIUM,
+                title="Missing SPF Record",
+                description=f"No SPF (v=spf1) TXT record was observed for '{clean_host}'.",
+                cwe="CWE-290",
+                affected_url=f"https://{clean_host}",
+                http_method=None,
+                evidence={"hostname": clean_host, "query": f"TXT {clean_host}"},
+                expected_behavior="Domain publishes an SPF TXT record defining authorized mail senders.",
+                observed_behavior=f"No v=spf1 TXT record returned for '{clean_host}'.",
+                potential_impact="Increased risk of domain email spoofing if not protected by DMARC/SPF.",
+                remediation="Publish a valid SPF TXT record (e.g. 'v=spf1 -all' if the domain sends no mail).",
+                validation_status=ValidationStatus.INFORMATIONAL,
+                deduplication_key=f"dns:spf_missing:{clean_host}",
+            )
+        )
+
+    # 2. DMARC assessment
+    valid_dmarc = [rec for rec in dmarc_records if "v=dmarc1" in rec.lower()]
+    dmarc_record = valid_dmarc[0] if valid_dmarc else None
+    dmarc_policy = "missing"
+    if dmarc_record:
+        match = re.search(r"\bp\s*=\s*([a-zA-Z]+)", dmarc_record, re.IGNORECASE)
+        dmarc_policy = match.group(1).lower() if match else "unspecified"
+        if dmarc_policy == "none":
+            findings.append(
+                create_finding(
+                    category=FindingCategory.DNS,
+                    severity=Severity.LOW,
+                    confidence=Confidence.HIGH,
+                    title="DMARC Policy Set to Monitoring Only (p=none)",
+                    description=(
+                        f"DMARC record for '_dmarc.{clean_host}' is configured with 'p=none', "
+                        "which monitors but does not quarantine or reject spoofed emails."
+                    ),
+                    cwe="CWE-290",
+                    affected_url=f"https://{clean_host}",
+                    http_method=None,
+                    evidence={"hostname": clean_host, "dmarc_record": dmarc_record},
+                    expected_behavior="DMARC policy enforces 'p=quarantine' or 'p=reject'.",
+                    observed_behavior=f"DMARC record '{dmarc_record}' uses p=none.",
+                    potential_impact="Spoofed emails failing SPF/DKIM alignment are still delivered to recipients.",
+                    remediation="Transition DMARC enforcement to 'p=quarantine' or 'p=reject' once legitimate senders are aligned.",
+                    validation_status=ValidationStatus.CONFIRMED,
+                    deduplication_key=f"dns:dmarc_none:{clean_host}",
+                )
+            )
+    else:
+        findings.append(
+            create_finding(
+                category=FindingCategory.DNS,
+                severity=Severity.LOW,
+                confidence=Confidence.MEDIUM,
+                title="Missing DMARC Record",
+                description=f"No DMARC TXT record was found at '_dmarc.{clean_host}'.",
+                cwe="CWE-290",
+                affected_url=f"https://{clean_host}",
+                http_method=None,
+                evidence={"hostname": clean_host, "query": f"TXT _dmarc.{clean_host}"},
+                expected_behavior="Domain publishes a DMARC policy at '_dmarc.<domain>'.",
+                observed_behavior=f"No v=DMARC1 TXT record returned for '_dmarc.{clean_host}'.",
+                potential_impact="Receivers lack domain-level policy instructions for handling unaligned email.",
+                remediation="Publish a DMARC record with 'v=DMARC1; p=quarantine;' or 'p=reject;'.",
+                validation_status=ValidationStatus.INFORMATIONAL,
+                deduplication_key=f"dns:dmarc_missing:{clean_host}",
+            )
+        )
+
+    # 3. CAA assessment
+    caa_clean = [rec.strip() for rec in caa_records if rec.strip()]
+    if not caa_clean:
+        findings.append(
+            create_finding(
+                category=FindingCategory.DNS,
+                severity=Severity.INFORMATIONAL,
+                confidence=Confidence.MEDIUM,
+                title="Missing DNS CAA Record",
+                description=f"Domain '{clean_host}' does not publish Certificate Authority Authorization (CAA) records.",
+                cwe="CWE-295",
+                affected_url=f"https://{clean_host}",
+                http_method=None,
+                evidence={"hostname": clean_host, "query": f"CAA {clean_host}"},
+                expected_behavior="Domain publishes DNS CAA records restricting certificate issuance to approved CAs.",
+                observed_behavior=f"CAA query on '{clean_host}' returned no records.",
+                potential_impact="Any publicly trusted CA could issue a certificate if domain validation were compromised.",
+                remediation="Publish DNS CAA records restricting which Certificate Authorities may issue TLS certificates.",
+                validation_status=ValidationStatus.INFORMATIONAL,
+                deduplication_key=f"dns:caa_missing:{clean_host}",
+            )
+        )
+
+    summary = {
+        "hostname": clean_host,
+        "status": "evaluated",
+        "spf": {
+            "present": bool(spf_record),
+            "record": spf_record,
+            "policy": spf_policy,
+        },
+        "dmarc": {
+            "present": bool(dmarc_record),
+            "record": dmarc_record,
+            "policy": dmarc_policy,
+        },
+        "caa": {
+            "present": bool(caa_clean),
+            "records": caa_clean,
+        },
+        "dnssec": {
+            "enabled": dnssec_enabled,
+        },
+    }
+    return summary, findings
+
+
+def _invoke_graphql_request(request_fn: Callable[..., Any], url: str) -> Any:
+    try:
+        return request_fn(url, method="GET")
+    except TypeError:
+        return request_fn("GET", url)
+
+
+def discover_graphql_endpoints(
+    base_url: str,
+    scope_policy: ScopePolicy,
+    request_fn: Callable[..., Any],
+    *,
+    extra_candidate_urls: Sequence[str] = (),
+) -> Tuple[Dict[str, Any], List[Finding]]:
+    """Probe same-origin candidate paths for GraphQL endpoints using safe read-only GET queries (#115)."""
+    findings: List[Finding] = []
+    discovered_endpoints: List[Dict[str, Any]] = []
+
+    candidates: List[str] = []
+    for rel_path in GRAPHQL_CANDIDATE_PATHS:
+        candidates.append(urljoin(base_url.rstrip("/") + "/", rel_path.lstrip("/")))
+    for extra in extra_candidate_urls:
+        if extra and "graphql" in extra.lower():
+            candidates.append(extra)
+
+    seen: set[str] = set()
+    for candidate_url in candidates:
+        base_candidate = candidate_url.split("?", 1)[0]
+        if base_candidate in seen:
+            continue
+        seen.add(base_candidate)
+
+        try:
+            scope_policy.validate_api_endpoint(base_candidate, base_url=base_url)
+        except ScopeViolation:
+            continue
+
+        sep = "&" if "?" in base_candidate else "?"
+        typename_url = f"{base_candidate}{sep}query=%7B__typename%7D"
+        resp = _invoke_graphql_request(request_fn, typename_url)
+        if resp is None:
+            continue
+
+        body_text = getattr(resp, "text", "") or ""
+        status_code = int(getattr(resp, "status_code", 0) or 0)
+        is_graphql = False
+        typename_confirmed = False
+        introspection_enabled = False
+
+        if status_code in (200, 400):
+            try:
+                parsed = json.loads(body_text)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                if "data" in parsed and isinstance(parsed.get("data"), dict) and "__typename" in parsed["data"]:
+                    is_graphql = True
+                    typename_confirmed = True
+                elif "errors" in parsed and isinstance(parsed.get("errors"), list):
+                    if any(
+                        isinstance(err, dict) and ("message" in err or "locations" in err)
+                        for err in parsed["errors"]
+                    ):
+                        is_graphql = True
+
+        if not is_graphql:
+            continue
+
+        # Check safe shallow introspection of schema types list only (never deep/recursive query)
+        introspection_url = f"{base_candidate}{sep}query=%7B__schema%7BqueryType%7Bname%7D%7D%7D"
+        intro_resp = _invoke_graphql_request(request_fn, introspection_url)
+        if intro_resp is not None and int(getattr(intro_resp, "status_code", 0) or 0) == 200:
+            try:
+                intro_json = json.loads(getattr(intro_resp, "text", "") or "")
+            except Exception:
+                intro_json = None
+            if (
+                isinstance(intro_json, dict)
+                and isinstance(intro_json.get("data"), dict)
+                and isinstance(intro_json["data"].get("__schema"), dict)
+            ):
+                introspection_enabled = True
+
+        endpoint_entry = {
+            "url": base_candidate,
+            "status_code": status_code,
+            "typename_confirmed": typename_confirmed,
+            "introspection_enabled": introspection_enabled,
+        }
+        discovered_endpoints.append(endpoint_entry)
+
+        if introspection_enabled:
+            findings.append(
+                create_finding(
+                    category=FindingCategory.GRAPHQL,
+                    severity=Severity.MEDIUM,
+                    confidence=Confidence.HIGH,
+                    title="GraphQL Schema Introspection Enabled",
+                    description=(
+                        f"GraphQL endpoint '{base_candidate}' responds to unauthenticated '__schema' "
+                        "introspection queries, exposing the backend schema structure."
+                    ),
+                    cwe="CWE-200",
+                    affected_url=base_candidate,
+                    http_method="GET",
+                    evidence={
+                        "endpoint": base_candidate,
+                        "query": "GET ?query={__schema{queryType{name}}}",
+                        "status_code": str(status_code),
+                    },
+                    expected_behavior="Production GraphQL endpoints disable unauthenticated schema introspection.",
+                    observed_behavior=f"Endpoint '{base_candidate}' returned data.__schema for unauthenticated query.",
+                    potential_impact="Attackers can enumerate all GraphQL queries, mutations, and object types.",
+                    remediation="Disable GraphQL schema introspection in production environments or restrict it to authenticated developers.",
+                    validation_status=ValidationStatus.CONFIRMED,
+                    deduplication_key=f"graphql:introspection:{base_candidate}",
+                )
+            )
+        else:
+            findings.append(
+                create_finding(
+                    category=FindingCategory.GRAPHQL,
+                    severity=Severity.INFORMATIONAL,
+                    confidence=Confidence.HIGH if typename_confirmed else Confidence.MEDIUM,
+                    title="GraphQL Endpoint Discovered",
+                    description=f"Same-origin GraphQL endpoint identified at '{base_candidate}'.",
+                    cwe="CWE-200",
+                    affected_url=base_candidate,
+                    http_method="GET",
+                    evidence={
+                        "endpoint": base_candidate,
+                        "status_code": str(status_code),
+                    },
+                    expected_behavior="GraphQL endpoints enforce query depth limits, cost analysis, and authorization.",
+                    observed_behavior=f"HTTP {status_code} response at '{base_candidate}' matched GraphQL envelope.",
+                    potential_impact="Informational discovery of GraphQL API surface.",
+                    remediation="Ensure query depth limits, query cost analysis, and field-level authorization are enforced.",
+                    validation_status=ValidationStatus.INFORMATIONAL,
+                    deduplication_key=f"graphql:endpoint:{base_candidate}",
+                )
+            )
+
+    return (
+        {
+            "endpoints_discovered": len(discovered_endpoints),
+            "endpoints": discovered_endpoints,
+        },
+        findings,
+    )
+
+
+def evaluate_advanced_tls_posture(tls_metadata: Optional[Dict[str, Any]], target_url: str) -> Tuple[Dict[str, Any], List[Finding]]:
+    """Evaluate advanced TLS posture from collected TLS connection metadata (#116)."""
+    findings: List[Finding] = []
+    if not tls_metadata or not isinstance(tls_metadata, dict):
+        return (
+            {
+                "evaluated": False,
+                "grade": "N/A",
+                "reason": "Target does not use HTTPS or TLS metadata was unavailable.",
+            },
+            findings,
+        )
+
+    tls_version = str(tls_metadata.get("tls_version") or "")
+    cipher_name = str(tls_metadata.get("cipher_name") or "")
+    cipher_bits = int(tls_metadata.get("cipher_bits") or 0)
+    alpn_protocol = tls_metadata.get("alpn_protocol")
+    san_DNS = list(tls_metadata.get("subject_alt_names") or [])
+    days_until_expiry = tls_metadata.get("days_until_expiry")
+
+    upper_cipher = cipher_name.upper()
+    forward_secrecy = any(
+        token in upper_cipher
+        for token in ("ECDHE", "DHE", "TLS_AES_", "TLS_CHACHA20_", "TLS13")
+    ) or tls_version == "TLSv1.3"
+    aead_cipher = any(
+        token in upper_cipher
+        for token in ("GCM", "CHACHA20", "POLY1305", "CCM")
+    )
+    cbc_mode = "CBC" in upper_cipher
+
+    grade = "A"
+    if tls_version in {"SSLv3", "TLSv1", "TLSv1.0", "TLSv1.1"} or (cipher_bits and cipher_bits < 128):
+        grade = "F"
+    elif not forward_secrecy or not aead_cipher:
+        grade = "B"
+    elif tls_version == "TLSv1.2":
+        grade = "A-"
+
+    if not forward_secrecy and cipher_name:
+        findings.append(
+            create_finding(
+                category=FindingCategory.TLS,
+                severity=Severity.MEDIUM,
+                confidence=Confidence.HIGH,
+                title="TLS Cipher Suite Lacks Forward Secrecy",
+                description=(
+                    f"Negotiated cipher suite '{cipher_name}' does not provide Forward Secrecy (ECDHE/DHE)."
+                ),
+                cwe="CWE-327",
+                affected_url=target_url,
+                http_method=None,
+                evidence={"tls_version": tls_version, "cipher": cipher_name},
+                expected_behavior="TLS connection negotiates ECDHE/DHE or TLS 1.3 cipher suite with Forward Secrecy.",
+                observed_behavior=f"Negotiated cipher '{cipher_name}' over '{tls_version}' lacks Forward Secrecy.",
+                potential_impact="Compromise of the server private key could allow decryption of recorded past sessions.",
+                remediation="Prioritize TLS 1.3 and ECDHE cipher suites to ensure Perfect Forward Secrecy.",
+                validation_status=ValidationStatus.CONFIRMED,
+                deduplication_key=f"tls:no_fs:{target_url}",
+            )
+        )
+
+    if cbc_mode and not aead_cipher:
+        findings.append(
+            create_finding(
+                category=FindingCategory.TLS,
+                severity=Severity.LOW,
+                confidence=Confidence.HIGH,
+                title="Legacy CBC Mode TLS Cipher Negotiated",
+                description=(
+                    f"Server negotiated CBC-mode cipher '{cipher_name}' instead of modern AEAD (AES-GCM or ChaCha20-Poly1305)."
+                ),
+                cwe="CWE-327",
+                affected_url=target_url,
+                http_method=None,
+                evidence={"cipher": cipher_name, "cipher_bits": str(cipher_bits)},
+                expected_behavior="TLS connection negotiates an AEAD cipher suite (AES-GCM or ChaCha20-Poly1305).",
+                observed_behavior=f"Negotiated CBC cipher '{cipher_name}' ({cipher_bits} bits).",
+                potential_impact="CBC cipher suites are more susceptible to padding oracle and timing side-channels.",
+                remediation="Prefer AEAD cipher suites (AES-GCM, ChaCha20-Poly1305) and disable legacy CBC suites where possible.",
+                validation_status=ValidationStatus.CONFIRMED,
+                deduplication_key=f"tls:cbc_cipher:{target_url}",
+            )
+        )
+
+    posture = {
+        "evaluated": True,
+        "tls_version": tls_version,
+        "cipher_name": cipher_name,
+        "cipher_bits": cipher_bits,
+        "forward_secrecy": forward_secrecy,
+        "aead_cipher": aead_cipher,
+        "cbc_mode": cbc_mode,
+        "alpn_protocol": alpn_protocol,
+        "san_count": len(san_DNS),
+        "days_until_expiry": days_until_expiry,
+        "grade": grade,
+    }
+    return posture, findings
+
+
+def build_attack_surface_inventory(
+    *,
+    target_url: str,
+    crawled_pages: Iterable[str] = (),
+    dynamic_routes: Iterable[str] = (),
+    forms_discovered: Iterable[Dict[str, Any]] = (),
+    js_files: Iterable[str] = (),
+    sourcemaps: Iterable[str] = (),
+    api_specs: Iterable[str] = (),
+    api_endpoints: Iterable[Dict[str, Any]] = (),
+    graphql_endpoints: Iterable[Dict[str, Any]] = (),
+    websocket_endpoints: Iterable[str] = (),
+    external_origins: Iterable[str] = (),
+    open_ports: Iterable[int] = (),
+    technologies: Iterable[str] = (),
+) -> Dict[str, Any]:
+    """Build a consolidated, deterministic attack-surface inventory (#113)."""
+    pages_list = sorted({str(u) for u in crawled_pages if u})
+    dynamic_list = sorted({str(u) for u in dynamic_routes if u})
+    js_list = sorted({str(u) for u in js_files if u})
+    sourcemap_list = sorted({str(u) for u in sourcemaps if u})
+    spec_list = sorted({str(u) for u in api_specs if u})
+    ws_list = sorted({str(u) for u in websocket_endpoints if u})
+    ext_origins_list = sorted({str(u) for u in external_origins if u})
+    ports_list = sorted({int(p) for p in open_ports if isinstance(p, int) or str(p).isdigit()})
+    tech_list = sorted({str(t) for t in technologies if t})
+
+    forms_list = list(forms_discovered)
+    api_ep_list = list(api_endpoints)
+    graphql_list = list(graphql_endpoints)
+
+    return {
+        "target_url": target_url,
+        "counts": {
+            "pages": len(pages_list),
+            "dynamic_routes": len(dynamic_list),
+            "forms": len(forms_list),
+            "javascript_files": len(js_list),
+            "sourcemaps": len(sourcemap_list),
+            "api_specs": len(spec_list),
+            "api_endpoints": len(api_ep_list),
+            "graphql_endpoints": len(graphql_list),
+            "websocket_endpoints": len(ws_list),
+            "external_origins": len(ext_origins_list),
+            "open_ports": len(ports_list),
+            "technologies": len(tech_list),
+        },
+        "pages": pages_list,
+        "dynamic_routes": dynamic_list,
+        "forms": forms_list,
+        "javascript_files": js_list,
+        "sourcemaps": sourcemap_list,
+        "api_specs": spec_list,
+        "api_endpoints": api_ep_list,
+        "graphql_endpoints": graphql_list,
+        "websocket_endpoints": ws_list,
+        "external_origins": ext_origins_list,
+        "open_ports": ports_list,
+        "technologies": tech_list,
+    }

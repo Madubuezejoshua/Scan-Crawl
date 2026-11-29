@@ -64,6 +64,15 @@ class FindingCategory(str, Enum):
     NETWORK = "network"
     SECRET = "secret"
     TLS = "tls"
+    AUTHENTICATION = "authentication"
+    AUTHORIZATION = "authorization"
+    MFA = "mfa"
+    BUSINESS_LOGIC = "business_logic"
+    API = "api"
+    CLIENT_SIDE = "client_side"
+    FORM = "form"
+    GRAPHQL = "graphql"
+    DNS = "dns"
 
 
 class ValidationStatus(str, Enum):
@@ -71,6 +80,42 @@ class ValidationStatus(str, Enum):
     UNVALIDATED = "unvalidated"
     NEEDS_REVIEW = "needs_review"
     TOOL_REPORTED = "tool_reported"
+    CONFIRMED = "confirmed"
+    STRONGLY_SUSPECTED = "strongly_suspected"
+    POTENTIAL = "potential"
+    INFORMATIONAL = "informational"
+    REQUIRES_MANUAL_VALIDATION = "requires_manual_validation"
+
+
+def classify_verification_tier(finding: "Finding") -> str:
+    """
+    Map a finding to one of the five Prompt 2 accuracy & evidence tiers (#110):
+    - 'confirmed'
+    - 'strongly_suspected'
+    - 'potential'
+    - 'informational'
+    - 'requires_manual_validation'
+    """
+    if finding.severity == Severity.INFORMATIONAL or finding.validation_status == ValidationStatus.INFORMATIONAL:
+        return "informational"
+    if finding.validation_status == ValidationStatus.CONFIRMED:
+        return "confirmed"
+    if finding.validation_status == ValidationStatus.STRONGLY_SUSPECTED:
+        return "strongly_suspected"
+    if finding.validation_status == ValidationStatus.POTENTIAL:
+        return "potential"
+    if finding.validation_status == ValidationStatus.REQUIRES_MANUAL_VALIDATION:
+        return "requires_manual_validation"
+    if finding.validation_status == ValidationStatus.OBSERVED:
+        if finding.confidence == Confidence.HIGH:
+            return "confirmed"
+        return "strongly_suspected"
+    if finding.validation_status == ValidationStatus.TOOL_REPORTED:
+        return "strongly_suspected" if finding.confidence == Confidence.HIGH else "requires_manual_validation"
+    if finding.validation_status == ValidationStatus.NEEDS_REVIEW:
+        return "requires_manual_validation"
+    return "potential"
+
 
 
 @dataclass(frozen=True)

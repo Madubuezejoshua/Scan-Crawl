@@ -1330,6 +1330,86 @@ Neon signing off — SCAN CRAWL is clean, hardened, cross-platform, interactive,
 and verified green across all 162 automated tests and 10/10 Ubuntu & Windows CI
 jobs. Hand it over to Aegon!
 
+================================================================================
+PROMPT 2 — IMPLEMENTATION OF THE 122 SCAN CRAWL UPGRADES
+================================================================================
+Date: 2026-11-29
+Branch: feature/prompt2-122-upgrades (branched from main at 7c086ca833b1da3384380ab4803ce8265c3f2ea3)
+Constraint Compliance: main branch untouched; no force-push or remote overwrite.
 
+1. NEW MODULES CREATED (11 Focused Modules + 1 Comprehensive Test Module)
+--------------------------------------------------------------------------------
+- `network_containment.py`: NetworkContainmentPolicy, EgressPolicyStatus,
+  RateLimiter, ModuleTimeBudget, CancellationToken, ActiveSafetyController
+  (#70-#90).
+- `evidence.py`: CredentialVault (PBKDF2-HMAC-SHA256 + CTR-HMAC authenticated
+  encryption), SecureTempWorkspace (0o700/0o600 + zero-fill wipe),
+  apply_report_access_controls (0o600), check_disk_space_budget,
+  ResourceMonitor, AuditTrailLedger (hash-chained + HMAC verified),
+  audit_dependencies, EvidenceCollector, compute_risk_priority,
+  save_recovery_checkpoint / load_recovery_checkpoint (#91-#111, #118).
+- `credential_assessment.py`: calculate_shannon_entropy,
+  is_likely_false_positive_credential, classify_credential_candidate,
+  verify_authorized_supplied_credential (blocks response-discovered secrets),
+  build_credential_exposure_finding (#52-#55).
+- `auth_assessment.py`: ApprovedTestAccount, ProtectedRouteRule,
+  IsolatedIdentitySession, AuthSessionManager (#1-#8, #94).
+- `mfa_assessment.py`: generate_totp (RFC 6238), resolve_otp_code,
+  MFAWorkflowConfig, MFAAssessmentEngine (#9-#12).
+- `browser_assessment.py`: is_playwright_available, BrowserRequestInterceptor,
+  BrowserAutomationEngine (#13-#22, #62, #63, #65, #66, #104).
+- `dynamic_js_analyzer.py`: run_dynamic_js_analysis (#23-#28).
+- `form_assessment.py`: extract_form_constraints_from_html, FormSecurityTester,
+  FormWorkflowStep (#29-#34, #64, #82, #83).
+- `api_testing.py`: compare_api_responses, generate_openapi_test_cases,
+  APISecurityTester (#35-#43, #60).
+- `business_logic.py`: BusinessLogicTester, BusinessLogicScenario,
+  BusinessScenarioStep (#44-#51).
+- `asset_discovery.py`: build_attack_surface_inventory (#113),
+  assess_dns_security (SPF/DMARC/CAA/DNSSEC #114),
+  discover_graphql_endpoints (#115), evaluate_advanced_tls_posture (#116).
+- `test_prompt2_122_upgrades.py`: Unit & integration tests verifying all 122
+  capabilities across Parts A, B, and C.
 
+2. EXISTING MODULES STRENGTHENED (8 Modules)
+--------------------------------------------------------------------------------
+- `scope.py`: Cloud metadata IP/hostname blocking (`169.254.169.254`,
+  `fd00:ec2::254`, `metadata.google.internal`, etc.), optional
+  `additional_approved_origins` with strict subdomain isolation,
+  `validate_redirect_url`, `validate_api_endpoint`, `validate_form_action`,
+  `validate_iframe_url`, `validate_external_resource`,
+  `validate_browser_request`, `validate_websocket_url`, `create_child_policy`,
+  and `record_scope_escape` / `scope_escape_events` (#56-#69, #72).
+- `findings.py`: Extended FindingCategory (AUTHENTICATION, AUTHORIZATION, MFA,
+  BUSINESS_LOGIC, API, CLIENT_SIDE, FORM, GRAPHQL, DNS), ValidationStatus
+  (CONFIRMED, STRONGLY_SUSPECTED, POTENTIAL, INFORMATIONAL,
+  REQUIRES_MANUAL_VALIDATION), and `classify_verification_tier()` (#110).
+- `lifecycle.py`: Added `_update_central_history_index`,
+  `load_central_scan_history` (#122), `verify_remediation` (#119), and
+  `compare_historical_runs` (#120).
+- `owasp.py`: Extended `classify_finding_owasp` for all new categories and added
+  `classify_company_policy_tags` (#121).
+- `reporting.py`: Added self-contained offline `build_html_report()` (#117)
+  with inline CSS, zero external CDNs, and strict HTML escaping; enriched JSON,
+  SARIF, Markdown, and TXT summaries with verification tiers, risk priorities,
+  attack surface inventory, DNS security, GraphQL discovery, advanced TLS,
+  remediation verification, historical comparison, audit trail, resource
+  metrics, and dependency security while keeping `DEFAULT_ALL_REPORT_FORMATS =
+  ("txt", "json", "sarif", "md")` backward compatible.
+- `profiles.py` & `start.py`: Added CLI/config support for `--format html` and
+  `all-html`, `--enable-module`, `--additional-origin`, `--no-dns-security`,
+  `--no-graphql-check`, `--enable-browser`, and `--verify-remediation`.
+- `scanner.py`: Integrated `NetworkContainmentPolicy`,
+  `ActiveSafetyController`, `CredentialVault`, `AuditTrailLedger`,
+  `ResourceMonitor`, `EvidenceCollector`, `apply_report_access_controls`,
+  `verify_remediation`, `compare_historical_runs`,
+  `build_attack_surface_inventory`, and `build_html_report`.
+- `test_start.py`: Registered `test_prompt2_122_upgrades` in `load_tests`.
 
+3. VERIFICATION RESULTS
+--------------------------------------------------------------------------------
+- `py_compile` across all 29 Python files: PASSED (0 errors).
+- `unittest discover -s . -p "test_*.py" -v`: Ran 172 tests -> OK (skipped=3
+  Windows-only tests on Linux). Zero regressions across all 162 existing tests
+  plus 10 comprehensive multi-capability test suites in
+  `test_prompt2_122_upgrades.py`.

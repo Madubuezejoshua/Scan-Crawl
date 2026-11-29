@@ -62,14 +62,45 @@ from js_analyzer import (
     run_js_analysis,
 )
 from lifecycle import (
+    compare_historical_runs,
     evaluate_finding_lifecycle,
     load_scan_history,
     load_triage_ledger,
     record_scan_history,
+    verify_remediation,
+)
+from asset_discovery import (
+    assess_dns_security,
+    build_attack_surface_inventory,
+    discover_graphql_endpoints,
+    evaluate_advanced_tls_posture,
+)
+from credential_assessment import (
+    classify_credential_candidate,
+    is_likely_false_positive_credential,
+)
+from evidence import (
+    AuditTrailLedger,
+    CredentialVault,
+    EvidenceCollector,
+    ResourceMonitor,
+    SecureTempWorkspace,
+    apply_report_access_controls,
+    audit_dependencies,
+    check_disk_space_budget,
+    save_recovery_checkpoint,
+)
+from network_containment import (
+    ActiveSafetyController,
+    CancellationToken,
+    ModuleTimeBudget,
+    NetworkContainmentPolicy,
+    RateLimiter,
 )
 from owasp import build_owasp_coverage_matrix
 from reporting import (
     VALID_REPORT_FORMATS,
+    build_html_report,
     build_json_report,
     build_markdown_report,
     build_sarif_report,
@@ -510,6 +541,36 @@ class VulnScanner:
         self.json_report_file = self._report_path(f"report_{self.safe_target_name}.json")
         self.sarif_report_file = self._report_path(f"report_{self.safe_target_name}.sarif")
         self.markdown_report_file = self._report_path(f"report_{self.safe_target_name}.md")
+        self.html_report_file = self._report_path(f"report_{self.safe_target_name}.html")
+
+        self.network_containment = NetworkContainmentPolicy(self.scope_policy)
+        self.cancellation_token = CancellationToken()
+        self.rate_limiter = RateLimiter(requests_per_second=50.0, max_concurrency=10)
+        self.safety_controller = ActiveSafetyController(
+            scope_policy=self.scope_policy,
+            active_approved=self.active,
+            per_target_max_requests=self.max_requests,
+            rate_limiter=self.rate_limiter,
+            cancellation=self.cancellation_token,
+        )
+        self.credential_vault = CredentialVault()
+        self.audit_ledger = AuditTrailLedger(
+            target=self.report_target,
+            operator=self.assessor or "automated",
+            authorization_ref=self.authorization_ref or "CLI-AUTHORIZED",
+        )
+        self.resource_monitor = ResourceMonitor()
+        self.evidence_collector = EvidenceCollector(
+            vault=self.credential_vault,
+            resource_monitor=self.resource_monitor,
+        )
+        self.dns_security_summary: Optional[Dict[str, Any]] = None
+        self.graphql_discovery_summary: Optional[Dict[str, Any]] = None
+        self.advanced_tls_summary: Optional[Dict[str, Any]] = None
+        self.attack_surface_summary: Optional[Dict[str, Any]] = None
+        self.remediation_verification_summary: Optional[Dict[str, Any]] = None
+        self.historical_comparison_summary: Optional[Dict[str, Any]] = None
+        self._last_tls_metadata: Optional[Dict[str, Any]] = None
 
         self.findings: List[str] = []
         self.structured_findings: List[Finding] = []
@@ -586,11 +647,17 @@ class VulnScanner:
 
     def request(self, method: str, url: str, **kwargs):
         self._sync_scope_policy()
+        self.cancellation_token.check()
         self.scope_policy.validate_method(method)
         if kwargs.get("proxies"):
             raise ScopeViolation("Proxy connections are disabled for scoped target requests.")
-        if any(kwargs.get(name) is not None for name in ("data", "json", "files")):
+        if (
+            not self.scope_policy.allow_controlled_write_methods
+            and any(kwargs.get(name) is not None for name in ("data", "json", "files"))
+        ):
             raise ScopeViolation("Request bodies are outside the read-only assessment policy.")
+        if kwargs.get("files") is not None:
+            raise ScopeViolation("Multipart file upload payloads are disabled for safety.")
         current_url = url
         history = []
         request_kwargs = dict(kwargs)
@@ -4712,6 +4779,41 @@ class VulnScanner:
             history_data=prior_history,
         )
 
+        if self._baseline_data is not None and isinstance(self._baseline_data.get("findings"), list):
+            self.remediation_verification_summary = verify_remediation(
+                prior_findings=self._baseline_data["findings"],
+                current_findings=self.structured_findings,
+            )
+        elif prior_history and isinstance(prior_history.get("finding_index"), dict) and prior_history["finding_index"]:
+            self.remediation_verification_summary = verify_remediation(
+                prior_findings=list(prior_history["finding_index"].values()),
+                current_findings=self.structured_findings,
+            )
+
+        if prior_history:
+            self.historical_comparison_summary = compare_historical_runs(prior_history)
+
+        self.attack_surface_summary = build_attack_surface_inventory(
+            target_url=self.report_target,
+            crawled_pages=coverage.get("pages_discovered") or [],
+            forms_discovered=[{"count": coverage.get("forms_discovered_count", 0)}],
+            js_files=coverage.get("js_files_analyzed") or [],
+            api_specs=coverage.get("api_specs_discovered") or [],
+            api_endpoints=[{"route": r} for r in api_spec_routes[:50]],
+            graphql_endpoints=(self.graphql_discovery_summary or {}).get("endpoints") or [],
+            technologies=[
+                t.get("name", "")
+                for t in ((self.app_intelligence_summary or {}).get("technologies") or [])
+                if isinstance(t, dict) and t.get("name")
+            ],
+        )
+
+        self.audit_ledger.record(
+            "reports_generated",
+            target=self.report_target,
+            details={"findings_count": len(self.structured_findings), "http_requests": self.http_request_count},
+        )
+
         summary = build_scan_summary(
             structured_findings=self.structured_findings,
             errors=report_errors,
@@ -4732,6 +4834,15 @@ class VulnScanner:
             profile=self.profile,
             lifecycle=self.lifecycle_summary,
             app_intelligence=self.app_intelligence_summary,
+            attack_surface=self.attack_surface_summary,
+            dns_security=self.dns_security_summary,
+            graphql_discovery=self.graphql_discovery_summary,
+            advanced_tls=self.advanced_tls_summary,
+            remediation_verification=self.remediation_verification_summary,
+            historical_comparison=self.historical_comparison_summary,
+            audit_trail=self.audit_ledger.to_dict(),
+            resource_metrics=self.resource_monitor.snapshot(),
+            dependency_security=audit_dependencies(),
         )
 
         if self.history_dir:
@@ -4766,6 +4877,7 @@ class VulnScanner:
                 )
                 with open(self.report_file, "a", encoding="utf-8") as f:
                     f.write(footer)
+                apply_report_access_controls(self.report_file)
                 generated_files.append(self.report_file)
                 self.generated_report_paths["txt"] = os.path.abspath(self.report_file)
             except OSError as err:
@@ -4787,6 +4899,7 @@ class VulnScanner:
                 )
                 with open(self.json_report_file, "w", encoding="utf-8") as f:
                     json.dump(payload, f, indent=2)
+                apply_report_access_controls(self.json_report_file)
                 generated_files.append(self.json_report_file)
                 self.generated_report_paths["json"] = os.path.abspath(self.json_report_file)
             except OSError as err:
@@ -4804,6 +4917,7 @@ class VulnScanner:
                 )
                 with open(self.sarif_report_file, "w", encoding="utf-8") as f:
                     json.dump(sarif_payload, f, indent=2)
+                apply_report_access_controls(self.sarif_report_file)
                 generated_files.append(self.sarif_report_file)
                 self.generated_report_paths["sarif"] = os.path.abspath(self.sarif_report_file)
             except OSError as err:
@@ -4822,12 +4936,32 @@ class VulnScanner:
                 )
                 with open(self.markdown_report_file, "w", encoding="utf-8") as f:
                     f.write(markdown_text)
+                apply_report_access_controls(self.markdown_report_file)
                 generated_files.append(self.markdown_report_file)
                 self.generated_report_paths["md"] = os.path.abspath(self.markdown_report_file)
             except OSError as err:
                 safe_err = self.redact_sensitive_text(str(err))
                 write_failures.append(f"md ({safe_err})")
                 self.report_write_failures["md"] = safe_err
+
+        if "html" in self.report_formats:
+            try:
+                self._ensure_parent_dir(self.html_report_file)
+                html_text = build_html_report(
+                    target=self.report_target,
+                    structured_findings=self.structured_findings,
+                    report_errors=report_errors,
+                    summary=summary,
+                )
+                with open(self.html_report_file, "w", encoding="utf-8") as f:
+                    f.write(html_text)
+                apply_report_access_controls(self.html_report_file)
+                generated_files.append(self.html_report_file)
+                self.generated_report_paths["html"] = os.path.abspath(self.html_report_file)
+            except OSError as err:
+                safe_err = self.redact_sensitive_text(str(err))
+                write_failures.append(f"html ({safe_err})")
+                self.report_write_failures["html"] = safe_err
 
         if self.save_baseline_path:
             try:
@@ -4837,6 +4971,7 @@ class VulnScanner:
                     structured_findings=self.structured_findings,
                     summary=summary,
                 )
+                apply_report_access_controls(self.save_baseline_path)
                 generated_files.append(self.save_baseline_path)
                 self.generated_report_paths["baseline"] = os.path.abspath(self.save_baseline_path)
             except OSError as err:

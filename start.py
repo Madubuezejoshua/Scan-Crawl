@@ -20,7 +20,7 @@ from platform_utils import (
     supports_ansi_color,
 )
 from profiles import SCAN_PROFILES, load_scan_config, resolve_effective_settings
-from reporting import VALID_REPORT_FORMATS
+from reporting import DEFAULT_ALL_REPORT_FORMATS, VALID_REPORT_FORMATS
 from scope import has_control_chars, has_url_userinfo
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -293,8 +293,10 @@ def parse_report_formats(raw_value: str) -> Tuple[str, ...]:
     tokens = [token.strip().lower() for token in raw_value.split(",") if token.strip()]
     if not tokens:
         raise ValueError("At least one report format must be selected.")
-    if "all" in tokens:
+    if "all-html" in tokens or "all_html" in tokens:
         return VALID_REPORT_FORMATS
+    if "all" in tokens:
+        return DEFAULT_ALL_REPORT_FORMATS
     invalid = [token for token in tokens if token not in VALID_REPORT_FORMATS]
     if invalid:
         raise ValueError(

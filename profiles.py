@@ -3,7 +3,7 @@ import json
 import os
 from typing import Any, Dict, Mapping, Optional, Tuple
 
-from reporting import VALID_REPORT_FORMATS
+from reporting import DEFAULT_ALL_REPORT_FORMATS, VALID_REPORT_FORMATS
 
 MAX_CONFIG_FILE_BYTES = 256 * 1024
 
@@ -156,6 +156,12 @@ ALLOWED_CONFIG_KEYS = frozenset(
         "triage_file",
         "history_dir",
         "no_banner",
+        "enabled_active_modules",
+        "additional_origins",
+        "enable_dns_security",
+        "enable_graphql_check",
+        "enable_browser",
+        "verify_remediation",
     }
 )
 
@@ -188,8 +194,10 @@ def _validate_report_formats(raw: Any) -> Tuple[str, ...]:
         raise ValueError("Config field 'report_formats' must be a list of strings or comma-separated string.")
     if not tokens:
         raise ValueError("Config field 'report_formats' must not be empty.")
-    if "all" in tokens:
+    if "all-html" in tokens or "all_html" in tokens:
         return VALID_REPORT_FORMATS
+    if "all" in tokens:
+        return DEFAULT_ALL_REPORT_FORMATS
     invalid = [tok for tok in tokens if tok not in VALID_REPORT_FORMATS]
     if invalid:
         raise ValueError(
@@ -245,6 +253,10 @@ def load_scan_config(path: str) -> Dict[str, Any]:
         "enable_api_discovery",
         "fail_on_regression",
         "no_banner",
+        "enable_dns_security",
+        "enable_graphql_check",
+        "enable_browser",
+        "verify_remediation",
     )
     for field in bool_fields:
         if field in raw:
@@ -281,6 +293,12 @@ def load_scan_config(path: str) -> Dict[str, Any]:
             if not isinstance(raw[sfield], str):
                 raise ValueError(f"Config field '{sfield}' must be a string.")
             validated[sfield] = raw[sfield].strip()
+
+    for list_field in ("enabled_active_modules", "additional_origins"):
+        if list_field in raw and raw[list_field] is not None:
+            if not isinstance(raw[list_field], list) or not all(isinstance(x, str) for x in raw[list_field]):
+                raise ValueError(f"Config field '{list_field}' must be a list of strings.")
+            validated[list_field] = tuple(x.strip() for x in raw[list_field] if x.strip())
 
     return validated
 

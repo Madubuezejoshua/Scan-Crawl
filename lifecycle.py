@@ -406,11 +406,287 @@ def record_scan_history(
     with open(history_path, "w", encoding="utf-8") as handle:
         json.dump(updated, handle, indent=2)
 
+    central_meta = _update_central_history_index(
+        history_dir=history_dir,
+        target_key=target_key,
+        target_url=target_url,
+        history_file=history_path,
+        run_record=run_record,
+        total_runs=len(runs),
+        trend=trend,
+    )
+
     return {
         "history_file": history_path,
+        "central_index_file": central_meta.get("central_index_file"),
         "total_runs": len(runs),
         "previous_run_at": previous_run.get("timestamp") if previous_run else None,
         "delta_total_findings": delta_total,
         "trend": trend,
         "recent_runs": runs[-5:],
     }
+
+
+def _update_central_history_index(
+    *,
+    history_dir: str,
+    target_key: str,
+    target_url: str,
+    history_file: str,
+    run_record: Mapping[str, Any],
+    total_runs: int,
+    trend: str,
+) -> Dict[str, Any]:
+    """Maintain a centralized scan history index across all assessed targets (#122)."""
+    os.makedirs(history_dir, exist_ok=True)
+    index_path = os.path.join(history_dir, "central_history_index.json")
+    index_data: Dict[str, Any] = {
+        "schema_version": LIFECYCLE_SCHEMA_VERSION,
+        "updated_at": run_record.get("timestamp"),
+        "targets": {},
+        "recent_assessments": [],
+    }
+    if os.path.isfile(index_path) and os.path.getsize(index_path) <= MAX_HISTORY_FILE_BYTES:
+        try:
+            with open(index_path, "r", encoding="utf-8") as handle:
+                loaded = json.load(handle)
+            if isinstance(loaded, dict):
+                index_data["targets"] = dict(loaded.get("targets") or {})
+                index_data["recent_assessments"] = list(loaded.get("recent_assessments") or [])
+        except Exception:
+            pass
+
+    index_data["updated_at"] = run_record.get("timestamp")
+    index_data["targets"][target_key] = {
+        "target_key": target_key,
+        "target_url": target_url,
+        "history_file": os.path.basename(history_file),
+        "last_assessed_at": run_record.get("timestamp"),
+        "total_runs": total_runs,
+        "latest_total_findings": run_record.get("total_findings", 0),
+        "latest_active_findings": run_record.get("active_findings", 0),
+        "latest_resolved_findings": run_record.get("resolved", 0),
+        "trend": trend,
+    }
+    assessment_entry = {
+        "timestamp": run_record.get("timestamp"),
+        "target_key": target_key,
+        "target_url": target_url,
+        "profile": run_record.get("profile"),
+        "total_findings": run_record.get("total_findings", 0),
+        "active_findings": run_record.get("active_findings", 0),
+        "resolved": run_record.get("resolved", 0),
+        "reopened": run_record.get("reopened", 0),
+        "trend": trend,
+    }
+    recent = list(index_data["recent_assessments"])
+    recent.append(assessment_entry)
+    index_data["recent_assessments"] = recent[-100:]
+
+    with open(index_path, "w", encoding="utf-8") as handle:
+        json.dump(index_data, handle, indent=2)
+
+    return {
+        "central_index_file": index_path,
+        "tracked_targets": len(index_data["targets"]),
+    }
+
+
+def load_central_scan_history(history_dir: str) -> Dict[str, Any]:
+    """Load the centralized scan history index across all targets (#122)."""
+    index_path = os.path.join(history_dir, "central_history_index.json")
+    if not os.path.isfile(index_path):
+        return {
+            "schema_version": LIFECYCLE_SCHEMA_VERSION,
+            "updated_at": None,
+            "targets": {},
+            "recent_assessments": [],
+        }
+    with open(index_path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict):
+        raise ValueError("Central scan history index has an invalid structure.")
+    return data
+
+
+def verify_remediation(
+    *,
+    prior_findings: Sequence[Mapping[str, Any]],
+    current_findings: Sequence[Finding],
+    target_finding_ids: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Verify whether previously reported findings have been fixed (#119).
+
+    Compares prior findings (from a baseline report or scan history index) against
+    the current assessment's findings and classifies each item as:
+    - `verified_fixed`: finding ID and title+category+target signature no longer present
+    - `partially_mitigated`: same title+target present with reduced severity
+    - `still_present`: finding ID or identical severity signature still present
+    - `regressed`: finding was previously marked resolved or lower severity and is now higher severity
+    """
+    current_by_id: Dict[str, Finding] = {f.finding_id: f for f in current_findings}
+    current_by_sig: Dict[Tuple[str, str, str], Finding] = {
+        (f.category.value, f.title.strip().lower(), (f.affected_url or "").strip().lower()): f
+        for f in current_findings
+    }
+    filter_ids = set(target_finding_ids) if target_finding_ids else None
+
+    severity_rank = {
+        Severity.CRITICAL.value: 5,
+        Severity.HIGH.value: 4,
+        Severity.MEDIUM.value: 3,
+        Severity.LOW.value: 2,
+        Severity.INFORMATIONAL.value: 1,
+        "info": 1,
+    }
+
+    verified_fixed: List[Dict[str, Any]] = []
+    partially_mitigated: List[Dict[str, Any]] = []
+    still_present: List[Dict[str, Any]] = []
+    regressed: List[Dict[str, Any]] = []
+
+    for item in prior_findings:
+        if not isinstance(item, Mapping):
+            continue
+        fid = str(item.get("finding_id") or "").strip()
+        if filter_ids is not None and fid not in filter_ids:
+            continue
+        title = str(item.get("title") or "Prior finding").strip()
+        category = str(item.get("category") or "configuration").strip().lower()
+        affected_url = str(item.get("affected_url") or item.get("target") or "").strip()
+        prior_sev = str(item.get("severity") or Severity.INFORMATIONAL.value).strip().lower()
+        prior_status = str(item.get("last_status") or item.get("status") or "detected").strip().lower()
+
+        matched = current_by_id.get(fid)
+        if matched is None:
+            matched = current_by_sig.get((category, title.lower(), affected_url.lower()))
+
+        if matched is None:
+            verified_fixed.append(
+                {
+                    "finding_id": fid,
+                    "title": title,
+                    "category": category,
+                    "previous_severity": prior_sev,
+                    "affected_url": affected_url,
+                    "verification_result": "verified_fixed",
+                }
+            )
+            continue
+
+        curr_sev = matched.severity.value.lower()
+        prior_rank = severity_rank.get(prior_sev, 1)
+        curr_rank = severity_rank.get(curr_sev, 1)
+
+        if prior_status == LifecycleStatus.RESOLVED.value or curr_rank > prior_rank:
+            regressed.append(
+                {
+                    "finding_id": matched.finding_id,
+                    "title": matched.title,
+                    "category": matched.category.value,
+                    "previous_severity": prior_sev,
+                    "current_severity": curr_sev,
+                    "affected_url": matched.affected_url,
+                    "verification_result": "regressed",
+                }
+            )
+        elif curr_rank < prior_rank:
+            partially_mitigated.append(
+                {
+                    "finding_id": matched.finding_id,
+                    "title": matched.title,
+                    "category": matched.category.value,
+                    "previous_severity": prior_sev,
+                    "current_severity": curr_sev,
+                    "affected_url": matched.affected_url,
+                    "verification_result": "partially_mitigated",
+                }
+            )
+        else:
+            still_present.append(
+                {
+                    "finding_id": matched.finding_id,
+                    "title": matched.title,
+                    "category": matched.category.value,
+                    "severity": curr_sev,
+                    "affected_url": matched.affected_url,
+                    "verification_result": "still_present",
+                }
+            )
+
+    total_checked = (
+        len(verified_fixed)
+        + len(partially_mitigated)
+        + len(still_present)
+        + len(regressed)
+    )
+    remediation_rate = (
+        round((len(verified_fixed) / total_checked) * 100.0, 1)
+        if total_checked > 0
+        else 100.0
+    )
+
+    return {
+        "total_checked": total_checked,
+        "verified_fixed_count": len(verified_fixed),
+        "partially_mitigated_count": len(partially_mitigated),
+        "still_present_count": len(still_present),
+        "regressed_count": len(regressed),
+        "remediation_rate_percent": remediation_rate,
+        "verified_fixed": verified_fixed,
+        "partially_mitigated": partially_mitigated,
+        "still_present": still_present,
+        "regressed": regressed,
+    }
+
+
+def compare_historical_runs(history_data: Mapping[str, Any]) -> Dict[str, Any]:
+    """Compare security posture across historical scan runs for a target (#120)."""
+    runs = list(history_data.get("runs") or [])
+    if not runs:
+        return {
+            "total_runs": 0,
+            "posture_trajectory": "no_history",
+            "first_run": None,
+            "latest_run": None,
+            "net_delta_findings": 0,
+            "severity_deltas": {},
+        }
+    first = runs[0]
+    latest = runs[-1]
+    previous = runs[-2] if len(runs) >= 2 else first
+
+    first_total = int(first.get("total_findings", 0))
+    latest_total = int(latest.get("total_findings", 0))
+    prev_total = int(previous.get("total_findings", 0))
+    net_delta = latest_total - first_total
+    step_delta = latest_total - prev_total
+
+    first_sev = dict(first.get("severity_counts") or {})
+    latest_sev = dict(latest.get("severity_counts") or {})
+    all_keys = sorted(set(first_sev.keys()) | set(latest_sev.keys()))
+    severity_deltas = {
+        key: int(latest_sev.get(key, 0)) - int(first_sev.get(key, 0))
+        for key in all_keys
+    }
+
+    if len(runs) == 1:
+        trajectory = "baseline_established"
+    elif latest_total < prev_total:
+        trajectory = "improving"
+    elif latest_total > prev_total:
+        trajectory = "degrading"
+    else:
+        trajectory = "stable"
+
+    return {
+        "total_runs": len(runs),
+        "posture_trajectory": trajectory,
+        "first_run_timestamp": first.get("timestamp"),
+        "previous_run_timestamp": previous.get("timestamp") if len(runs) >= 2 else None,
+        "latest_run_timestamp": latest.get("timestamp"),
+        "net_delta_since_first": net_delta,
+        "delta_since_previous": step_delta,
+        "severity_deltas_since_first": severity_deltas,
+    }
+
