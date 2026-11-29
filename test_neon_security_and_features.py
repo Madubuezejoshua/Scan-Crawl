@@ -214,15 +214,45 @@ class RealLocalTLSAndPinnedSocketTests(unittest.TestCase):
             self_crt = os.path.join(tmpdir, "self.crt")
 
             with open(good_ext, "w", encoding="utf-8") as f:
-                f.write("subjectAltName=DNS:example.test\n")
+                f.write(
+                    "basicConstraints=CA:FALSE\n"
+                    "keyUsage=digitalSignature,keyEncipherment\n"
+                    "extendedKeyUsage=serverAuth\n"
+                    "subjectAltName=DNS:example.test\n"
+                )
             with open(wrong_ext, "w", encoding="utf-8") as f:
-                f.write("subjectAltName=DNS:other.test\n")
+                f.write(
+                    "basicConstraints=CA:FALSE\n"
+                    "keyUsage=digitalSignature,keyEncipherment\n"
+                    "extendedKeyUsage=serverAuth\n"
+                    "subjectAltName=DNS:other.test\n"
+                )
 
             def run_ossl(args):
                 subprocess.run(["openssl", *args], check=True, capture_output=True)
 
-            # Generate local ephemeral CA
-            run_ossl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key, "-out", ca_crt, "-days", "2", "-subj", "/CN=LocalTestCA"])
+            # Generate local ephemeral CA with RFC 5280 extensions required by Python 3.13+ VERIFY_X509_STRICT
+            run_ossl(
+                [
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-keyout",
+                    ca_key,
+                    "-out",
+                    ca_crt,
+                    "-days",
+                    "2",
+                    "-subj",
+                    "/CN=LocalTestCA",
+                    "-addext",
+                    "basicConstraints=critical,CA:TRUE",
+                    "-addext",
+                    "keyUsage=critical,keyCertSign,cRLSign",
+                ]
+            )
             # Valid leaf cert for example.test signed by local CA
             run_ossl(["req", "-newkey", "rsa:2048", "-nodes", "-keyout", good_key, "-out", good_csr, "-subj", "/CN=example.test"])
             run_ossl(["x509", "-req", "-in", good_csr, "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial", "-out", good_crt, "-days", "2", "-extfile", good_ext])

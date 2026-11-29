@@ -1069,10 +1069,17 @@ class VulnScanner:
                 for port in self.scope_policy.socket_ports:
                     try:
                         self.scope_policy.validate_port(port)
-                        with socket.create_connection(
-                            (scan_host, port),
-                            timeout=min(1.0, self._remaining_time()),
-                        ):
+                        connect_timeout = min(1.0, self._remaining_time())
+                        try:
+                            conn = socket.create_connection(
+                                (scan_host, port),
+                                timeout=connect_timeout,
+                            )
+                        except (socket.timeout, TimeoutError):
+                            # Check whether the overall scan deadline expired vs a single filtered port.
+                            self._remaining_time()
+                            continue
+                        with conn:
                             self.record_finding(
                                 title="Open TCP port observed",
                                 description="The socket check established a TCP connection.",
