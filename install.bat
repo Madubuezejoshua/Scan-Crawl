@@ -102,7 +102,7 @@ if "%WITH_ACTIVE_TOOLS%"=="1" (
 echo Note: Dirb is intentionally not used; --active runs a bounded same-origin built-in path check.
 echo.
 echo Installation complete!
+echo Launch interactive: scan-crawl.bat
 echo Check environment:  scan-crawl.bat --check-env
-echo Run passive scan:   scan-crawl.bat https://your-authorized-host.example --authorized
-echo Run active scan:    scan-crawl.bat https://your-authorized-host.example --authorized --active
+echo Direct CLI scan:    scan-crawl.bat https://your-authorized-host.example --authorized
 exit /b 0

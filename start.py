@@ -298,6 +298,17 @@ def build_argument_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Check local Python, TLS CA, terminal, and optional-tool readiness without scanning",
     )
+    parser.add_argument(
+        "-i",
+        "--interactive",
+        action="store_true",
+        help="Open the interactive SCAN CRAWL terminal interface (default when no URL is supplied)",
+    )
+    parser.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="Disable interactive terminal mode and require URL and --authorized on the command line",
+    )
     return parser
 
 
@@ -377,6 +388,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except ValueError as e:
         print(f"Error: {e}")
         return 1
+
+    if args.interactive or (not args.url and not args.non_interactive):
+        from interactive_ui import default_reports_base_dir, run_interactive_app
+
+        interactive_settings = dict(settings)
+        if args.report_format is None:
+            interactive_settings["report_formats"] = VALID_REPORT_FORMATS
+        base_reports_dir = (
+            normalize_local_path(args.output_dir)
+            if args.output_dir is not None
+            else default_reports_base_dir()
+        )
+        return run_interactive_app(
+            settings=interactive_settings,
+            base_reports_dir=base_reports_dir,
+            banner_fn=display_startup_banner,
+        )
 
     if not settings["no_banner"]:
         display_startup_banner()

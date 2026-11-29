@@ -21,9 +21,28 @@ A cross-platform Python tool (`SCAN CRAWL`, v2.3.0) for authorized, scope-bounde
   - **Built-in Path Check**: Sends same-origin `GET` requests for 9 common administrative/sensitive paths. External `dirb` is deliberately not launched because its redirect traffic cannot be constrained to the approved origin.
 - **Structured Findings & Enterprise Reporting**: Emits stable finding IDs, independent severity/confidence levels, validation status, lifecycle/triage state, CWE & OWASP mappings, redacted evidence, crawl/JS/API/application-intelligence coverage metrics, correlation clusters, OWASP coverage matrix, baseline diffs, scan history trends, explicit scan limitations, and **TXT**, **JSON**, **SARIF 2.1.0** (with native `suppressions` for active risk acceptances), and **Markdown** reports with accepted-risk-aware CI gating (`--fail-on`, `--fail-on-regression`).
 
+## Quick Start — Interactive Terminal Workflow
+
+SCAN CRAWL now launches directly into an interactive terminal application with **one command** on every supported platform — no complex Python commands or URL arguments required:
+
+1. **Install once** using your platform's installer (`bash install-termux.sh`, `install.bat`, `install.ps1`, or `./install.sh`).
+2. **Launch with one command** (no URL needed):
+   - **Android Termux**: `bash scan-crawl.sh` (or `./scan-crawl.sh`)
+   - **Windows CMD**: `scan-crawl.bat`
+   - **Windows PowerShell**: `powershell -ExecutionPolicy Bypass -File .\scan-crawl.ps1` (or `.\scan-crawl.ps1` if `CurrentUser RemoteSigned` is enabled)
+   - **Ubuntu Linux**: `./scan-crawl.sh`
+   - **Kali Linux**: `./scan-crawl.sh`
+3. **Enter a target URL** at the `Target URL:` prompt (include `http://` or `https://`, e.g., `https://example.com`). Invalid or out-of-scope URLs are explained cleanly so you can retry without silently changing the target.
+4. **Confirm authorization** at `Do you have permission to assess this target? [y/N]:` — scanning starts **automatically** as soon as you confirm (`y` / `yes`).
+5. **Monitor live progress**: watch real stage-by-stage progress (`0%`–`100%`), elapsed time, requests completed, pages discovered, and findings identified. Interrupted or stopped-early scans never falsely show `100%` or `COMPLETED` and preserve partial findings in clearly labelled partial reports.
+6. **Locate exact reports**: when finished, SCAN CRAWL displays the severity breakdown and exact **absolute paths** to a unique, non-overwriting report directory (e.g., `<project>/reports/scan_2026-11-29_001`) and every generated format (**TXT**, **JSON**, **SARIF**, **Markdown**).
+7. **Post-scan actions**: choose `[1] View report location` (with optional opt-in folder opener where supported), `[2] Run another scan` (resets state and creates a new unique `scan_YYYY-MM-DD_NNN` directory without overwriting prior reports), or `[3] Exit`.
+
+*(All direct CLI & CI/CD flags remain 100% supported whenever you pass a target URL on the command line.)*
+
 ## Installation & Platform Guides
 
-All five supported environments run **one shared Python scanning engine** (`start.py`) with isolated `.venv` dependency installation and native platform launchers.
+All five supported environments run **one shared Python scanning engine** (`start.py` + `interactive_ui.py`) with isolated `.venv` dependency installation and native platform launchers.
 
 ### Prerequisites (All Platforms)
 - **Python 3.10+** (verified in CI across Python 3.10–3.14 on Ubuntu and Windows).
@@ -48,8 +67,11 @@ All five supported environments run **one shared Python scanning engine** (`star
   ```
 - **Startup Commands**:
   ```bash
+  # One-command interactive mode (recommended)
+  bash scan-crawl.sh
+
+  # Environment check or direct CLI mode
   bash scan-crawl.sh --check-env
-  bash scan-crawl.sh https://your-authorized-host.example --authorized
   bash scan-crawl.sh https://your-authorized-host.example --authorized --profile quick
   ```
 - **Termux Notes & Limitations**:
@@ -76,9 +98,12 @@ All five supported environments run **one shared Python scanning engine** (`star
   (Standard `C:\Program Files (x86)\Nmap\nmap.exe` and `C:\Program Files\Nmap\nmap.exe` paths are auto-discovered even before reopening CMD. `dirb` is intentionally not used.)
 - **Startup Commands**:
   ```cmd
+  :: One-command interactive mode (recommended)
+  scan-crawl.bat
+
+  :: Environment check or direct CLI mode
   scan-crawl.bat --check-env
   scan-crawl.bat https://your-authorized-host.example --authorized
-  scan-crawl.bat https://your-authorized-host.example --authorized --output-dir "C:\Users\%USERNAME%\My Scan Reports" --format all
   ```
 - **Windows CMD Notes & Troubleshooting**:
   - `scan-crawl.bat` preserves exact exit codes (`0`, `1`, `2`) for batch scripts and CI.
@@ -101,9 +126,12 @@ All five supported environments run **one shared Python scanning engine** (`star
   ```
 - **Startup Commands**:
   ```powershell
+  # One-command interactive mode (recommended)
+  powershell -ExecutionPolicy Bypass -File .\scan-crawl.ps1
+
+  # Environment check or direct CLI mode
   powershell -ExecutionPolicy Bypass -File .\scan-crawl.ps1 --check-env
   powershell -ExecutionPolicy Bypass -File .\scan-crawl.ps1 https://your-authorized-host.example --authorized
-  powershell -ExecutionPolicy Bypass -File .\scan-crawl.ps1 https://your-authorized-host.example --authorized --output-dir ".\My Reports" --format all
   ```
   *(If you prefer running `.\scan-crawl.ps1` directly without `-ExecutionPolicy Bypass`, you may scope the policy to your user only: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.)*
 - **PowerShell Notes & Troubleshooting**:
@@ -124,9 +152,12 @@ All five supported environments run **one shared Python scanning engine** (`star
   ```
 - **Startup Commands**:
   ```bash
+  # One-command interactive mode (recommended)
+  ./scan-crawl.sh
+
+  # Environment check or direct CLI mode
   ./scan-crawl.sh --check-env
   ./scan-crawl.sh https://your-authorized-host.example --authorized
-  ./scan-crawl.sh https://your-authorized-host.example --authorized --active
   ```
 - **Ubuntu Troubleshooting**: If `python3 -m venv` fails on minimal Ubuntu server/container images, install `sudo apt-get update && sudo apt-get install -y python3-venv` and re-run `./install.sh` (partial `.venv` directories are automatically cleaned up on failure).
 
@@ -141,9 +172,12 @@ All five supported environments run **one shared Python scanning engine** (`star
   *(On Kali, `./install.sh` automatically detects already-installed `nmap` and `sqlmap` binaries on `PATH`. Pass `--with-active-tools` only if either optional binary is missing on a minimal Kali image.)*
 - **Startup Commands**:
   ```bash
+  # One-command interactive mode (recommended)
+  ./scan-crawl.sh
+
+  # Environment check or direct CLI mode
   ./scan-crawl.sh --check-env
   ./scan-crawl.sh https://your-authorized-host.example --authorized
-  ./scan-crawl.sh https://your-authorized-host.example --authorized --active
   ```
 - **Kali Notes & Limitations**:
   - Do **not** run `pip install --break-system-packages`; `./install.sh` + `./scan-crawl.sh` keeps all Python packages isolated inside `.venv` while still detecting system Kali security tools (`nmap`, `sqlmap`) on `PATH`.
@@ -208,6 +242,8 @@ python start.py https://your-authorized-host.example \
 - `--assessor TEXT`: Optional assessor/team identifier recorded in reports.
 - `--no-banner`: Suppress the startup ASCII banner.
 - `--check-env`: Print local platform, Python, TLS CA bundle, terminal, dependency, and optional-tool readiness without sending any network request.
+- `-i`, `--interactive`: Explicitly launch the interactive SCAN CRAWL terminal interface (default when no URL is supplied).
+- `--non-interactive`: Disable interactive mode and require target URL and `--authorized` on the command line (useful for automation).
 
 ## Scope & Safety Controls
 - **Origin & Method Enforcement**: Single normalized scheme/hostname/port origin only; embedded URL credentials (including empty `@` authority) are rejected, and case-insensitive `Host` header overrides are stripped. Only bodyless `GET` and `OPTIONS` HTTP requests are permitted. The crawler, JS analyzer, and API discovery modules share the scanner's scope policy, never follow external links or external source maps, never submit forms, never execute JavaScript, never test discovered credentials, and never invoke discovered API routes.
@@ -231,7 +267,7 @@ Reports are written as `report_<safe-host>_<port>.{txt,json,sarif,md}` inside `-
 
 Run the local test suite (controlled local/loopback/local-CA fixtures only):
 ```bash
-python -m unittest -v test_start test_subprocess_utils test_scope test_findings test_reporting test_scanner_safety test_task2_capabilities test_neon_security_and_features test_neon_task2_upgrades test_cross_platform
+python -m unittest discover -s . -p "test_*.py" -v
 ```
 
 **Disclaimer:** Use only on systems you own or have explicit permission to assess. A clean first-pass scan does not prove an application is secure.

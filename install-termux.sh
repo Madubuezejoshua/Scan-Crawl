@@ -99,8 +99,8 @@ echo "Installing lightweight pure-Python packages from requirements.txt into ${V
 
 echo ""
 echo "Termux installation complete!"
-echo "Check environment:  bash scan-crawl.sh --check-env"
-echo "Run passive scan:   bash scan-crawl.sh https://your-authorized-host.example --authorized"
-echo "Run quick scan:     bash scan-crawl.sh https://your-authorized-host.example --authorized --profile quick"
+echo "Launch interactive: ./scan-crawl.sh"
+echo "Check environment:  ./scan-crawl.sh --check-env"
+echo "Direct CLI scan:    ./scan-crawl.sh https://your-authorized-host.example --authorized"
 echo ""
 echo "Note: Core scans do not require root, Nmap, SQLMap, toilet, or lolcat."

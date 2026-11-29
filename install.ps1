@@ -100,7 +100,8 @@ if ($WithActiveTools) {
 Write-Host "Note: Dirb is intentionally not used; --active runs a bounded same-origin built-in path check."
 Write-Host ""
 Write-Host "Installation complete!"
+Write-Host "Launch interactive: powershell -ExecutionPolicy Bypass -File .\scan-crawl.ps1"
 Write-Host "Check environment:  powershell -ExecutionPolicy Bypass -File .\scan-crawl.ps1 --check-env"
-Write-Host "Run passive scan:   powershell -ExecutionPolicy Bypass -File .\scan-crawl.ps1 https://your-authorized-host.example --authorized"
+Write-Host "Direct CLI scan:    powershell -ExecutionPolicy Bypass -File .\scan-crawl.ps1 https://your-authorized-host.example --authorized"
 Write-Host "Note: Avoid globally disabling Windows execution policy; use per-process '-ExecutionPolicy Bypass' or 'Set-ExecutionPolicy -Scope CurrentUser RemoteSigned' if preferred."
 exit 0

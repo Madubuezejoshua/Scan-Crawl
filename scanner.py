@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup, Comment
@@ -337,6 +337,8 @@ class VulnScanner:
         profile: str = "standard",
         triage_file: Optional[str] = None,
         history_dir: Optional[str] = None,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        quiet_console: bool = False,
     ) -> None:
         if not authorized:
             raise ValueError("Confirm authorization before scanning with authorized=True.")
@@ -517,6 +519,15 @@ class VulnScanner:
         self.omitted_findings_count = 0
         self.errors: List[str] = []
         self.check_statuses: Dict[str, str] = {}
+        self.progress_callback = progress_callback
+        self.quiet_console = bool(quiet_console)
+        self.generated_report_paths: Dict[str, str] = {}
+        self.report_write_failures: Dict[str, str] = {}
+        self.last_summary: Optional[Dict[str, Any]] = None
+        self.scan_status: str = "idle"
+        self._progress_stages: List[Dict[str, Any]] = []
+        self._current_stage_key: Optional[str] = None
+        self._current_stage_label: str = ""
 
     def _remaining_request_budget(self) -> int:
         return max(0, self.max_requests - self.http_request_count)
@@ -610,6 +621,8 @@ class VulnScanner:
             )
 
             self.http_request_count += 1
+            if self._in_full_scan:
+                self._emit_progress()
             request_kwargs["timeout"] = self._bounded_request_timeout(
                 request_kwargs.get("timeout")
             )
@@ -866,6 +879,8 @@ class VulnScanner:
             safe_legacy = safe_text(legacy_message)
             self.findings.append(safe_legacy)
             self._finding_legacy_messages[finding.finding_id] = safe_legacy
+        if self._in_full_scan:
+            self._emit_progress()
         return True
 
     def log(self, message: str, level: str = "INFO") -> None:
@@ -879,7 +894,8 @@ class VulnScanner:
             )
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         entry = f"[{timestamp}] [{level}] {message}"
-        print(entry)
+        if not self.quiet_console:
+            print(entry)
         if "txt" in self.report_formats:
             try:
                 self._ensure_parent_dir(self.report_file)
@@ -4367,17 +4383,139 @@ class VulnScanner:
     def _target_is_ip_literal(self) -> bool:
         return self.scope_policy.target_is_ip_literal
 
+    def _init_progress_stages(self) -> None:
+        stage_defs = [
+            ("validate_target", "Validating target scope and DNS", True),
+            ("port_scan", "Scanning network ports", bool(self.active)),
+            ("tls", "Inspecting TLS and certificate configuration", True),
+            ("discovery_files", "Checking robots.txt, sitemap and security.txt", True),
+            ("crawl", "Crawling same-origin pages", bool(self.enable_crawl)),
+            ("headers", "Checking HTTP security headers and cookies", True),
+            ("cors", "Evaluating CORS configuration", True),
+            ("dns_mixed_content", "Checking DNS security records and mixed content", True),
+            ("secrets", "Scanning responses for exposed secrets", True),
+            ("forms", "Inspecting HTML forms and authentication controls", True),
+            ("javascript", "Analysing JavaScript resources", bool(self.enable_js_analysis)),
+            ("api_discovery", "Discovering API documentation", bool(self.enable_api_discovery)),
+            ("app_intelligence", "Analysing application and operational intelligence", True),
+            ("sqlmap", "Running SQL injection checks", bool(self.active)),
+            ("directory_bruteforce", "Checking sensitive same-origin paths", bool(self.active)),
+            ("reports", "Generating assessment reports", True),
+        ]
+        self._progress_stages = [
+            {
+                "key": key,
+                "label": label,
+                "enabled": enabled,
+                "status": "pending" if enabled else "skipped",
+            }
+            for key, label, enabled in stage_defs
+        ]
+        self._current_stage_key = None
+        self._current_stage_label = ""
+
+    def _set_stage_status(self, stage_key: str, stage_status: str) -> None:
+        for stage in self._progress_stages:
+            if stage["key"] == stage_key:
+                stage["status"] = stage_status
+                if stage_status == "running":
+                    self._current_stage_key = stage_key
+                    self._current_stage_label = stage["label"]
+                break
+
+    def _emit_progress(self, *, status: Optional[str] = None) -> None:
+        if not callable(self.progress_callback):
+            return
+        planned = [stage for stage in self._progress_stages if stage["enabled"]]
+        total_stages = max(1, len(planned))
+        completed_stages = sum(1 for stage in planned if stage["status"] == "completed")
+        effective_status = status or self.scan_status
+        raw_percent = int((completed_stages * 100) // total_stages)
+        if (
+            effective_status == "completed"
+            and completed_stages == total_stages
+            and not self._aborted_reason
+            and not self.report_write_failures
+        ):
+            percent = 100
+        else:
+            percent = min(99, raw_percent)
+
+        pages_discovered = 0
+        if self._crawl_result is not None:
+            pages_discovered = len(self._crawl_result.pages_discovered)
+        elif self._cached_landing_response is not None:
+            pages_discovered = 1
+
+        elapsed = 0.0
+        if self._scan_started_monotonic is not None:
+            elapsed = max(0.0, time.monotonic() - self._scan_started_monotonic)
+
+        snapshot = {
+            "target": self.report_target,
+            "status": effective_status,
+            "percent": percent,
+            "completed_stages": completed_stages,
+            "total_stages": total_stages,
+            "current_stage_key": self._current_stage_key,
+            "current_stage_label": self._current_stage_label,
+            "stages": [
+                {
+                    "key": stage["key"],
+                    "label": stage["label"],
+                    "enabled": stage["enabled"],
+                    "status": stage["status"],
+                }
+                for stage in self._progress_stages
+            ],
+            "elapsed_seconds": round(elapsed, 2),
+            "requests_completed": self.http_request_count,
+            "max_requests": self.max_requests,
+            "pages_discovered": pages_discovered,
+            "findings_count": len(self.structured_findings),
+            "aborted_reason": self._aborted_reason,
+        }
+        try:
+            self.progress_callback(snapshot)
+        except KeyboardInterrupt:
+            raise
+        except Exception:
+            pass
+
     def _execute_full_scan(self) -> None:
         started_at = self._scan_started_monotonic or time.monotonic()
         self._aborted_reason = None
         self.check_statuses.clear()
         self.omitted_findings_count = 0
+        self.generated_report_paths = {}
+        self.report_write_failures = {}
+        self.last_summary = None
         self._crawl_result = None
         self._js_result = None
         self._api_result = None
         self._app_intelligence = None
         self._sitemap_seed_urls = []
-        self.validate_target()
+        self._init_progress_stages()
+        self.scan_status = "scanning"
+
+        self._set_stage_status("validate_target", "running")
+        self._emit_progress()
+        try:
+            self.validate_target()
+        except KeyboardInterrupt:
+            self._set_stage_status("validate_target", "interrupted")
+            self._aborted_reason = "Scan interrupted by user (KeyboardInterrupt)."
+            self.scan_status = "interrupted"
+            self._emit_progress(status="interrupted")
+            raise
+        except Exception as err:
+            self._set_stage_status("validate_target", "failed")
+            self._aborted_reason = self.redact_sensitive_text(str(err))
+            self.scan_status = "failed"
+            self._emit_progress(status="failed")
+            raise
+        self._set_stage_status("validate_target", "completed")
+        self._emit_progress()
 
         if "txt" in self.report_formats:
             self._ensure_parent_dir(self.report_file)
@@ -4394,46 +4532,100 @@ class VulnScanner:
 
         self.log(f"Starting Full Scan on {self.report_target}")
 
+        stage_runners = (
+            ("port_scan", bool(self.active), self.run_port_scan),
+            ("tls", True, self.analyze_tls),
+            ("discovery_files", True, self.analyze_discovery_files),
+            ("crawl", bool(self.enable_crawl), self.crawl_target),
+            ("headers", True, self.analyze_headers),
+            ("cors", True, self.analyze_cors),
+            ("dns_mixed_content", True, self.analyze_dns_and_mixed_content),
+            ("secrets", True, self.scan_for_secrets),
+            ("forms", True, self.analyze_forms),
+            ("javascript", bool(self.enable_js_analysis), self.analyze_javascript),
+            ("api_discovery", bool(self.enable_api_discovery), self.discover_apis),
+            ("app_intelligence", True, self.analyze_app_intelligence),
+            ("sqlmap", bool(self.active), self.run_sqlmap),
+            ("directory_bruteforce", bool(self.active), self.run_directory_bruteforce),
+        )
+
         self._in_full_scan = True
         self._cached_landing_response = None
         interrupted_error: Optional[KeyboardInterrupt] = None
+        unexpected_error: Optional[Exception] = None
+        active_stage_key: Optional[str] = None
         try:
-            self.run_port_scan()
-            self.analyze_tls()
-            self.analyze_discovery_files()
-            self.crawl_target()
-            self.analyze_headers()
-            self.analyze_cors()
-            self.analyze_dns_and_mixed_content()
-            self.scan_for_secrets()
-            self.analyze_forms()
-            self.analyze_javascript()
-            self.discover_apis()
-            self.analyze_app_intelligence()
-            self.run_sqlmap()
-            self.run_directory_bruteforce()
+            for stage_key, stage_enabled, stage_fn in stage_runners:
+                active_stage_key = stage_key
+                if stage_enabled:
+                    self._set_stage_status(stage_key, "running")
+                    self._emit_progress()
+                stage_fn()
+                if stage_enabled:
+                    self._set_stage_status(stage_key, "completed")
+                    self._emit_progress()
         except KeyboardInterrupt as interrupt_exc:
             interrupted_error = interrupt_exc
+            if active_stage_key:
+                self._set_stage_status(active_stage_key, "interrupted")
             self._aborted_reason = "Scan interrupted by user (KeyboardInterrupt)."
+            self.scan_status = "interrupted"
             self.add_error(f"Scan stopped early: {self._aborted_reason}")
             self.log(f"Scan stopped early: {self._aborted_reason}", "WARN")
+            self._emit_progress(status="interrupted")
         except FATAL_SCAN_ERRORS as fatal_error:
+            if active_stage_key:
+                self._set_stage_status(active_stage_key, "failed")
             self._aborted_reason = self.redact_sensitive_text(str(fatal_error))
+            self.scan_status = "partial"
             self.add_error(f"Scan stopped early: {self._aborted_reason}")
             self.log(f"Scan stopped early: {self._aborted_reason}", "WARN")
+            self._emit_progress(status="partial")
+        except Exception as err:
+            unexpected_error = err
+            if active_stage_key:
+                self._set_stage_status(active_stage_key, "failed")
+            self._aborted_reason = self.redact_sensitive_text(str(err))
+            self.scan_status = "partial" if self.structured_findings else "failed"
+            self.add_error(f"Scan stopped early due to unexpected error: {self._aborted_reason}")
+            self.log(f"Scan stopped early: {self._aborted_reason}", "WARN")
+            self._emit_progress(status=self.scan_status)
         finally:
             self._in_full_scan = False
             self._cached_landing_response = None
             self._scan_duration_seconds = max(0.0, time.monotonic() - started_at)
 
+        self._set_stage_status("reports", "running")
+        self._emit_progress()
         try:
             self._write_reports()
         except OSError:
+            self._set_stage_status("reports", "failed")
             if interrupted_error is not None:
+                self.scan_status = "interrupted"
+                self._emit_progress(status="interrupted")
                 raise interrupted_error
+            if unexpected_error is not None:
+                self.scan_status = "failed"
+                self._emit_progress(status="failed")
+                raise unexpected_error
+            self.scan_status = "partial" if self.generated_report_paths else "failed"
+            self._emit_progress(status=self.scan_status)
             raise
+        self._set_stage_status("reports", "completed")
         if interrupted_error is not None:
+            self.scan_status = "interrupted"
+            self._emit_progress(status="interrupted")
             raise interrupted_error
+        if unexpected_error is not None:
+            self._emit_progress(status=self.scan_status)
+            raise unexpected_error
+        if self._aborted_reason:
+            self.scan_status = "partial"
+            self._emit_progress(status="partial")
+        else:
+            self.scan_status = "completed"
+            self._emit_progress(status="completed")
 
     def _write_reports(self) -> None:
         report_findings = [
@@ -4520,6 +4712,9 @@ class VulnScanner:
                 report_errors.append(f"Could not write scan history: {err}")
                 summary["error_count"] = len(report_errors)
 
+        self.last_summary = summary
+        self.generated_report_paths = {}
+        self.report_write_failures = {}
         generated_files: List[str] = []
         write_failures: List[str] = []
 
@@ -4535,8 +4730,11 @@ class VulnScanner:
                 with open(self.report_file, "a", encoding="utf-8") as f:
                     f.write(footer)
                 generated_files.append(self.report_file)
+                self.generated_report_paths["txt"] = os.path.abspath(self.report_file)
             except OSError as err:
-                write_failures.append(f"txt ({err})")
+                safe_err = self.redact_sensitive_text(str(err))
+                write_failures.append(f"txt ({safe_err})")
+                self.report_write_failures["txt"] = safe_err
 
         if "json" in self.report_formats:
             try:
@@ -4553,8 +4751,11 @@ class VulnScanner:
                 with open(self.json_report_file, "w", encoding="utf-8") as f:
                     json.dump(payload, f, indent=2)
                 generated_files.append(self.json_report_file)
+                self.generated_report_paths["json"] = os.path.abspath(self.json_report_file)
             except OSError as err:
-                write_failures.append(f"json ({err})")
+                safe_err = self.redact_sensitive_text(str(err))
+                write_failures.append(f"json ({safe_err})")
+                self.report_write_failures["json"] = safe_err
 
         if "sarif" in self.report_formats:
             try:
@@ -4567,8 +4768,11 @@ class VulnScanner:
                 with open(self.sarif_report_file, "w", encoding="utf-8") as f:
                     json.dump(sarif_payload, f, indent=2)
                 generated_files.append(self.sarif_report_file)
+                self.generated_report_paths["sarif"] = os.path.abspath(self.sarif_report_file)
             except OSError as err:
-                write_failures.append(f"sarif ({err})")
+                safe_err = self.redact_sensitive_text(str(err))
+                write_failures.append(f"sarif ({safe_err})")
+                self.report_write_failures["sarif"] = safe_err
 
         if "md" in self.report_formats:
             try:
@@ -4582,8 +4786,11 @@ class VulnScanner:
                 with open(self.markdown_report_file, "w", encoding="utf-8") as f:
                     f.write(markdown_text)
                 generated_files.append(self.markdown_report_file)
+                self.generated_report_paths["md"] = os.path.abspath(self.markdown_report_file)
             except OSError as err:
-                write_failures.append(f"md ({err})")
+                safe_err = self.redact_sensitive_text(str(err))
+                write_failures.append(f"md ({safe_err})")
+                self.report_write_failures["md"] = safe_err
 
         if self.save_baseline_path:
             try:
@@ -4594,10 +4801,13 @@ class VulnScanner:
                     summary=summary,
                 )
                 generated_files.append(self.save_baseline_path)
+                self.generated_report_paths["baseline"] = os.path.abspath(self.save_baseline_path)
             except OSError as err:
-                write_failures.append(f"baseline ({err})")
+                safe_err = self.redact_sensitive_text(str(err))
+                write_failures.append(f"baseline ({safe_err})")
+                self.report_write_failures["baseline"] = safe_err
 
-        if generated_files:
+        if generated_files and not self.quiet_console:
             print(f"\nScan complete.\nReports saved to: {', '.join(generated_files)}")
         if write_failures:
             raise OSError(f"Failed to write report output(s): {'; '.join(write_failures)}")

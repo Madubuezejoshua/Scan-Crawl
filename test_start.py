@@ -70,7 +70,7 @@ class StartupBannerTests(unittest.TestCase):
 
         def capture_prompt(prompt):
             prompt_output.append((prompt, output.getvalue()))
-            return "example.test"
+            return "exit"
 
         with patch.object(start.sys, "argv", ["start.py"]), patch.object(
             start.sys,
@@ -80,12 +80,21 @@ class StartupBannerTests(unittest.TestCase):
             "start.shutil.which",
             return_value=None,
         ), patch("builtins.input", side_effect=capture_prompt):
-            with self.assertRaises(SystemExit):
-                start.main()
+            rc = start.main()
 
-        self.assertIn("Enter the URL to scan", prompt_output[0][0])
+        self.assertEqual(rc, 0)
+        self.assertIn("Target URL:", prompt_output[0][0])
         self.assertIn("Authorized Website Security Scanner", prompt_output[0][1])
         self.assertEqual(output.getvalue().count("Authorized Website Security Scanner"), 1)
+
+        # Non-interactive CLI mode still requires --authorized explicitly
+        non_int_out = io.StringIO()
+        non_int_err = io.StringIO()
+        with patch.object(start.sys, "stdout", non_int_out), patch.object(
+            start.sys, "stderr", non_int_err
+        ), patch("builtins.input", return_value="example.test"):
+            with self.assertRaises(SystemExit):
+                start.main(["--non-interactive", "--no-banner"])
 
     def test_normalize_url_rejects_empty_userinfo_and_unsupported_schemes(self):
         for bad_url in ("https://@example.test", "ftp://example.test", "   "):
@@ -360,6 +369,20 @@ class CrossPlatformLiveShellTests(unittest.TestCase):
             )
             self.assertEqual(err_res.returncode, 1)
 
+            # One-command interactive startup (no URL arg) validates invalid URL and exits cleanly
+            int_res = subprocess.run(
+                ["bash", os.path.join(spaced_dir, "scan-crawl.sh")],
+                cwd=tmp,
+                input="not a url\nexit\n",
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(int_res.returncode, 0, int_res.stderr)
+            self.assertIn("[ SYSTEM STATUS ]", int_res.stdout)
+            self.assertIn("ENTER TARGET URL", int_res.stdout)
+            self.assertIn("spaces or whitespace are not allowed", int_res.stdout)
+
     def test_live_windows_cmd_and_powershell_install_and_launchers_with_spaces(self):
         import os
         import shutil
@@ -416,6 +439,18 @@ class CrossPlatformLiveShellTests(unittest.TestCase):
                 timeout=30,
             )
             self.assertEqual(cmd_bad.returncode, 1)
+
+            cmd_int = subprocess.run(
+                [comspec, "/c", "scan-crawl.bat"],
+                cwd=cmd_dir,
+                input="not a url\nexit\n",
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(cmd_int.returncode, 0, cmd_int.stderr)
+            self.assertIn("[ SYSTEM STATUS ]", cmd_int.stdout)
+            self.assertIn("ENTER TARGET URL", cmd_int.stdout)
 
             # 2. Real Windows PowerShell workflow in a directory containing spaces
             ps_dir = os.path.join(tmp, "Scan Crawl PS Space")
@@ -479,6 +514,45 @@ class CrossPlatformLiveShellTests(unittest.TestCase):
                 timeout=30,
             )
             self.assertEqual(ps_bad.returncode, 1)
+
+            ps_int = subprocess.run(
+                [
+                    pwsh,
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    os.path.join(ps_dir, "scan-crawl.ps1"),
+                ],
+                cwd=tmp,
+                input="not a url\nexit\n",
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(ps_int.returncode, 0, ps_int.stderr)
+            self.assertIn("[ SYSTEM STATUS ]", ps_int.stdout)
+            self.assertIn("ENTER TARGET URL", ps_int.stdout)
+
+
+def load_tests(loader, standard_tests, pattern):
+    """Include extended Neon test suites automatically under explicit CI module runs.
+
+    When unittest runs via ``python -m unittest test_start ...`` (as in CI),
+    ``pattern`` is None, so this hook appends the extended Neon test modules
+    without duplicating tests when running ``unittest discover -p 'test_*.py'``.
+    """
+    suite = unittest.TestSuite()
+    suite.addTests(standard_tests)
+    if pattern is None:
+        for mod_name in (
+            "test_neon_security_and_features",
+            "test_neon_task2_upgrades",
+            "test_cross_platform",
+            "test_interactive_ui",
+        ):
+            suite.addTests(loader.loadTestsFromName(mod_name))
+    return suite
 
 
 if __name__ == "__main__":

@@ -132,6 +132,6 @@ done
 
 echo ""
 echo "Installation complete! (${DISTRO_ID})"
+echo "Launch interactive: ./scan-crawl.sh"
 echo "Check environment:  ./scan-crawl.sh --check-env"
-echo "Run passive scan:   ./scan-crawl.sh https://your-authorized-host.example --authorized"
-echo "Run active scan:    ./scan-crawl.sh https://your-authorized-host.example --authorized --active"
+echo "Direct CLI scan:    ./scan-crawl.sh https://your-authorized-host.example --authorized"
