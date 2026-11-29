@@ -69,11 +69,11 @@ if not exist "%VENV_DIR%\Scripts\python.exe" (
 )
 
 echo Installing core Python dependencies from requirements.txt into .venv...
-"%VENV_DIR%\Scripts\python.exe" -m pip install --upgrade pip
+"%VENV_DIR%\Scripts\python.exe" -m pip install --disable-pip-version-check --upgrade pip
 if errorlevel 1 (
     echo Warning: Could not upgrade pip; continuing with installed pip version.
 )
-"%VENV_DIR%\Scripts\python.exe" -m pip install -r "%REQ_FILE%"
+"%VENV_DIR%\Scripts\python.exe" -m pip install --disable-pip-version-check -r "%REQ_FILE%"
 if errorlevel 1 (
     echo Error: Failed to install Python dependencies from "%REQ_FILE%". 1>&2
     exit /b 1

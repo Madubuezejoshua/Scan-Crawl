@@ -37,7 +37,8 @@ function Find-Python310Plus {
         if (-not $cmd) { continue }
         try {
             $global:LASTEXITCODE = 0
-            & $cmd.Source @($candidate.PrefixArgs) -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" 2>$null | Out-Null
+            $prefix = $candidate.PrefixArgs
+            & $cmd.Source @prefix -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" 2>$null | Out-Null
             if ($LASTEXITCODE -eq 0) {
                 return @{ Exe = $cmd.Source; PrefixArgs = $candidate.PrefixArgs }
             }
@@ -58,7 +59,8 @@ Write-Host "Using Python interpreter: $($py.Exe) $($py.PrefixArgs -join ' ')"
 
 if (-not (Test-Path -LiteralPath $VenvPython)) {
     Write-Host "Creating isolated Python virtual environment in '$VenvDir'..."
-    & $py.Exe @($py.PrefixArgs) -m venv $VenvDir
+    $pyPrefix = $py.PrefixArgs
+    & $py.Exe @pyPrefix -m venv $VenvDir
     if ($LASTEXITCODE -ne 0) {
         [Console]::Error.WriteLine("Error: Failed to create virtual environment in '$VenvDir'.")
         exit 1

@@ -239,6 +239,9 @@ class InstallAndLauncherScriptVerificationTests(unittest.TestCase):
             launch_bat = fh.read()
         self.assertIn("%~dp0", launch_bat)
         self.assertIn("exit /b %ERRORLEVEL%", launch_bat)
+        # Guard against Windows CMD parse-time %ERRORLEVEL% expansion inside parenthesized blocks
+        self.assertIsNone(re.search(r"\([^)]*%ERRORLEVEL%[^)]*\)", launch_bat, re.IGNORECASE))
+        self.assertIsNone(re.search(r"\([^)]*%ERRORLEVEL%[^)]*\)", install_bat, re.IGNORECASE))
 
         with open(os.path.join(REPO_ROOT, "install.ps1"), "r", encoding="utf-8") as fh:
             install_ps1 = fh.read()
