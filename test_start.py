@@ -603,6 +603,7 @@ def load_tests(loader, standard_tests, pattern):
             "test_cross_platform",
             "test_interactive_ui",
             "test_prompt2_122_upgrades",
+            "test_prompt3_assessment_interface",
         ):
             suite.addTests(loader.loadTestsFromName(mod_name))
     return suite

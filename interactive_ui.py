@@ -1,8 +1,11 @@
 """Interactive terminal application for SCAN CRAWL.
 
 Provides one-command interactive startup, strict URL & authorization validation,
-real-time scanner progress rendering, exact absolute report paths, graceful
-interruption/error handling, and multi-scan sessions on top of the existing
+the 8-choice assessment selection menu ([1] EVERYTHING, [2] ALL, [3]-[7] Quick Categories,
+[8] OTHERS), Argon2id password-protected ALL mode with 4-step company authorization
+and related-asset scope approval, centralized module-registry execution, real-time
+progress rendering, confirmed vs. unverified finding counts, exact absolute report paths,
+graceful interruption/error handling, and multi-scan sessions on top of the existing
 VulnScanner engine without duplicating any security or scanning logic.
 """
 
@@ -21,7 +24,18 @@ import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, TextIO, Tuple
 from urllib.parse import urlparse
 
-from findings import Severity
+from all_mode_auth import AllModePasswordManager, read_hidden_password
+from findings import Severity, ValidationStatus
+from module_registry import (
+    AssessmentModuleDefinition,
+    DiscoveredRelatedAsset,
+    MAIN_MENU_CHOICES,
+    discover_candidate_related_assets,
+    get_all_mode_modules,
+    get_everything_mode_modules,
+    get_others_menu_modules,
+    resolve_modules_for_main_selection,
+)
 from platform_utils import (
     collect_environment_report,
     configure_console_io,
@@ -51,6 +65,7 @@ _FORMAT_LABELS = {
     "json": "JSON",
     "sarif": "SARIF",
     "md": "Markdown",
+    "html": "HTML",
     "baseline": "Baseline",
 }
 
@@ -60,6 +75,7 @@ _RED = "\033[31m"
 _GREEN = "\033[32m"
 _YELLOW = "\033[33m"
 _CYAN = "\033[36m"
+_MAGENTA = "\033[35m"
 _DIM = "\033[2m"
 
 
@@ -293,7 +309,6 @@ def describe_scan_error(exc: BaseException) -> Tuple[str, str]:
             redact_ui_text(str(exc)) or "The scan reached its configured execution timeout.",
         )
 
-    # Check requests exceptions dynamically to keep module importable even if requests is absent.
     exc_name = type(exc).__name__
     exc_mod = type(exc).__module__
     if exc_mod.startswith("requests"):
@@ -446,6 +461,24 @@ def summarize_severity_counts(scanner: Any) -> Dict[str, int]:
     return counts
 
 
+def summarize_verification_counts(scanner: Any) -> Dict[str, int]:
+    """Summarize confirmed versus unverified/observed/review findings."""
+    confirmed = 0
+    unverified = 0
+    for finding in getattr(scanner, "structured_findings", ()) or ():
+        v_status = getattr(finding, "validation_status", None)
+        v_tier = str(getattr(finding, "verification_tier", "") or "").lower()
+        val_str = v_status.value if isinstance(v_status, ValidationStatus) else str(v_status or "").lower()
+        if val_str == "confirmed" or v_tier in ("confirmed_active", "confirmed_passive", "confirmed"):
+            confirmed += 1
+        else:
+            unverified += 1
+    return {
+        "confirmed": confirmed,
+        "unverified": unverified,
+    }
+
+
 def extract_findings_summary(scanner: Any) -> List[Dict[str, Any]]:
     """Return a severity-prioritized, redacted summary list of findings for terminal review."""
     rank_map = {
@@ -461,6 +494,8 @@ def extract_findings_summary(scanner: Any) -> List[Dict[str, Any]]:
         sev_val = sev.value if isinstance(sev, Severity) else str(sev or "Informational")
         cat = getattr(finding, "category", None)
         cat_val = getattr(cat, "value", str(cat or ""))
+        v_status = getattr(finding, "validation_status", None)
+        v_val = v_status.value if isinstance(v_status, ValidationStatus) else str(v_status or "observed")
         items.append(
             {
                 "finding_id": str(getattr(finding, "finding_id", "") or ""),
@@ -469,6 +504,7 @@ def extract_findings_summary(scanner: Any) -> List[Dict[str, Any]]:
                 "title": redact_ui_text(getattr(finding, "title", "Unnamed finding") or "Unnamed finding"),
                 "cwe": getattr(finding, "cwe", None),
                 "category": cat_val,
+                "validation_status": v_val,
                 "affected_url": redact_ui_text(getattr(finding, "affected_url", "") or ""),
                 "remediation": redact_ui_text(getattr(finding, "remediation", "") or ""),
             }
@@ -505,6 +541,57 @@ def list_recent_scan_directories(base_dir: str, *, limit: int = 10) -> List[Tupl
     return [(path, count) for _mtime, path, count in entries[:limit]]
 
 
+def parse_others_menu_selection(raw_input: str, max_index: int) -> Tuple[str, List[int]]:
+    """Parse an OTHERS menu selection supporting single number, comma/range multi-select, or navigation commands.
+
+    Returns (action, selected_indices) where action is one of:
+    - "select": 1-based indices in selected_indices
+    - "all_others": all modules 1..max_index
+    - "back": return to main assessment menu
+    - "main": return to main assessment menu
+    - "exit": exit session
+    - "invalid": invalid input
+    """
+    cleaned = (raw_input or "").strip().lower()
+    if not cleaned:
+        return ("invalid", [])
+    if cleaned in ("b", "back"):
+        return ("back", [])
+    if cleaned in ("m", "main", "menu", "0"):
+        return ("main", [])
+    if cleaned in ("q", "quit", "exit"):
+        return ("exit", [])
+    if cleaned in ("a", "all"):
+        return ("all_others", list(range(1, max_index + 1)))
+
+    # Support comma-separated numbers, space-separated numbers, or ranges like 1,3,5 or 1-4
+    tokens = [tok.strip() for tok in re.split(r"[,\s]+", cleaned) if tok.strip()]
+    if not tokens:
+        return ("invalid", [])
+    selected: List[int] = []
+    for tok in tokens:
+        if "-" in tok:
+            parts = tok.split("-", 1)
+            if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                return ("invalid", [])
+            start_idx, end_idx = int(parts[0]), int(parts[1])
+            if start_idx < 1 or end_idx > max_index or start_idx > end_idx:
+                return ("invalid", [])
+            for idx in range(start_idx, end_idx + 1):
+                if idx not in selected:
+                    selected.append(idx)
+        elif tok.isdigit():
+            idx = int(tok)
+            if not (1 <= idx <= max_index):
+                return ("invalid", [])
+            if idx not in selected:
+                selected.append(idx)
+        else:
+            return ("invalid", [])
+
+    return ("select", selected) if selected else ("invalid", [])
+
+
 class InteractiveScanCrawlApp:
     """Lightweight, cross-platform interactive terminal interface for SCAN CRAWL."""
 
@@ -514,12 +601,15 @@ class InteractiveScanCrawlApp:
         settings: Optional[Mapping[str, Any]] = None,
         base_reports_dir: Optional[str] = None,
         input_fn: Optional[Callable[[str], str]] = None,
+        password_input_fn: Optional[Callable[[str], str]] = None,
         output_stream: Optional[TextIO] = None,
         error_stream: Optional[TextIO] = None,
         scanner_factory: Optional[Callable[..., Any]] = None,
         banner_fn: Optional[Callable[[], None]] = None,
         open_dir_fn: Optional[Callable[[str], Tuple[bool, str]]] = None,
         status_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+        password_manager: Optional[AllModePasswordManager] = None,
+        asset_discovery_fn: Optional[Callable[[str], List[DiscoveredRelatedAsset]]] = None,
     ) -> None:
         self.settings: Dict[str, Any] = dict(settings or {})
         self.base_reports_dir = (
@@ -528,23 +618,35 @@ class InteractiveScanCrawlApp:
             else default_reports_base_dir()
         )
         self.input_fn = input_fn
+        self.password_input_fn = password_input_fn
         self.out: TextIO = sys.stdout if output_stream is None else output_stream
         self.err: TextIO = sys.stderr if error_stream is None else error_stream
         self.scanner_factory = scanner_factory
         self.banner_fn = banner_fn
         self.open_dir_fn = open_dir_fn or open_report_directory
         self.status_fn = status_fn or collect_system_status
+        self.password_manager = password_manager or AllModePasswordManager()
+        self.asset_discovery_fn = asset_discovery_fn or discover_candidate_related_assets
 
         self._last_progress_render = 0.0
         self._last_stage_signature: Optional[Tuple[Any, ...]] = None
         self._last_progress_snapshot: Optional[Dict[str, Any]] = None
         self._cached_banner_key: Optional[Tuple[int, bool]] = None
         self._cached_banner_text: Optional[str] = None
+        self._seen_finding_titles: List[str] = []
 
     def _read_input(self, prompt: str) -> str:
         if self.input_fn is not None:
             return self.input_fn(prompt)
         return input(prompt)
+
+    def _read_password(self, prompt: str = "ALL-Mode Password: ") -> str:
+        return read_hidden_password(
+            prompt=prompt,
+            password_input_fn=self.password_input_fn,
+            fallback_input_fn=self.input_fn,
+            stream=self.out,
+        )
 
     def _width(self) -> int:
         cols = get_terminal_columns(default=80)
@@ -680,7 +782,7 @@ class InteractiveScanCrawlApp:
         if lower in ("help", "?"):
             self._write("")
             self._write(self._style("[ INTERACTIVE COMMANDS ]", _BOLD, _CYAN))
-            self._write("  https://<target>         Validate URL, confirm authorization, and scan")
+            self._write("  https://<target>         Validate URL, confirm authorization, and select assessment")
             self._write("  profile <name>           Switch profile: standard, quick, deep, api-focused, ci")
             self._write("  env                      Show local Python/TLS/optional-tool readiness")
             self._write("  reports                  List recent saved scan report directories")
@@ -801,6 +903,440 @@ class InteractiveScanCrawlApp:
                 )
             )
 
+    def render_main_assessment_menu(self, target_url: str) -> None:
+        """Render the exact 8-choice assessment selection menu from Prompt 3."""
+        display_target = urlparse(target_url)._replace(query="", fragment="").geturl()
+        self._write("")
+        self._write(self._style(self._rule("="), _CYAN))
+        self._write(self._style(self._center("SCAN CRAWL"), _BOLD, _CYAN))
+        self._write(self._style(self._rule("="), _CYAN))
+        self._write("")
+        self._write(f"TARGET: {self._style(display_target, _BOLD)}")
+        self._write("")
+        self._write(self._style("SELECT YOUR SECURITY ASSESSMENT:", _BOLD))
+        self._write("")
+
+        # Visually distinguish [1] EVERYTHING and [2] ALL from the 6 categories
+        self._write(
+            f"{self._style('[1] EVERYTHING', _BOLD, _GREEN)}  "
+            f"{self._style('— Unified Full-Spectrum Assessment (All Standard Modules)', _DIM)}"
+        )
+        self._write(
+            f"{self._style('[2] ALL', _BOLD, _MAGENTA)}         "
+            f"{self._style('— Protected Company-Authorized Red-Team Mode [LOCKED]', _YELLOW)}"
+        )
+        self._write(self._style(self._rule("-"), _DIM))
+        for num, label, _cat_key, _desc in MAIN_MENU_CHOICES[2:]:
+            self._write(f"[{num}] {label}")
+        self._write("")
+
+    def _run_all_mode_gate_sequence(
+        self,
+        target_url: str,
+    ) -> Tuple[bool, List[str]]:
+        """Execute the 4-step ALL-mode security gate (Password -> Authorization -> Scope -> Execute).
+
+        Returns (approved, approved_additional_origins).
+        """
+        display_target = urlparse(target_url)._replace(query="", fragment="").geturl()
+        self._write("")
+        self._write(self._style(self._rule("="), _MAGENTA))
+        self._write(self._style(self._center("ALL MODE — ADVANCED RED-TEAM ASSESSMENT"), _BOLD, _MAGENTA))
+        self._write(self._style(self._rule("="), _MAGENTA))
+        self._write("")
+        self._write(
+            "ALL mode is the advanced company-authorized red-team assessment workflow."
+        )
+        self._write(
+            "It requires: (1) Argon2id password authentication, (2) explicit company"
+        )
+        self._write(
+            "authorization confirmation, and (3) explicit per-asset scope approval."
+        )
+        self._write("")
+
+        # ------------------------------------------------------------------
+        # STEP 1 — PASSWORD VERIFICATION
+        # ------------------------------------------------------------------
+        self._write(self._style("STEP 1 — PASSWORD VERIFICATION", _BOLD, _CYAN))
+        if self.password_manager.is_locked_out():
+            rem = int(round(self.password_manager.remaining_lockout_seconds()))
+            self._write(
+                self._style(
+                    f"[!] ALL mode is temporarily locked due to failed attempts ({rem}s remaining).",
+                    _RED,
+                )
+            )
+            return False, []
+
+        if not self.password_manager.is_configured():
+            self._write(
+                self._style(
+                    "[!] No ALL-mode Argon2id password is configured on this system.",
+                    _YELLOW,
+                )
+            )
+            self._write(
+                "Would you like to configure a local Argon2id ALL-mode password now?"
+            )
+            try:
+                setup_choice = self._read_input("Configure ALL-mode password now? [y/N]: ")
+            except (KeyboardInterrupt, EOFError):
+                self._write("")
+                return False, []
+            if (setup_choice or "").strip().lower() not in ("y", "yes"):
+                self._write(self._style("[!] ALL mode cancelled (password not configured).", _YELLOW))
+                return False, []
+            try:
+                new_pw = self._read_password("Set new ALL-mode password (min 10 chars, upper/lower/digit): ")
+                confirm_pw = self._read_password("Confirm new ALL-mode password: ")
+            except (KeyboardInterrupt, EOFError):
+                self._write("")
+                return False, []
+            if new_pw != confirm_pw:
+                self._write(self._style("[!] Passwords did not match. ALL mode cancelled.", _RED))
+                return False, []
+            try:
+                self.password_manager.configure_password(new_pw, persist=True)
+                self._write(self._style("[+] Argon2id password configured securely.", _GREEN))
+            except ValueError as err:
+                self._write(self._style(f"[!] {err}", _RED))
+                return False, []
+
+        verified = False
+        while not verified:
+            if self.password_manager.is_locked_out():
+                rem = int(round(self.password_manager.remaining_lockout_seconds()))
+                self._write(
+                    self._style(
+                        f"[!] ALL mode locked for {rem}s due to repeated failed password attempts.",
+                        _RED,
+                    )
+                )
+                return False, []
+            try:
+                candidate = self._read_password("Enter ALL-mode password: ")
+            except (KeyboardInterrupt, EOFError):
+                self._write("")
+                return False, []
+            ok, msg = self.password_manager.verify_attempt(candidate)
+            if ok:
+                self._write(self._style(f"[+] {msg}", _GREEN))
+                verified = True
+                break
+            self._write(self._style(f"[!] {msg}", _RED))
+            if self.password_manager.is_locked_out():
+                return False, []
+
+        # ------------------------------------------------------------------
+        # STEP 2 — COMPANY AUTHORIZATION
+        # ------------------------------------------------------------------
+        self._write("")
+        self._write(self._style("STEP 2 — COMPANY AUTHORIZATION", _BOLD, _CYAN))
+        self._write("")
+        self._write(
+            '"Are you authorized by your company to perform this advanced assessment '
+            'against the selected target and approved connected assets?"'
+        )
+        self._write("")
+        self._write("[1] YES — I CONFIRM AUTHORIZATION")
+        self._write("[2] NO — CANCEL")
+        self._write("")
+        try:
+            auth_choice = self._read_input("Enter selection [1-2]: ")
+        except (KeyboardInterrupt, EOFError):
+            self._write("")
+            return False, []
+        if (auth_choice or "").strip() != "1":
+            self._write(
+                self._style(
+                    "\n[!] Company authorization was not confirmed. Cancelling ALL mode.",
+                    _YELLOW,
+                )
+            )
+            return False, []
+        self._write(self._style("[+] Company authorization explicitly confirmed.", _GREEN))
+
+        # ------------------------------------------------------------------
+        # STEP 3 — TARGET AND ASSET SCOPE
+        # ------------------------------------------------------------------
+        self._write("")
+        self._write(self._style("STEP 3 — TARGET AND ASSET SCOPE", _BOLD, _CYAN))
+        self._write(
+            "Discovering potential related assets (Discovery does NOT grant permission to scan)..."
+        )
+        discovered_assets = self.asset_discovery_fn(target_url)
+        self._write("")
+        self._write(f"Discovered Related Assets for {display_target}:")
+        approvable_ids: List[int] = []
+        for asset in discovered_assets:
+            if asset.authorized_by_default:
+                badge = self._style("[APPROVED PRIMARY TARGET]", _GREEN, _BOLD)
+            elif asset.ownership_status == "external_third_party":
+                badge = self._style("[EXTERNAL THIRD-PARTY — PASSIVE INVENTORY ONLY]", _YELLOW)
+            else:
+                badge = self._style("[REQUIRES EXPLICIT APPROVAL]", _CYAN)
+                approvable_ids.append(asset.asset_id)
+            self._write(
+                f"  [{asset.asset_id}] {asset.origin_or_host} ({asset.asset_type}) — {badge}"
+            )
+            self._write(f"      Relationship: {asset.relationship}")
+
+        approved_additional_origins: List[str] = []
+        if approvable_ids:
+            self._write("")
+            self._write(
+                "Only approved company-owned or separately authorized assets may enter active scope."
+            )
+            self._write(
+                f"Enter asset number(s) to approve for scope (e.g., {','.join(map(str, approvable_ids[:2]))}), "
+                "or press Enter to keep ONLY the primary target:"
+            )
+            try:
+                scope_input = self._read_input("Approve additional asset IDs (default: none): ")
+            except (KeyboardInterrupt, EOFError):
+                self._write("")
+                return False, []
+            cleaned_scope = (scope_input or "").strip()
+            if cleaned_scope and cleaned_scope.lower() not in ("none", "n", "no", "1"):
+                tokens = [t.strip() for t in re.split(r"[,\s]+", cleaned_scope) if t.strip()]
+                for tok in tokens:
+                    if tok.isdigit():
+                        aid = int(tok)
+                        for asset in discovered_assets:
+                            if asset.asset_id == aid:
+                                if asset.ownership_status == "external_third_party":
+                                    self._write(
+                                        self._style(
+                                            f"  [!] Rejected external third-party asset [{aid}] {asset.origin_or_host}: "
+                                            "unrelated third-party systems cannot be added to active scan scope.",
+                                            _RED,
+                                        )
+                                    )
+                                elif not asset.authorized_by_default:
+                                    asset.approved_for_scan = True
+                                    approved_additional_origins.append(asset.origin_or_host)
+                                    self._write(
+                                        self._style(
+                                            f"  [+] Approved company asset [{aid}] {asset.origin_or_host} for assessment scope.",
+                                            _GREEN,
+                                        )
+                                    )
+            else:
+                self._write(
+                    self._style(
+                        "  [+] Scope restricted strictly to primary target origin.",
+                        _GREEN,
+                    )
+                )
+
+        # ------------------------------------------------------------------
+        # STEP 4 — ADVANCED ASSESSMENT
+        # ------------------------------------------------------------------
+        self._write("")
+        self._write(self._style("STEP 4 — ADVANCED ASSESSMENT", _BOLD, _CYAN))
+        self._write(
+            "Launching permitted ALL-mode modules within approved target scope and safety controls..."
+        )
+        return True, approved_additional_origins
+
+    def render_others_menu(self) -> Tuple[AssessmentModuleDefinition, ...]:
+        """Render the [8] OTHERS numbered menu built dynamically from the module registry."""
+        others_modules = get_others_menu_modules()
+        self._write("")
+        self._write(self._style(self._rule("="), _CYAN))
+        self._write(self._style(self._center("ADDITIONAL ASSESSMENTS"), _BOLD, _CYAN))
+        self._write(self._style(self._rule("="), _CYAN))
+        self._write("")
+        for idx, mod in enumerate(others_modules, start=1):
+            avail = mod.get_availability()
+            status_color = _GREEN if (avail.available and not avail.degraded_mode) else (_YELLOW if avail.available else _RED)
+            status_badge = self._style(f"[{avail.status_label}]", status_color)
+            self._write(f"[{idx}] {self._style(mod.display_name, _BOLD)} {status_badge}")
+            self._write(f"    {self._style(mod.description, _DIM)}")
+        self._write("")
+        self._write(
+            self._style(
+                "Options: Enter module number (e.g. 1), multiple numbers (e.g. 1,4,6), 'b' (Back), 'm' (Main menu), or 'exit'",
+                _DIM,
+            )
+        )
+        self._write("")
+        return others_modules
+
+    def _display_and_confirm_others_selection(
+        self,
+        selected_modules: Sequence[AssessmentModuleDefinition],
+    ) -> bool:
+        """Display selected module description(s), required permissions, and ask for confirmation."""
+        self._write("")
+        self._write(self._style("[ SELECTED MODULE DETAILS ]", _BOLD, _CYAN))
+        for mod in selected_modules:
+            avail = mod.get_availability()
+            self._write(f"  Module:               {self._style(mod.display_name, _BOLD)}")
+            self._write(f"  ID:                   {mod.module_id}")
+            self._write(f"  Classification:       {mod.classification.upper()} ({mod.risk_classification})")
+            self._write(f"  Description:          {mod.description}")
+            self._write(f"  Required Permissions: {', '.join(mod.required_permissions)}")
+            self._write(f"  Required Scope:       {mod.required_target_scope}")
+            self._write(f"  Availability Status:  {avail.status_label}")
+            self._write("")
+        try:
+            confirm = self._read_input(
+                f"Run {len(selected_modules)} selected assessment module(s)? [Y/n]: "
+            )
+        except (KeyboardInterrupt, EOFError):
+            self._write("")
+            return False
+        ans = (confirm or "").strip().lower()
+        return ans in ("", "y", "yes", "1")
+
+    def prompt_and_execute_assessment_menu(self, target_url: str) -> Optional[Dict[str, Any]]:
+        """Display the 8-option assessment selection menu and execute the operator's choice.
+
+        Returns the scan session result dictionary, or None if the operator exits.
+        """
+        while True:
+            self.render_main_assessment_menu(target_url)
+            try:
+                raw_choice = self._read_input("Enter selection: ")
+            except (KeyboardInterrupt, EOFError):
+                self._write("")
+                return None
+
+            cleaned = (raw_choice or "").strip().lower()
+            if not cleaned:
+                # Default to [1] EVERYTHING when operator presses Enter directly (preserves legacy quick-start convenience)
+                cleaned = "1"
+            if cleaned in ("exit", "quit", "q"):
+                return None
+
+            if not cleaned.isdigit() or not (1 <= int(cleaned) <= 8):
+                self._write(
+                    self._style(
+                        "\n[!] Invalid selection. Please enter a number from 1 to 8 (or 'exit').",
+                        _YELLOW,
+                    )
+                )
+                continue
+
+            choice_num = int(cleaned)
+
+            # [1] EVERYTHING MODE
+            if choice_num == 1:
+                include_active = bool(self.settings.get("active", False))
+                modules = get_everything_mode_modules(include_active=include_active)
+                self._write(
+                    self._style(
+                        f"\n[+] Launching [1] EVERYTHING Mode ({len(modules)} assessment modules)...",
+                        _GREEN,
+                    )
+                )
+                return self.execute_scan_session(
+                    target_url,
+                    selected_modules=modules,
+                    mode_label="EVERYTHING",
+                    use_default_full_scan=True,
+                )
+
+            # [2] ALL MODE (Password -> Company Authorization -> Scope -> Advanced Assessment)
+            if choice_num == 2:
+                approved, extra_origins = self._run_all_mode_gate_sequence(target_url)
+                if not approved:
+                    continue
+                modules = get_all_mode_modules()
+                return self.execute_scan_session(
+                    target_url,
+                    selected_modules=modules,
+                    mode_label="ALL (Company-Authorized Red-Team)",
+                    active_override=True,
+                    approved_additional_origins=extra_origins,
+                )
+
+            # [3] - [7] QUICK-SELECTION CATEGORIES
+            if 3 <= choice_num <= 7:
+                include_active = bool(self.settings.get("active", False)) or (choice_num == 7 and bool(self.settings.get("active", False)))
+                modules = resolve_modules_for_main_selection(choice_num, include_active=include_active)
+                cat_title = dict((num, label) for num, label, _, _ in MAIN_MENU_CHOICES).get(choice_num, "Category")
+                self._write(
+                    self._style(
+                        f"\n[+] Launching [{choice_num}] {cat_title} ({len(modules)} modules)...",
+                        _CYAN,
+                    )
+                )
+                return self.execute_scan_session(
+                    target_url,
+                    selected_modules=modules,
+                    mode_label=cat_title,
+                )
+
+            # [8] OTHERS MENU
+            if choice_num == 8:
+                others_result = self._interactive_others_loop(target_url)
+                if others_result == "back_to_main":
+                    continue
+                return others_result
+
+    def _interactive_others_loop(self, target_url: str) -> Any:
+        """Run the [8] OTHERS numbered menu supporting single/multi selection and session continuation."""
+        last_result: Optional[Dict[str, Any]] = None
+        while True:
+            others_modules = self.render_others_menu()
+            try:
+                raw_sel = self._read_input("Enter selection: ")
+            except (KeyboardInterrupt, EOFError):
+                self._write("")
+                return last_result
+
+            action, indices = parse_others_menu_selection(raw_sel, len(others_modules))
+            if action in ("back", "main"):
+                return "back_to_main"
+            if action == "exit":
+                return last_result
+            if action == "invalid":
+                self._write(
+                    self._style(
+                        f"\n[!] Invalid selection. Enter 1-{len(others_modules)}, comma-separated numbers (e.g. 1,4), 'b' (Back), or 'exit'.",
+                        _YELLOW,
+                    )
+                )
+                continue
+
+            chosen = [others_modules[idx - 1] for idx in indices]
+            if not self._display_and_confirm_others_selection(chosen):
+                self._write(self._style("[!] Module execution cancelled.", _YELLOW))
+                continue
+
+            mode_label = (
+                chosen[0].display_name
+                if len(chosen) == 1
+                else f"OTHERS Custom Selection ({len(chosen)} modules)"
+            )
+            last_result = self.execute_scan_session(
+                target_url,
+                selected_modules=chosen,
+                mode_label=mode_label,
+            )
+            self.render_completion_screen(last_result)
+
+            # Offer to return to the remaining numbered OTHERS menu, Main Menu, or Exit
+            self._write("")
+            self._write("OTHERS Menu Navigation:")
+            self._write("[1] Return to ADDITIONAL ASSESSMENTS (OTHERS) menu")
+            self._write("[2] Return to MAIN Assessment menu")
+            self._write("[3] Finish & View Post-Scan Options")
+            try:
+                nav = self._read_input("Select option [1-3] (default: 1): ")
+            except (KeyboardInterrupt, EOFError):
+                self._write("")
+                return last_result
+            nav_clean = (nav or "").strip().lower()
+            if nav_clean in ("", "1", "others", "back"):
+                continue
+            if nav_clean in ("2", "main", "m"):
+                return "back_to_main"
+            return last_result
+
     def render_live_progress(self, snapshot: Mapping[str, Any], *, force: bool = False) -> None:
         """Render real-time scan progress from authentic scanner progress snapshots."""
         self._last_progress_snapshot = dict(snapshot)
@@ -816,13 +1352,17 @@ class InteractiveScanCrawlApp:
         findings_count = int(snapshot.get("findings_count", 0))
         elapsed_seconds = float(snapshot.get("elapsed_seconds", 0.0))
 
-        signature = (status, percent, stage_key, completed_stages)
+        stages = list(snapshot.get("stages") or ())
+        pending_count = sum(1 for s in stages if s.get("enabled", True) and s.get("status") == "pending")
+        failed_count = sum(1 for s in stages if s.get("enabled", True) and s.get("status") in ("failed", "interrupted"))
+        skipped_count = sum(1 for s in stages if not s.get("enabled", True) or s.get("status") == "skipped")
+
+        signature = (status, percent, stage_key, completed_stages, findings_count)
         now_mono = time.monotonic()
         is_tty_ansi = self._is_tty() and self._use_color()
 
         if not force:
             if not is_tty_ansi:
-                # Non-TTY / dumb console: emit concise lines only on real stage/status changes.
                 if signature == self._last_stage_signature:
                     return
             else:
@@ -840,7 +1380,8 @@ class InteractiveScanCrawlApp:
             status_tag = status.upper()
             self._write(
                 f"[{bar}] {percent:3d}% | {stage_label or status_tag} "
-                f"(stages {completed_stages}/{total_stages}, reqs {requests_completed}, "
+                f"(done {completed_stages}/{total_stages}, pending {pending_count}, "
+                f"failed {failed_count}, skipped {skipped_count}, reqs {requests_completed}, "
                 f"pages {pages_discovered}, findings {findings_count}, {format_elapsed(elapsed_seconds)})"
             )
             return
@@ -857,13 +1398,20 @@ class InteractiveScanCrawlApp:
         self._write("")
         bar_color = _GREEN if status == "completed" else (_YELLOW if status in ("partial", "interrupted") else _CYAN)
         self._write(f"{self._style(bar, bar_color)}  {percent:3d}%  ({completed_stages}/{total_stages} stages)")
+        self._write(
+            f"Modules: completed={completed_stages} | pending={pending_count} | "
+            f"failed={failed_count} | skipped={skipped_count}"
+        )
         self._write("")
         self._write("Current activity:")
-        for stage in snapshot.get("stages") or ():
-            if not stage.get("enabled", True):
-                continue
+        for stage in stages:
             st = stage.get("status", "pending")
+            enabled = stage.get("enabled", True)
             label = str(stage.get("label", ""))
+            if not enabled or st == "skipped":
+                marker = self._style("[-]", _DIM)
+                self._write(f"  {marker} {self._style(label + ' (skipped)', _DIM)}")
+                continue
             if st == "completed":
                 marker = self._style("[x]", _GREEN)
             elif st == "running":
@@ -892,17 +1440,28 @@ class InteractiveScanCrawlApp:
         }.get(status, status.upper())
         self._write(f"Status: {status_display}")
 
-    def _build_scanner(self, target_url: str, report_dir: str) -> Any:
+    def _build_scanner(
+        self,
+        target_url: str,
+        report_dir: str,
+        *,
+        active_override: Optional[bool] = None,
+    ) -> Any:
         factory = self.scanner_factory
         if factory is None:
             from scanner import VulnScanner
             factory = VulnScanner
 
         formats = self._effective_report_formats()
+        effective_active = (
+            bool(active_override)
+            if active_override is not None
+            else bool(self.settings.get("active", False))
+        )
         kwargs: Dict[str, Any] = {
             "authorized": True,
             "allow_private": bool(self.settings.get("allow_private", False)),
-            "active": bool(self.settings.get("active", False)),
+            "active": effective_active,
             "output_dir": report_dir,
             "report_formats": formats,
             "max_requests": int(self.settings.get("max_requests", 40)),
@@ -926,11 +1485,21 @@ class InteractiveScanCrawlApp:
         }
         return factory(target_url, **kwargs)
 
-    def execute_scan_session(self, target_url: str) -> Dict[str, Any]:
+    def execute_scan_session(
+        self,
+        target_url: str,
+        *,
+        selected_modules: Optional[Sequence[AssessmentModuleDefinition]] = None,
+        mode_label: str = "EVERYTHING",
+        active_override: Optional[bool] = None,
+        approved_additional_origins: Optional[Sequence[str]] = None,
+        use_default_full_scan: bool = False,
+    ) -> Dict[str, Any]:
         """Run one isolated scan with real progress tracking and non-overwriting reports."""
         self._last_progress_render = 0.0
         self._last_stage_signature = None
         self._last_progress_snapshot = None
+        self._seen_finding_titles = []
 
         display_target = urlparse(target_url)._replace(query="", fragment="").geturl()
         try:
@@ -939,12 +1508,14 @@ class InteractiveScanCrawlApp:
             title, msg = describe_scan_error(err)
             return {
                 "target": display_target,
+                "mode_label": mode_label,
                 "status": "failed",
                 "percent": 0,
                 "report_dir": None,
                 "generated_reports": {},
                 "report_failures": {"directory": msg},
                 "severity_counts": {"Critical": 0, "High": 0, "Medium": 0, "Low": 0, "Informational": 0},
+                "verification_counts": {"confirmed": 0, "unverified": 0},
                 "total_findings": 0,
                 "error_title": title,
                 "error_message": msg,
@@ -971,8 +1542,26 @@ class InteractiveScanCrawlApp:
                 sigterm_installed = False
 
         try:
-            scanner = self._build_scanner(target_url, report_dir)
-            scanner.execute_full_scan()
+            scanner = self._build_scanner(
+                target_url,
+                report_dir,
+                active_override=active_override,
+            )
+            if approved_additional_origins and hasattr(scanner, "scope_policy"):
+                for extra_origin in approved_additional_origins:
+                    try:
+                        scanner.scope_policy.add_approved_origin(extra_origin)
+                    except Exception:
+                        pass
+
+            if (
+                selected_modules is not None
+                and not use_default_full_scan
+                and hasattr(scanner, "execute_selected_modules")
+            ):
+                scanner.execute_selected_modules(selected_modules)
+            else:
+                scanner.execute_full_scan()
         except KeyboardInterrupt as exc:
             caught_error = exc
         except Exception as exc:
@@ -995,6 +1584,7 @@ class InteractiveScanCrawlApp:
         generated_reports: Dict[str, str] = {}
         report_failures: Dict[str, str] = {}
         severity_counts = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0, "Informational": 0}
+        verification_counts = {"confirmed": 0, "unverified": 0}
         findings_summary: List[Dict[str, Any]] = []
         total_findings = 0
         requests_completed = 0
@@ -1015,6 +1605,7 @@ class InteractiveScanCrawlApp:
                 for fmt, reason in raw_failures.items()
             }
             severity_counts = summarize_severity_counts(scanner)
+            verification_counts = summarize_verification_counts(scanner)
             findings_summary = extract_findings_summary(scanner)
             total_findings = sum(severity_counts.values())
             requests_completed = int(getattr(scanner, "http_request_count", 0) or 0)
@@ -1058,8 +1649,6 @@ class InteractiveScanCrawlApp:
         else:
             final_percent = 0
 
-        # If nothing was written to the freshly allocated directory on an immediate pre-scan failure,
-        # clean up the empty directory so we don't leave empty clutter behind.
         actual_report_dir: Optional[str] = report_dir
         if not generated_reports and os.path.isdir(report_dir):
             try:
@@ -1071,12 +1660,14 @@ class InteractiveScanCrawlApp:
 
         return {
             "target": display_target,
+            "mode_label": mode_label,
             "status": final_status,
             "percent": final_percent,
             "report_dir": os.path.abspath(actual_report_dir) if actual_report_dir else None,
             "generated_reports": generated_reports,
             "report_failures": report_failures,
             "severity_counts": severity_counts,
+            "verification_counts": verification_counts,
             "findings": findings_summary,
             "total_findings": total_findings,
             "error_title": error_title,
@@ -1084,6 +1675,7 @@ class InteractiveScanCrawlApp:
             "elapsed_seconds": elapsed,
             "requests_completed": requests_completed,
             "pages_discovered": pages_discovered,
+            "approved_additional_origins": list(approved_additional_origins or ()),
         }
 
     def render_completion_screen(self, result: Mapping[str, Any]) -> None:
@@ -1094,7 +1686,9 @@ class InteractiveScanCrawlApp:
         status = str(result.get("status", "failed"))
         percent = int(result.get("percent", 0))
         target = str(result.get("target", ""))
+        mode_label = str(result.get("mode_label") or "EVERYTHING")
         counts = result.get("severity_counts") or {}
+        verif_counts = result.get("verification_counts") or {"confirmed": 0, "unverified": 0}
         generated_reports: Mapping[str, str] = result.get("generated_reports") or {}
         report_failures: Mapping[str, str] = result.get("report_failures") or {}
         report_dir = result.get("report_dir")
@@ -1121,6 +1715,7 @@ class InteractiveScanCrawlApp:
         self._write(self._style(self._rule("="), accent))
         self._write("")
         self._write(f"Target:   {self._style(target, _BOLD)}")
+        self._write(f"Mode:     {self._style(mode_label, _CYAN)}")
         self._write(f"Progress: {percent}%")
         self._write(f"Status:   {self._style(status_text, accent, _BOLD)}")
         self._write(
@@ -1136,11 +1731,16 @@ class InteractiveScanCrawlApp:
 
         self._write("")
         self._write("Findings:")
-        self._write(f"  Critical: {self._style(str(counts.get('Critical', 0)), _RED if counts.get('Critical') else '')}")
-        self._write(f"  High:     {self._style(str(counts.get('High', 0)), _RED if counts.get('High') else '')}")
-        self._write(f"  Medium:   {self._style(str(counts.get('Medium', 0)), _YELLOW if counts.get('Medium') else '')}")
-        self._write(f"  Low:      {counts.get('Low', 0)}")
-        self._write(f"  Info:     {counts.get('Informational', 0)}")
+        self._write(f"  Critical:      {self._style(str(counts.get('Critical', 0)), _RED if counts.get('Critical') else '')}")
+        self._write(f"  High:          {self._style(str(counts.get('High', 0)), _RED if counts.get('High') else '')}")
+        self._write(f"  Medium:        {self._style(str(counts.get('Medium', 0)), _YELLOW if counts.get('Medium') else '')}")
+        self._write(f"  Low:           {counts.get('Low', 0)}")
+        self._write(f"  Informational: {counts.get('Informational', 0)}")
+        self._write(f"  Info:          {counts.get('Informational', 0)}")
+        self._write(
+            f"  Verification:  Confirmed={verif_counts.get('confirmed', 0)} | "
+            f"Unverified/Observed={verif_counts.get('unverified', 0)}"
+        )
 
         findings_list = result.get("findings") or []
         if findings_list:
@@ -1178,7 +1778,7 @@ class InteractiveScanCrawlApp:
             self._write("")
 
         if generated_reports:
-            for fmt in ("txt", "json", "sarif", "md", "baseline"):
+            for fmt in ("txt", "json", "sarif", "md", "html", "baseline"):
                 path = generated_reports.get(fmt)
                 if path:
                     self._write(f"{_FORMAT_LABELS.get(fmt, fmt.upper())}:")
@@ -1230,7 +1830,7 @@ class InteractiveScanCrawlApp:
         if report_dir:
             self._write("Reports directory (copyable absolute path):")
             self._write(f"  {report_dir}")
-        for fmt in ("txt", "json", "sarif", "md", "baseline"):
+        for fmt in ("txt", "json", "sarif", "md", "html", "baseline"):
             path = generated_reports.get(fmt)
             if path:
                 self._write(f"  {_FORMAT_LABELS.get(fmt, fmt.upper()):8s}: {path}")
@@ -1316,7 +1916,11 @@ class InteractiveScanCrawlApp:
                     self._write("\nExiting SCAN CRAWL.")
                     return 0
 
-                result = self.execute_scan_session(target_url)
+                result = self.prompt_and_execute_assessment_menu(target_url)
+                if result is None:
+                    self._write("\nExiting SCAN CRAWL.")
+                    return 0
+
                 self.render_completion_screen(result)
                 action = self.prompt_post_scan_action(result)
                 if action != "another":

@@ -1413,3 +1413,80 @@ Constraint Compliance: main branch untouched; no force-push or remote overwrite.
   Windows-only tests on Linux). Zero regressions across all 162 existing tests
   plus 10 comprehensive multi-capability test suites in
   `test_prompt2_122_upgrades.py`.
+
+================================================================================
+2026-11-29 — PROMPT 3: SCAN CRAWL EVERYTHING / ALL / CUSTOM ASSESSMENT INTERFACE
+================================================================================
+
+Implemented the interactive assessment selection system (`[1] EVERYTHING`,
+`[2] ALL`, `[3]`-`[7]` quick-selection categories, and `[8] OTHERS` submenu)
+inside the existing SCAN CRAWL terminal application while preserving the large
+SCAN CRAWL banner, platform launchers, scanner engine, and unified reporting.
+
+1. NEW MODULES CREATED (3 Files)
+--------------------------------------------------------------------------------
+- `all_mode_auth.py`:
+  * RFC 9106 Argon2id password hasher (`hash_all_mode_password`) and constant-time
+    verifier (`verify_all_mode_password`) emitting standard PHC strings
+    (`$argon2id$v=19$m=...,t=...,p=...$<salt>$<tag>`), using `argon2-cffi` when
+    installed or a built-in pure-Python RFC 9106 Argon2id implementation backed
+    by `hashlib.blake2b`.
+  * Hidden terminal password input (`read_hidden_password` via `getpass`),
+    complexity enforcement (`validate_password_strength`), untracked local
+    secret storage (`.scan_crawl_all_auth.json` with `0o600` permissions, added
+    to `.gitignore`) or `SCAN_CRAWL_ALL_PASSWORD_HASH` environment variable,
+    exponential backoff, and 3-attempt temporary lockout (`AllModePasswordManager`).
+  * No hardcoded universal password or committed secrets.
+- `module_registry.py`:
+  * Centralized single source of truth defining 26 registered modules
+    (`AssessmentModuleDefinition` / `ASSESSMENT_MODULES`) with `module_id`,
+    `display_name`, `description`, `category`, `classification`,
+    `required_dependencies`, `required_authorization`, `required_target_scope`,
+    `required_permissions`, `risk_classification`, real-time
+    `availability_status` (`ModuleAvailability`), `execution_handler`, and
+    `result_format`.
+  * Generates both the 8-option Main Assessment Menu (`MAIN_MENU_CHOICES`) and
+    the 9-item `[8] OTHERS` menu (`get_others_menu_modules`).
+  * Passive related-asset discovery (`discover_candidate_related_assets` /
+    `DiscoveredRelatedAsset`) for ALL-mode Step 3, distinguishing company-owned
+    candidate assets from external third-party systems.
+- `test_prompt3_assessment_interface.py`:
+  * 7 comprehensive test suites covering centralized registry completeness,
+    Argon2id hashing/backoff/lockout, every main menu option (`[1]`-`[8]`),
+    ALL-mode 4-step workflow (password failure/success, company auth reject/accept,
+    asset discovery approval & third-party rejection, full execution), OTHERS
+    single & multi-module selection (`1,2,8`), real `VulnScanner` HTTP fixture
+    execution across all 5 report formats, missing dependency fallback, Ctrl+C
+    interrupted scans, and narrow terminal (`44` cols) + `NO_COLOR=1` rendering.
+
+2. EXISTING MODULES UPDATED (5 Files)
+--------------------------------------------------------------------------------
+- `interactive_ui.py`:
+  * Added `render_main_assessment_menu` with visual distinction between
+    `[1] EVERYTHING`, `[2] ALL [PASSWORD + COMPANY RED-TEAM AUTH]`, quick
+    categories `[3]`-`[7]`, and `[8] OTHERS`.
+  * Implemented `_run_all_mode_gate_sequence` enforcing Step 1 (Password
+    Verification), Step 2 (Company Authorization `[1] YES` / `[2] NO`),
+    Step 3 (Target and Asset Scope discovery + explicit approval + external
+    third-party blocking), and Step 4 (Advanced Assessment execution).
+  * Implemented `render_others_menu`, `parse_others_menu_selection`,
+    `_display_and_confirm_others_selection`, and `_interactive_others_loop`.
+  * Updated `render_live_progress` to display `completed`, `pending`, `failed`,
+    and `skipped` module counts alongside live findings.
+  * Updated `render_completion_screen` to display `Confirmed` vs.
+    `Unverified/Observed` finding counts alongside severity totals and exact
+    report paths.
+- `scanner.py`:
+  * Added `execute_selected_modules` and `_execute_selected_modules` to
+    `VulnScanner` so any single module, multi-module selection, category, or
+    ALL-mode suite runs through the unified `VulnScanner` pipeline and produces
+    unified TXT, JSON, SARIF, Markdown, and HTML reports.
+- `test_interactive_ui.py`:
+  * Updated existing interactive workflow test sequences to select `[1] EVERYTHING`
+    at the Assessment Selection Menu; all 13 tests pass.
+- `test_start.py`:
+  * Registered `test_prompt3_assessment_interface` in `load_tests`.
+- `.gitignore` & `README.md`:
+  * Ignored `.scan_crawl_all_auth.json` and `report_*.html`; documented the
+    8-choice interactive assessment workflow.
+

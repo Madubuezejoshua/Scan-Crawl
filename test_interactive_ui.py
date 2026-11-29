@@ -279,15 +279,17 @@ class InteractiveWorkflowMockedScannerTests(unittest.TestCase):
 
         opened_dirs = []
         with tempfile.TemporaryDirectory() as tmp:
-            # Scan 1 -> view location [1] -> decline auto-open (n) -> run another [2] -> Scan 2 -> exit [3]
+            # Scan 1 -> menu [1] -> view location [1] -> decline auto-open (n) -> run another [2] -> Scan 2 -> menu [1] -> exit [3]
             answers = iter([
                 "https://first.example",
                 "y",
+                "1",
                 "1",
                 "n",
                 "2",
                 "https://second.example",
                 "y",
+                "1",
                 "3",
             ])
             app = interactive_ui.InteractiveScanCrawlApp(
@@ -369,7 +371,7 @@ class InteractiveWorkflowMockedScannerTests(unittest.TestCase):
                 raise KeyboardInterrupt()
 
         with tempfile.TemporaryDirectory() as tmp:
-            answers = iter(["https://example.test", "y", "3"])
+            answers = iter(["https://example.test", "y", "1", "3"])
             app = interactive_ui.InteractiveScanCrawlApp(
                 base_reports_dir=tmp,
                 input_fn=lambda _p: next(answers),
@@ -435,7 +437,7 @@ class InteractiveWorkflowMockedScannerTests(unittest.TestCase):
                 raise PermissionError("Permission denied writing SARIF")
 
         with tempfile.TemporaryDirectory() as tmp:
-            answers = iter(["https://example.test", "y", "3"])
+            answers = iter(["https://example.test", "y", "1", "3"])
             app = interactive_ui.InteractiveScanCrawlApp(
                 base_reports_dir=tmp,
                 input_fn=lambda _p: next(answers),
@@ -522,7 +524,7 @@ class InteractiveRealScannerIntegrationTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 base_reports = os.path.join(tmp, "Interactive Reports Space")
                 target_url = f"http://example.test:{server.server_port}/"
-                answers = iter([target_url, "yes", "3"])
+                answers = iter([target_url, "yes", "1", "3"])
 
                 app = interactive_ui.InteractiveScanCrawlApp(
                     base_reports_dir=base_reports,
@@ -601,7 +603,7 @@ class InteractiveRealScannerIntegrationTests(unittest.TestCase):
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp:
             target_url = f"http://example.test:{closed_port}/"
-            answers = iter([target_url, "y", "3"])
+            answers = iter([target_url, "y", "1", "3"])
             app = interactive_ui.InteractiveScanCrawlApp(
                 base_reports_dir=tmp,
                 input_fn=lambda _p: next(answers),
@@ -772,6 +774,7 @@ class InteractiveRealScannerIntegrationTests(unittest.TestCase):
                     "profile quick",
                     "https://example.test/",
                     "y",
+                    "1",  # [1] EVERYTHING mode
                     "4",  # [4] View findings details
                     "3",  # [3] Exit
                 ]

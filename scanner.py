@@ -4570,6 +4570,195 @@ class VulnScanner:
         except Exception:
             pass
 
+    def execute_selected_modules(self, selected_modules: Sequence[Any]) -> None:
+        """Execute a specific sequence of AssessmentModuleDefinition items from the module registry."""
+        self._scan_started_monotonic = time.monotonic()
+        self.scan_deadline = self._scan_started_monotonic + self.max_scan_seconds
+        try:
+            self._execute_selected_modules(selected_modules)
+        finally:
+            self._in_full_scan = False
+            self.close()
+
+    def _execute_selected_modules(self, selected_modules: Sequence[Any]) -> None:
+        started_at = self._scan_started_monotonic or time.monotonic()
+        self._aborted_reason = None
+        self.check_statuses.clear()
+        self.omitted_findings_count = 0
+        self.generated_report_paths = {}
+        self.report_write_failures = {}
+        self.last_summary = None
+        self._crawl_result = None
+        self._js_result = None
+        self._api_result = None
+        self._app_intelligence = None
+        self._sitemap_seed_urls = []
+
+        # Build progress stages dynamically from the selected modules
+        self._progress_stages = [
+            {
+                "key": "validate_target",
+                "label": "Validating target scope and DNS",
+                "enabled": True,
+                "status": "pending",
+            }
+        ]
+        for mod in selected_modules:
+            avail = mod.get_availability()
+            is_enabled = avail.available and (mod.classification != "active" or bool(self.active))
+            self._progress_stages.append(
+                {
+                    "key": mod.module_id,
+                    "label": mod.display_name,
+                    "enabled": is_enabled,
+                    "status": "pending" if is_enabled else "skipped",
+                }
+            )
+        self._progress_stages.append(
+            {
+                "key": "reports",
+                "label": "Generating assessment reports",
+                "enabled": True,
+                "status": "pending",
+            }
+        )
+        self._current_stage_key = None
+        self._current_stage_label = ""
+        self.scan_status = "scanning"
+
+        self._set_stage_status("validate_target", "running")
+        self._emit_progress()
+        try:
+            self.validate_target()
+        except KeyboardInterrupt:
+            self._set_stage_status("validate_target", "interrupted")
+            self._aborted_reason = "Scan interrupted by user (KeyboardInterrupt)."
+            self.scan_status = "interrupted"
+            self._emit_progress(status="interrupted")
+            raise
+        except Exception as err:
+            self._set_stage_status("validate_target", "failed")
+            self._aborted_reason = self.redact_sensitive_text(str(err))
+            self.scan_status = "failed"
+            self._emit_progress(status="failed")
+            raise
+        self._set_stage_status("validate_target", "completed")
+        self._emit_progress()
+
+        if "txt" in self.report_formats:
+            self._ensure_parent_dir(self.report_file)
+            header_text = format_txt_header(
+                target=self.report_target,
+                active_checks_enabled=self.active,
+                allow_private=self.allow_private,
+                resolved_addresses=self.resolved_addresses,
+                authorization_ref=self.authorization_ref,
+                assessor=self.assessor,
+            )
+            with open(self.report_file, "w", encoding="utf-8") as f:
+                f.write(header_text)
+
+        self.log(f"Starting Selected Assessment Modules on {self.report_target}")
+
+        self._in_full_scan = True
+        self._cached_landing_response = None
+        interrupted_error: Optional[KeyboardInterrupt] = None
+        unexpected_error: Optional[Exception] = None
+        active_stage_key: Optional[str] = None
+        try:
+            for mod in selected_modules:
+                active_stage_key = mod.module_id
+                avail = mod.get_availability()
+                is_enabled = avail.available and (mod.classification != "active" or bool(self.active))
+                if not is_enabled:
+                    self._set_stage_status(mod.module_id, "skipped")
+                    self.check_statuses[mod.scanner_stage_key] = "disabled"
+                    self._emit_progress()
+                    continue
+                self._set_stage_status(mod.module_id, "running")
+                self._emit_progress()
+                mod.execution_handler(self)
+                recorded_status = str(self.check_statuses.get(mod.scanner_stage_key, "")).lower()
+                if recorded_status in ("error", "aborted"):
+                    self._set_stage_status(mod.module_id, "failed")
+                else:
+                    self._set_stage_status(mod.module_id, "completed")
+                self._emit_progress()
+        except KeyboardInterrupt as interrupt_exc:
+            interrupted_error = interrupt_exc
+            if active_stage_key:
+                self._set_stage_status(active_stage_key, "interrupted")
+            self._aborted_reason = "Scan interrupted by user (KeyboardInterrupt)."
+            self.scan_status = "interrupted"
+            self.add_error(f"Scan stopped early: {self._aborted_reason}")
+            self.log(f"Scan stopped early: {self._aborted_reason}", "WARN")
+            self._emit_progress(status="interrupted")
+        except FATAL_SCAN_ERRORS as fatal_error:
+            if active_stage_key:
+                self._set_stage_status(active_stage_key, "failed")
+            self._aborted_reason = self.redact_sensitive_text(str(fatal_error))
+            self.scan_status = "partial"
+            self.add_error(f"Scan stopped early: {self._aborted_reason}")
+            self.log(f"Scan stopped early: {self._aborted_reason}", "WARN")
+            self._emit_progress(status="partial")
+        except Exception as err:
+            unexpected_error = err
+            if active_stage_key:
+                self._set_stage_status(active_stage_key, "failed")
+            self._aborted_reason = self.redact_sensitive_text(str(err))
+            self.scan_status = "partial" if self.structured_findings else "failed"
+            self.add_error(f"Scan stopped early due to unexpected error: {self._aborted_reason}")
+            self.log(f"Scan stopped early: {self._aborted_reason}", "WARN")
+            self._emit_progress(status=self.scan_status)
+        finally:
+            self._in_full_scan = False
+            self._cached_landing_response = None
+            self._scan_duration_seconds = max(0.0, time.monotonic() - started_at)
+
+        self._set_stage_status("reports", "running")
+        self._emit_progress()
+        try:
+            self._write_reports()
+        except OSError:
+            self._set_stage_status("reports", "failed")
+            if interrupted_error is not None:
+                self.scan_status = "interrupted"
+                self._emit_progress(status="interrupted")
+                raise interrupted_error
+            if unexpected_error is not None:
+                self.scan_status = "failed"
+                self._emit_progress(status="failed")
+                raise unexpected_error
+            self.scan_status = "partial" if self.generated_report_paths else "failed"
+            self._emit_progress(status=self.scan_status)
+            raise
+        self._set_stage_status("reports", "completed")
+        if interrupted_error is not None:
+            self.scan_status = "interrupted"
+            self._emit_progress(status="interrupted")
+            raise interrupted_error
+        if unexpected_error is not None:
+            self._emit_progress(status=self.scan_status)
+            raise unexpected_error
+        failed_stages = [
+            stage for stage in self._progress_stages if stage["enabled"] and stage["status"] == "failed"
+        ]
+        pages_inspected = int(
+            ((self.last_summary or {}).get("coverage") or {}).get("pages_inspected_count", 0)
+        )
+        if self._aborted_reason:
+            self.scan_status = "partial"
+            self._emit_progress(status="partial")
+        elif failed_stages and len(self.errors) > 0 and pages_inspected == 0 and not self.structured_findings:
+            self.scan_status = "failed"
+            self._emit_progress(status="failed")
+        elif failed_stages:
+            self.scan_status = "partial"
+            self._emit_progress(status="partial")
+        else:
+            self.scan_status = "completed"
+            self._emit_progress(status="completed")
+
     def _execute_full_scan(self) -> None:
         started_at = self._scan_started_monotonic or time.monotonic()
         self._aborted_reason = None
