@@ -32,11 +32,11 @@ SCAN CRAWL now launches directly into an interactive terminal application with *
    - **Windows PowerShell**: `powershell -ExecutionPolicy Bypass -File .\scan-crawl.ps1` (or `.\scan-crawl.ps1` if `CurrentUser RemoteSigned` is enabled)
    - **Ubuntu Linux**: `./scan-crawl.sh`
    - **Kali Linux**: `./scan-crawl.sh`
-3. **Enter a target URL** at the `Target URL:` prompt (include `http://` or `https://`, e.g., `https://example.com`). Invalid or out-of-scope URLs are explained cleanly so you can retry without silently changing the target.
+3. **Enter a target URL** at the `Target URL:` prompt (include `http://` or `https://`, e.g., `https://example.com`). Invalid or out-of-scope URLs are explained cleanly so you can retry without silently changing the target. Built-in interactive commands are also available directly at the prompt: `help`, `profile <standard|quick|deep|api-focused|ci>`, `env`, `reports`, and `exit`.
 4. **Confirm authorization** at `Do you have permission to assess this target? [y/N]:` — scanning starts **automatically** as soon as you confirm (`y` / `yes`).
-5. **Monitor live progress**: watch real stage-by-stage progress (`0%`–`100%`), elapsed time, requests completed, pages discovered, and findings identified. Interrupted or stopped-early scans never falsely show `100%` or `COMPLETED` and preserve partial findings in clearly labelled partial reports.
-6. **Locate exact reports**: when finished, SCAN CRAWL displays the severity breakdown and exact **absolute paths** to a unique, non-overwriting report directory (e.g., `<project>/reports/scan_2026-11-29_001`) and every generated format (**TXT**, **JSON**, **SARIF**, **Markdown**).
-7. **Post-scan actions**: choose `[1] View report location` (with optional opt-in folder opener where supported), `[2] Run another scan` (resets state and creates a new unique `scan_YYYY-MM-DD_NNN` directory without overwriting prior reports), or `[3] Exit`.
+5. **Monitor live progress**: watch real stage-by-stage progress (`0%`–`100%`), elapsed time, requests completed, pages discovered, and findings identified while the large `SCAN CRAWL` banner remains preserved at the top. Interrupted, unreachable, or stopped-early scans never falsely show `100%` or `COMPLETED` and preserve partial findings in clearly labelled partial reports.
+6. **Review findings & locate exact reports**: when finished, SCAN CRAWL displays the severity breakdown, a **Top Findings Preview**, and exact **absolute paths** to a unique, non-overwriting report directory (e.g., `<project>/reports/scan_2026-11-29_001`) and every generated format (**TXT**, **JSON**, **SARIF**, **Markdown**).
+7. **Post-scan actions**: choose `[1] View report location` (with optional opt-in folder opener where supported), `[2] Run another scan` (resets state and creates a new unique `scan_YYYY-MM-DD_NNN` directory without overwriting prior reports), `[3] Exit`, or `[4] View findings details` (inspect every finding's severity, CWE, URL, and remediation right in the terminal).
 
 *(All direct CLI & CI/CD flags remain 100% supported whenever you pass a target URL on the command line.)*
 
@@ -78,7 +78,7 @@ All five supported environments run **one shared Python scanning engine** (`star
   - Uses `bash install-termux.sh` / `bash scan-crawl.sh` so execution works even if `termux-exec` is unavailable.
   - `sqlmap` is not packaged in default Termux `pkg` repositories; passive scans and `--active` Python TCP socket / built-in path checks work natively without it.
   - Non-rooted Android cannot send raw SYN packets; missing or restricted `nmap` degrades cleanly to the built-in Python TCP socket check.
-  - Narrow mobile screens (`<70` columns) automatically render a compact banner; `--profile quick` minimizes CPU, battery, and mobile data usage.
+  - Narrow mobile screens (`34`–`67` columns) automatically render a large, readable stacked `SCAN` / `CRAWL` ASCII banner (or use optional `toilet`/`figlet` + `lolcat` via `bash install-termux.sh --with-banner-tools`); `--profile quick` minimizes CPU, battery, and mobile data usage.
   - TLS verification uses `certifi` (`requests.certs.where()`) with fallback to `$PREFIX/etc/tls/cert.pem`.
 - **Troubleshooting**: If `python -m venv` fails on older Termux installations, run `pkg upgrade -y && pkg install -y python` and re-run `bash install-termux.sh`.
 

@@ -369,11 +369,23 @@ def run_bounded_process(
                 if windows_job_handle is not None:
                     windows_kernel32.CloseHandle(windows_job_handle)
                     windows_job_handle = None
-        reader.join(timeout=5)
-        if reader.is_alive():
-            process.stdout.close()
-            reader.join(timeout=1)
-        process.stdout.close()
+        try:
+            if process.poll() is None:
+                try:
+                    process.wait(timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            reader.join(timeout=5)
+            if reader.is_alive():
+                if process.stdout is not None:
+                    process.stdout.close()
+                reader.join(timeout=1)
+        finally:
+            if process.stdout is not None:
+                try:
+                    process.stdout.close()
+                except OSError:
+                    pass
 
     output = bytes(captured)
     if timed_out:

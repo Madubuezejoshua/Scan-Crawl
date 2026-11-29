@@ -4377,6 +4377,21 @@ class VulnScanner:
             limitations.append(f"Scan terminated early: {self._aborted_reason}")
         return cov, limitations
 
+    def close(self) -> None:
+        self._cached_landing_response = None
+        session = getattr(self, "session", None)
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "VulnScanner":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
     def execute_full_scan(self) -> None:
         self._scan_started_monotonic = time.monotonic()
         self.scan_deadline = self._scan_started_monotonic + self.max_scan_seconds
@@ -4384,8 +4399,7 @@ class VulnScanner:
             self._execute_full_scan()
         finally:
             self._in_full_scan = False
-            self._cached_landing_response = None
-            self.session.close()
+            self.close()
 
     def _target_is_ip_literal(self) -> bool:
         return self.scope_policy.target_is_ip_literal

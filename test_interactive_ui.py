@@ -722,6 +722,84 @@ class InteractiveRealScannerIntegrationTests(unittest.TestCase):
         self.assertLess(mobile_rendered.index("#####"), mobile_rendered.index("ENTER TARGET URL"))
         self.assertNotIn("=== SCAN CRAWL ===", mobile_rendered)
 
+    def test_interactive_commands_findings_viewer_and_scanner_close(self):
+        out = io.StringIO()
+        captured_kwargs = []
+        close_calls = []
+
+        class InspectableScanner:
+            def __init__(self, target_url, **kwargs):
+                captured_kwargs.append((target_url, dict(kwargs)))
+                self.report_target = target_url
+                self.output_dir = kwargs["output_dir"]
+                self.http_request_count = 2
+                self.structured_findings = [
+                    _sample_finding(Severity.HIGH, "Missing HSTS"),
+                    _sample_finding(Severity.MEDIUM, "Missing CSP"),
+                ]
+                self.generated_report_paths = {}
+                self.report_write_failures = {}
+                self.last_summary = {
+                    "severity_counts": {
+                        "Critical": 0,
+                        "High": 1,
+                        "Medium": 1,
+                        "Low": 0,
+                        "Informational": 0,
+                    }
+                }
+                self.scan_status = "completed"
+                self._aborted_reason = None
+                self._crawl_result = None
+
+            def execute_full_scan(self):
+                os.makedirs(self.output_dir, exist_ok=True)
+                txt_path = os.path.abspath(os.path.join(self.output_dir, "report.txt"))
+                with open(txt_path, "w", encoding="utf-8") as fh:
+                    fh.write("ok\n")
+                self.generated_report_paths["txt"] = txt_path
+
+            def close(self):
+                close_calls.append(True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            answers = iter(
+                [
+                    "help",
+                    "env",
+                    "reports",
+                    "profile unknown_mode",
+                    "profile quick",
+                    "https://example.test/",
+                    "y",
+                    "4",  # [4] View findings details
+                    "3",  # [3] Exit
+                ]
+            )
+            app = interactive_ui.InteractiveScanCrawlApp(
+                base_reports_dir=tmp,
+                input_fn=lambda _p: next(answers),
+                output_stream=out,
+                scanner_factory=InspectableScanner,
+                settings={"no_banner": True},
+            )
+            rc = app.run()
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(captured_kwargs), 1)
+        self.assertEqual(captured_kwargs[0][1]["profile"], "quick")
+        self.assertEqual(len(close_calls), 1)
+        rendered = out.getvalue()
+        self.assertIn("[ INTERACTIVE COMMANDS ]", rendered)
+        self.assertIn("SCAN CRAWL — Environment Readiness Check", rendered)
+        self.assertIn("[ RECENT SCAN REPORTS ]", rendered)
+        self.assertIn("Unknown profile 'unknown_mode'", rendered)
+        self.assertIn("Active scan profile switched to 'quick'", rendered)
+        self.assertIn("Top Findings Preview:", rendered)
+        self.assertIn("[ FINDINGS SUMMARY ]", rendered)
+        self.assertIn("[HIGH] Missing HSTS (CWE-319)", rendered)
+        self.assertIn("Fix: Add Strict-Transport-Security.", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,12 +23,15 @@ from urllib.parse import urlparse
 
 from findings import Severity
 from platform_utils import (
+    collect_environment_report,
     configure_console_io,
     detect_platform,
+    format_environment_report,
     get_terminal_columns,
     normalize_local_path,
     supports_ansi_color,
 )
+from profiles import SCAN_PROFILES, resolve_effective_settings
 from reporting import VALID_REPORT_FORMATS
 from scope import ScopePolicy, ScopeViolation, has_control_chars, has_url_userinfo
 
@@ -383,27 +386,34 @@ def open_report_directory(directory_path: str) -> Tuple[bool, str]:
     if not os.path.isdir(abs_path):
         return False, f"Directory does not exist: {abs_path}"
     info = detect_platform()
+    popen_kwargs: Dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
     try:
         if info.is_windows:
             if hasattr(os, "startfile"):
                 os.startfile(abs_path)  # type: ignore[attr-defined]
             else:
-                subprocess.Popen(["explorer", abs_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.Popen(["explorer", abs_path], **popen_kwargs)
             return True, f"Opened directory in File Explorer: {abs_path}"
         if info.platform_id == "macos":
             opener = shutil.which("open")
             if opener:
-                subprocess.Popen([opener, abs_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.Popen([opener, abs_path], **popen_kwargs)
                 return True, f"Opened directory in Finder: {abs_path}"
         if info.is_termux:
             opener = shutil.which("termux-open")
             if opener:
-                subprocess.Popen([opener, abs_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.Popen([opener, abs_path], **popen_kwargs)
                 return True, f"Requested Android handler for: {abs_path}"
             return False, f"No folder opener available in Termux. Copy path: {abs_path}"
         opener = shutil.which("xdg-open")
         if opener and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-            subprocess.Popen([opener, abs_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen([opener, abs_path], **popen_kwargs)
             return True, f"Opened directory: {abs_path}"
         return False, f"No desktop file manager detected. Copy path: {abs_path}"
     except OSError as err:
@@ -434,6 +444,65 @@ def summarize_severity_counts(scanner: Any) -> Dict[str, int]:
         else:
             counts["Informational"] += 1
     return counts
+
+
+def extract_findings_summary(scanner: Any) -> List[Dict[str, Any]]:
+    """Return a severity-prioritized, redacted summary list of findings for terminal review."""
+    rank_map = {
+        "Critical": 5,
+        "High": 4,
+        "Medium": 3,
+        "Low": 2,
+        "Informational": 1,
+    }
+    items: List[Dict[str, Any]] = []
+    for finding in getattr(scanner, "structured_findings", ()) or ():
+        sev = getattr(finding, "severity", None)
+        sev_val = sev.value if isinstance(sev, Severity) else str(sev or "Informational")
+        cat = getattr(finding, "category", None)
+        cat_val = getattr(cat, "value", str(cat or ""))
+        items.append(
+            {
+                "finding_id": str(getattr(finding, "finding_id", "") or ""),
+                "severity": sev_val,
+                "rank": rank_map.get(sev_val, 0),
+                "title": redact_ui_text(getattr(finding, "title", "Unnamed finding") or "Unnamed finding"),
+                "cwe": getattr(finding, "cwe", None),
+                "category": cat_val,
+                "affected_url": redact_ui_text(getattr(finding, "affected_url", "") or ""),
+                "remediation": redact_ui_text(getattr(finding, "remediation", "") or ""),
+            }
+        )
+    items.sort(key=lambda item: (-int(item["rank"]), item["title"]))
+    return items
+
+
+def list_recent_scan_directories(base_dir: str, *, limit: int = 10) -> List[Tuple[str, int]]:
+    """Return up to `limit` most recent scan_* directories under base_dir with file counts."""
+    resolved = os.path.abspath(base_dir)
+    if not os.path.isdir(resolved):
+        return []
+    entries: List[Tuple[float, str, int]] = []
+    try:
+        for name in os.listdir(resolved):
+            if not name.startswith("scan_"):
+                continue
+            full_path = os.path.join(resolved, name)
+            if not os.path.isdir(full_path):
+                continue
+            try:
+                mtime = os.path.getmtime(full_path)
+                file_count = sum(
+                    1 for child in os.listdir(full_path)
+                    if os.path.isfile(os.path.join(full_path, child))
+                )
+            except OSError:
+                continue
+            entries.append((mtime, os.path.abspath(full_path), file_count))
+    except OSError:
+        return []
+    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [(path, count) for _mtime, path, count in entries[:limit]]
 
 
 class InteractiveScanCrawlApp:
@@ -585,27 +654,108 @@ class InteractiveScanCrawlApp:
         self._write(self._style("[ SYSTEM STATUS ]", _BOLD, _CYAN))
         engine_color = _GREEN if status["engine_ready"] else _RED
         net_color = _GREEN if status["network_available"] else _YELLOW
+        active_profile = str(self.settings.get("profile", "standard"))
+        mode_tag = "active" if self.settings.get("active") else "passive"
         self._write(f"Engine:  {self._style(status['engine_label'], engine_color)}")
         self._write(f"Network: {self._style(status['network_label'], net_color)}")
         self._write(f"Scanner: {self._style(status['scanner_label'], engine_color)}")
+        self._write(f"Profile: {self._style(f'{active_profile} ({mode_tag})', _CYAN)}")
         self._write(f"Reports: {self._style(status['reports_label'], _GREEN)}")
         self._write("")
         self._write(self._rule("-"))
         self._write("")
         self._write(self._style("ENTER TARGET URL", _BOLD, _CYAN))
-        self._write(self._style("(Example: https://example.com  |  Type 'exit' to quit)", _DIM))
+        self._write(
+            self._style(
+                "(Example: https://example.com | Commands: help, profile, env, reports, exit)",
+                _DIM,
+            )
+        )
         self._write("")
         return status
+
+    def _handle_interactive_command(self, cleaned: str) -> bool:
+        """Handle built-in non-URL interactive commands without loosening URL validation."""
+        lower = cleaned.lower()
+        if lower in ("help", "?"):
+            self._write("")
+            self._write(self._style("[ INTERACTIVE COMMANDS ]", _BOLD, _CYAN))
+            self._write("  https://<target>         Validate URL, confirm authorization, and scan")
+            self._write("  profile <name>           Switch profile: standard, quick, deep, api-focused, ci")
+            self._write("  env                      Show local Python/TLS/optional-tool readiness")
+            self._write("  reports                  List recent saved scan report directories")
+            self._write("  exit                     Quit SCAN CRAWL")
+            self._write("")
+            return True
+
+        if lower in ("env", "check-env"):
+            self._write("")
+            self._write(format_environment_report(collect_environment_report()))
+            self._write("")
+            return True
+
+        if lower == "reports":
+            recent = list_recent_scan_directories(self.base_reports_dir, limit=10)
+            self._write("")
+            self._write(self._style("[ RECENT SCAN REPORTS ]", _BOLD, _CYAN))
+            if not recent:
+                self._write(f"No saved scan directories found in: {self.base_reports_dir}")
+            else:
+                for path, count in recent:
+                    self._write(f"  {path}  ({count} file{'s' if count != 1 else ''})")
+            self._write("")
+            return True
+
+        if lower == "profile" or lower.startswith("profile "):
+            parts = cleaned.split()
+            available = ", ".join(SCAN_PROFILES.keys())
+            if len(parts) < 2:
+                current = str(self.settings.get("profile", "standard"))
+                self._write(
+                    f"\nCurrent profile: {self._style(current, _BOLD, _CYAN)} "
+                    f"(Available: {available})\n"
+                )
+                return True
+            requested = parts[1].strip().lower()
+            if requested not in SCAN_PROFILES:
+                self._write(
+                    self._style(
+                        f"\n[!] Unknown profile '{requested}'. Choose from: {available}.\n",
+                        _RED,
+                    )
+                )
+                return True
+            resolved = resolve_effective_settings(
+                profile_name=requested,
+                cli_overrides={
+                    "report_formats": self._effective_report_formats(),
+                    "allow_private": bool(self.settings.get("allow_private", False)),
+                    "active": bool(self.settings.get("active", False)),
+                    "no_banner": bool(self.settings.get("no_banner", False)),
+                },
+            )
+            self.settings.update(resolved)
+            self._write(
+                self._style(
+                    f"\n[+] Active scan profile switched to '{requested}' "
+                    f"(max_requests={self.settings['max_requests']}, "
+                    f"max_pages={self.settings['max_pages']}, "
+                    f"max_depth={self.settings['max_depth']}).\n",
+                    _GREEN,
+                )
+            )
+            return True
+
+        return False
 
     def prompt_target_and_authorization(self) -> Optional[str]:
         """Prompt for a valid target URL and explicit authorization confirmation.
 
         Returns the validated target URL once authorized, or None if user exits.
         """
-        allow_private = bool(self.settings.get("allow_private", False))
-        active = bool(self.settings.get("active", False))
-
         while True:
+            allow_private = bool(self.settings.get("allow_private", False))
+            active = bool(self.settings.get("active", False))
             try:
                 raw_url = self._read_input("Target URL: ")
             except (KeyboardInterrupt, EOFError):
@@ -615,6 +765,9 @@ class InteractiveScanCrawlApp:
             cleaned = (raw_url or "").strip()
             if cleaned.lower() in ("exit", "quit", "q"):
                 return None
+
+            if self._handle_interactive_command(cleaned):
+                continue
 
             try:
                 validated_url = validate_interactive_url(
@@ -825,6 +978,13 @@ class InteractiveScanCrawlApp:
         except Exception as exc:
             caught_error = exc
         finally:
+            if scanner is not None:
+                close_fn = getattr(scanner, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
             if sigterm_installed:
                 try:
                     signal.signal(signal.SIGTERM, previous_sigterm)
@@ -835,6 +995,7 @@ class InteractiveScanCrawlApp:
         generated_reports: Dict[str, str] = {}
         report_failures: Dict[str, str] = {}
         severity_counts = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0, "Informational": 0}
+        findings_summary: List[Dict[str, Any]] = []
         total_findings = 0
         requests_completed = 0
         pages_discovered = 0
@@ -854,6 +1015,7 @@ class InteractiveScanCrawlApp:
                 for fmt, reason in raw_failures.items()
             }
             severity_counts = summarize_severity_counts(scanner)
+            findings_summary = extract_findings_summary(scanner)
             total_findings = sum(severity_counts.values())
             requests_completed = int(getattr(scanner, "http_request_count", 0) or 0)
             crawl_res = getattr(scanner, "_crawl_result", None)
@@ -915,6 +1077,7 @@ class InteractiveScanCrawlApp:
             "generated_reports": generated_reports,
             "report_failures": report_failures,
             "severity_counts": severity_counts,
+            "findings": findings_summary,
             "total_findings": total_findings,
             "error_title": error_title,
             "error_message": error_message,
@@ -978,6 +1141,25 @@ class InteractiveScanCrawlApp:
         self._write(f"  Medium:   {self._style(str(counts.get('Medium', 0)), _YELLOW if counts.get('Medium') else '')}")
         self._write(f"  Low:      {counts.get('Low', 0)}")
         self._write(f"  Info:     {counts.get('Informational', 0)}")
+
+        findings_list = result.get("findings") or []
+        if findings_list:
+            self._write("")
+            self._write(self._style("Top Findings Preview:", _BOLD, _CYAN))
+            for item in findings_list[:5]:
+                sev = str(item.get("severity", "Informational"))
+                sev_color = _RED if sev in ("Critical", "High") else (_YELLOW if sev == "Medium" else _CYAN)
+                badge = self._style(f"[{sev.upper()}]", sev_color, _BOLD)
+                cwe = f" ({item['cwe']})" if item.get("cwe") else ""
+                self._write(f"  {badge} {item.get('title', 'Finding')}{cwe}")
+            if len(findings_list) > 5:
+                self._write(
+                    self._style(
+                        f"  ... and {len(findings_list) - 5} more (select [4] to view all findings).",
+                        _DIM,
+                    )
+                )
+
         self._write("")
         self._write(self._rule("-"))
         self._write("")
@@ -1065,8 +1247,27 @@ class InteractiveScanCrawlApp:
                 ok, msg = self.open_dir_fn(report_dir)
                 self._write(self._style(msg, _GREEN if ok else _YELLOW))
 
+    def _show_findings_details(self, result: Mapping[str, Any]) -> None:
+        findings_list = result.get("findings") or []
+        self._write("")
+        self._write(self._style("[ FINDINGS SUMMARY ]", _BOLD, _CYAN))
+        if not findings_list:
+            self._write("No security findings were recorded for this scan.")
+            return
+
+        for idx, item in enumerate(findings_list, start=1):
+            sev = str(item.get("severity", "Informational"))
+            sev_color = _RED if sev in ("Critical", "High") else (_YELLOW if sev == "Medium" else _CYAN)
+            badge = self._style(f"[{sev.upper()}]", sev_color, _BOLD)
+            cwe = f" ({item['cwe']})" if item.get("cwe") else ""
+            self._write(f"  {idx}. {badge} {item.get('title', 'Finding')}{cwe}")
+            if item.get("affected_url"):
+                self._write(f"     URL: {item['affected_url']}")
+            if item.get("remediation"):
+                self._write(f"     Fix: {item['remediation']}")
+
     def prompt_post_scan_action(self, result: Mapping[str, Any]) -> str:
-        """Present post-scan menu ([1] View report location, [2] Run another scan, [3] Exit)."""
+        """Present post-scan menu ([1] View report location, [2] Run another scan, [3] Exit, [4] Findings)."""
         while True:
             self._write("")
             self._write("What would you like to do?")
@@ -1074,9 +1275,10 @@ class InteractiveScanCrawlApp:
             self._write("[1] View report location")
             self._write("[2] Run another scan")
             self._write("[3] Exit")
+            self._write("[4] View findings details")
             self._write("")
             try:
-                choice = self._read_input("Select an option [1-3]: ")
+                choice = self._read_input("Select an option [1-4]: ")
             except (KeyboardInterrupt, EOFError):
                 self._write("")
                 return "exit"
@@ -1089,7 +1291,10 @@ class InteractiveScanCrawlApp:
                 return "another"
             if normalized in ("3", "exit", "quit", "q"):
                 return "exit"
-            self._write(self._style("Please enter 1, 2, or 3.", _YELLOW))
+            if normalized in ("4", "findings", "details"):
+                self._show_findings_details(result)
+                continue
+            self._write(self._style("Please enter 1, 2, 3, or 4.", _YELLOW))
 
     def run(self) -> int:
         """Execute the full interactive SCAN CRAWL session loop."""
