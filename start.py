@@ -1,11 +1,12 @@
 import argparse
+import os
 import re
 import shutil
 import signal
 import subprocess
 import sys
 import threading
-from typing import Dict, Optional, Sequence, Set, Tuple
+from typing import Dict, Optional, Sequence, Set, TextIO, Tuple
 from urllib.parse import urlparse
 
 from findings import Severity
@@ -24,6 +25,7 @@ from scope import has_control_chars, has_url_userinfo
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _BANNER_TEXT = "SCAN CRAWL"
+_BANNER_WORDS = ("SCAN", "CRAWL")
 _BANNER_FONT = {
     "S": ("#####", "#    ", "#    ", "#####", "    #", "    #", "#####"),
     "C": ("#####", "#    ", "#    ", "#    ", "#    ", "#    ", "#####"),
@@ -34,6 +36,15 @@ _BANNER_FONT = {
     "L": ("#    ", "#    ", "#    ", "#    ", "#    ", "#    ", "#####"),
     " ": ("     ",) * 7,
 }
+_PYTHON_BANNER_GRADIENT = (
+    "\033[1;31m",
+    "\033[1;31m",
+    "\033[1;33m",
+    "\033[1;33m",
+    "\033[1;32m",
+    "\033[1;36m",
+    "\033[1;35m",
+)
 
 _FAIL_ON_THRESHOLDS = {
     "none": None,
@@ -45,59 +56,208 @@ _FAIL_ON_THRESHOLDS = {
 }
 
 
-def _fallback_banner() -> str:
-    if get_terminal_columns() < 70:
-        return "=== SCAN CRAWL ==="
+def _render_ascii_block_text(text: str) -> str:
     return "\n".join(
-        "  ".join(_BANNER_FONT[character][row] for character in _BANNER_TEXT)
+        "  ".join(_BANNER_FONT[character][row] for character in text)
         for row in range(7)
     )
 
 
-def _external_banner() -> Optional[str]:
-    toilet = shutil.which("toilet")
-    lolcat = shutil.which("lolcat")
-    if not toilet or not lolcat:
-        return None
+def _fallback_banner(columns: Optional[int] = None) -> str:
+    cols = get_terminal_columns() if columns is None else int(columns)
+    if cols >= 68:
+        return _render_ascii_block_text(_BANNER_TEXT)
+    if cols >= 34:
+        return "\n\n".join(_render_ascii_block_text(word) for word in _BANNER_WORDS)
+    return "=== SCAN CRAWL ==="
 
+
+def _find_banner_tool(tool_name: str) -> Optional[str]:
+    found = shutil.which(tool_name)
+    if found:
+        return found
+    prefix = os.environ.get("PREFIX", "")
+    if prefix:
+        candidate = os.path.join(prefix, "bin", tool_name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _run_banner_command(
+    argv: Sequence[str],
+    *,
+    input_text: Optional[str] = None,
+) -> Optional[str]:
     try:
-        generated = subprocess.run(
-            [toilet, "-f", "big", _BANNER_TEXT],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-        )
-        colored = subprocess.run(
-            [lolcat],
-            capture_output=True,
-            check=True,
-            input=generated.stdout,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-        )
+        kwargs = {
+            "capture_output": True,
+            "check": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 5,
+        }
+        if input_text is None:
+            kwargs["stdin"] = subprocess.DEVNULL
+        else:
+            kwargs["input"] = input_text
+        result = subprocess.run(list(argv), **kwargs)
     except (OSError, subprocess.SubprocessError):
         return None
+    output = (result.stdout or "").strip("\r\n")
+    return output or None
 
-    banner = _ANSI_ESCAPE_RE.sub("", colored.stdout).strip("\r\n")
-    return banner or None
+
+def _banner_art_fits(art: str, columns: int) -> bool:
+    plain_lines = [_ANSI_ESCAPE_RE.sub("", line) for line in art.splitlines()]
+    non_empty = [line for line in plain_lines if line.strip()]
+    if not non_empty:
+        return False
+    return max(len(line) for line in non_empty) <= max(20, columns)
 
 
-def display_startup_banner() -> None:
-    banner = _external_banner() or _fallback_banner()
-    if supports_ansi_color(sys.stdout):
-        print(f"\033[31m{banner}\033[39m")
+def _try_tool_art(tool_path: str, *, is_figlet: bool, text: str, columns: int) -> Optional[str]:
+    candidates = (
+        (
+            [tool_path, "-f", "big", "-w", str(columns), text],
+            [tool_path, "-w", str(columns), text],
+        )
+        if is_figlet
+        else (
+            [tool_path, "-f", "big", text],
+            [tool_path, "-w", str(columns), text],
+        )
+    )
+    for argv in candidates:
+        art = _run_banner_command(argv)
+        if art and _banner_art_fits(art, columns):
+            return art
+    return None
+
+
+def _generate_external_art(columns: int) -> Optional[str]:
+    for tool_name, is_figlet in (("toilet", False), ("figlet", True)):
+        tool_path = _find_banner_tool(tool_name)
+        if not tool_path:
+            continue
+        if columns >= 72:
+            art = _try_tool_art(tool_path, is_figlet=is_figlet, text=_BANNER_TEXT, columns=columns)
+            if art:
+                return art
+        if columns >= 36:
+            parts = []
+            for word in _BANNER_WORDS:
+                part = _try_tool_art(tool_path, is_figlet=is_figlet, text=word, columns=columns)
+                if not part:
+                    parts = []
+                    break
+                parts.append(part)
+            if len(parts) == len(_BANNER_WORDS):
+                return "\n\n".join(parts)
+    return None
+
+
+def _apply_lolcat(plain_art: str) -> Optional[str]:
+    lolcat = _find_banner_tool("lolcat")
+    if not lolcat:
+        return None
+    payload = plain_art.rstrip("\r\n") + "\n"
+    for argv in ([lolcat, "-f"], [lolcat]):
+        colored = _run_banner_command(argv, input_text=payload)
+        if colored and "\x1b[" in colored:
+            return colored if colored.endswith("\033[0m") else f"{colored}\033[0m"
+    return None
+
+
+def _apply_python_gradient(plain_art: str) -> str:
+    lines = plain_art.splitlines()
+    non_empty_count = sum(1 for line in lines if line.strip())
+    if non_empty_count == 0:
+        return plain_art
+    palette = _PYTHON_BANNER_GRADIENT
+    rendered_lines = []
+    color_idx = 0
+    for line in lines:
+        if not line.strip():
+            rendered_lines.append("")
+            continue
+        palette_pos = int((color_idx * len(palette)) / max(1, non_empty_count))
+        palette_pos = min(len(palette) - 1, palette_pos)
+        rendered_lines.append(f"{palette[palette_pos]}{line}\033[0m")
+        color_idx += 1
+    return "\n".join(rendered_lines)
+
+
+def _external_banner(
+    columns: Optional[int] = None,
+    *,
+    use_color: bool = True,
+) -> Optional[str]:
+    cols = get_terminal_columns() if columns is None else int(columns)
+    art = _generate_external_art(cols)
+    if not art:
+        return None
+    plain_art = _ANSI_ESCAPE_RE.sub("", art).strip("\r\n")
+    if not plain_art:
+        return None
+    if not use_color:
+        return plain_art
+    return _apply_lolcat(plain_art) or _apply_python_gradient(plain_art)
+
+
+def render_startup_banner(
+    *,
+    stream: Optional[TextIO] = None,
+    columns: Optional[int] = None,
+    subtitle: str = "Authorized Website Security Scanner",
+) -> str:
+    target_stream = sys.stdout if stream is None else stream
+    cols = get_terminal_columns() if columns is None else int(columns)
+    use_color = supports_ansi_color(target_stream)
+
+    raw_art = _generate_external_art(cols) or _fallback_banner(cols)
+    plain_art = _ANSI_ESCAPE_RE.sub("", raw_art).strip("\r\n")
+    plain_lines = plain_art.splitlines() or [_BANNER_TEXT]
+    art_width = max(len(line) for line in plain_lines)
+
+    if use_color:
+        colored_art = _apply_lolcat(plain_art) or _apply_python_gradient(plain_art)
     else:
-        print(banner)
+        colored_art = plain_art
 
-    print("=" * max(len(line) for line in banner.splitlines()))
-    print("Authorized Website Security Scanner")
-    print()
+    max_rule = max(20, cols - 2)
+    rule_width = min(max(art_width, len(subtitle)), max_rule)
+    rule = "=" * rule_width
+    if use_color:
+        rule_line = f"\033[1;31m{rule}\033[0m"
+        subtitle_line = f"\033[1m{subtitle}\033[0m"
+    else:
+        rule_line = rule
+        subtitle_line = subtitle
+
+    return f"{colored_art}\n{rule_line}\n{subtitle_line}"
+
+
+def display_startup_banner(
+    stream: Optional[TextIO] = None,
+    *,
+    columns: Optional[int] = None,
+    subtitle: str = "Authorized Website Security Scanner",
+) -> None:
+    target_stream = sys.stdout if stream is None else stream
+    banner_block = render_startup_banner(
+        stream=target_stream,
+        columns=columns,
+        subtitle=subtitle,
+    )
+    target_stream.write(banner_block + "\n\n")
+    flush = getattr(target_stream, "flush", None)
+    if callable(flush):
+        try:
+            flush()
+        except OSError:
+            pass
 
 
 def normalize_url(value: str) -> str:

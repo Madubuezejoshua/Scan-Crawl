@@ -263,7 +263,7 @@ Reports are written as `report_<safe-host>_<port>.{txt,json,sarif,md}` inside `-
 ### Known Scope & Assessment Limitations
 - **Static & Unauthenticated**: Does not execute client-side JavaScript (no headless browser rendering — evaluated and intentionally deferred to avoid heavyweight browser dependencies and untrusted JS execution), log in / submit forms, probe discovered API operations, or test candidate secret values.
 - **YAML OpenAPI Parsing**: Uses `yaml.safe_load` when optional `PyYAML` is installed, or the built-in bounded YAML subset parser (`parse_safe_yaml_subset`) when running purely from `requirements.txt`.
-- **Optional External Tools**: `nmap`, `sqlmap`, `toilet`, and `lolcat` are optional; passive scans run cleanly without any external tools installed.
+- **Optional External Tools**: `nmap`, `sqlmap`, `toilet`, `figlet`, and `lolcat` are optional; passive scans run cleanly without any external tools installed. The startup and interactive interface automatically use `toilet` (or `figlet`) with `lolcat` gradient colouring when installed, and fall back seamlessly to a large built-in Python ASCII block banner (wide single-line on desktop terminals, stacked `SCAN` / `CRAWL` on narrow Android Termux screens) when they are unavailable.
 
 Run the local test suite (controlled local/loopback/local-CA fixtures only):
 ```bash

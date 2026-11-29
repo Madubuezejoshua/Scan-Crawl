@@ -5,20 +5,25 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 VENV_DIR="${SCRIPT_DIR}/.venv"
 REQ_FILE="${SCRIPT_DIR}/requirements.txt"
 WITH_NMAP=0
+WITH_BANNER_TOOLS=0
 
 for arg in "$@"; do
     case "$arg" in
         --with-nmap|--with-active-tools)
             WITH_NMAP=1
             ;;
+        --with-banner-tools)
+            WITH_BANNER_TOOLS=1
+            ;;
         -h|--help)
-            echo "Usage: bash install-termux.sh [--with-nmap]"
+            echo "Usage: bash install-termux.sh [--with-nmap] [--with-banner-tools]"
             echo ""
             echo "Installs SCAN CRAWL on Android Termux using pure-Python dependencies"
             echo "inside an isolated virtual environment (.venv). No root or sudo required."
             echo ""
             echo "Options:"
             echo "  --with-nmap, --with-active-tools  Install optional Termux nmap package via pkg."
+            echo "  --with-banner-tools               Install optional banner utilities (toilet, figlet, lolcat)."
             echo "  -h, --help                        Show this help message."
             exit 0
             ;;
@@ -83,6 +88,18 @@ else
     echo "Skipping optional nmap installation (pass --with-nmap if needed for --active)."
 fi
 
+if [ "$WITH_BANNER_TOOLS" -eq 1 ]; then
+    if command -v pkg >/dev/null 2>&1; then
+        echo "Installing optional banner utilities (toilet, figlet)..."
+        pkg install -y toilet figlet || echo "Warning: Could not install toilet/figlet via pkg; built-in Python ASCII banner fallback will be used." >&2
+        if ! command -v lolcat >/dev/null 2>&1; then
+            pkg install -y lolcat 2>/dev/null || echo "Note: lolcat is optional; install via Termux pkg/gem/pip if desired, or use the built-in Python gradient banner."
+        fi
+    else
+        echo "Warning: Termux 'pkg' command not found; skipping optional banner utilities. Built-in Python ASCII banner works automatically." >&2
+    fi
+fi
+
 if [ ! -x "${VENV_DIR}/bin/python" ] || ! "${VENV_DIR}/bin/python" -m pip --version >/dev/null 2>&1; then
     rm -rf "$VENV_DIR"
     echo "Creating isolated Python virtual environment in ${VENV_DIR}..."
@@ -103,4 +120,5 @@ echo "Launch interactive: ./scan-crawl.sh"
 echo "Check environment:  ./scan-crawl.sh --check-env"
 echo "Direct CLI scan:    ./scan-crawl.sh https://your-authorized-host.example --authorized"
 echo ""
-echo "Note: Core scans do not require root, Nmap, SQLMap, toilet, or lolcat."
+echo "Note: Core scans do not require root, Nmap, SQLMap, toilet, figlet, or lolcat."
+echo "      Optional Termux banner extras: bash install-termux.sh --with-banner-tools"

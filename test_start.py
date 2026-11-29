@@ -14,9 +14,11 @@ class TerminalBuffer(io.StringIO):
 
 
 class StartupBannerTests(unittest.TestCase):
-    def test_missing_optional_commands_uses_red_ascii_fallback(self):
+    def test_missing_optional_commands_uses_bold_gradient_ascii_fallback(self):
         output = TerminalBuffer()
-        with patch("start.shutil.which", return_value=None), patch.object(
+        with patch("start.shutil.which", return_value=None), patch(
+            "start.get_terminal_columns", return_value=80
+        ), patch.object(
             start.sys,
             "stdout",
             output,
@@ -24,32 +26,35 @@ class StartupBannerTests(unittest.TestCase):
             start.display_startup_banner()
 
         rendered = output.getvalue()
-        self.assertIn("\033[31m", rendered)
-        self.assertIn("\033[39m", rendered)
+        self.assertIn("\033[1;31m", rendered)
+        self.assertIn("\033[0m", rendered)
+        self.assertIn("#####", rendered)
         self.assertIn("Authorized Website Security Scanner", rendered)
         self.assertIn("=", rendered)
         self.assertNotIn("\033[41m", rendered)
 
-    def test_available_commands_render_big_banner_through_lolcat(self):
+    def test_available_commands_render_big_banner_through_lolcat_preserving_gradient(self):
         output = TerminalBuffer()
         results = [
             subprocess.CompletedProcess(
                 ["toilet", "-f", "big", "SCAN CRAWL"],
                 0,
-                stdout="TOILET ART\n",
+                stdout="##### TOILET ART #####\n",
                 stderr="",
             ),
             subprocess.CompletedProcess(
-                ["lolcat"],
+                ["lolcat", "-f"],
                 0,
-                stdout="\033[38;5;160mTOILET ART\033[0m\n",
+                stdout="\033[38;5;160m##### TOILET ART #####\033[0m\n",
                 stderr="",
             ),
         ]
         with patch(
             "start.shutil.which",
-            side_effect=lambda command: command,
-        ), patch("start.subprocess.run", side_effect=results) as run, patch.object(
+            side_effect=lambda command: command if command in ("toilet", "lolcat") else None,
+        ), patch("start.get_terminal_columns", return_value=80), patch(
+            "start.subprocess.run", side_effect=results
+        ) as run, patch.object(
             start.sys,
             "stdout",
             output,
@@ -57,11 +62,58 @@ class StartupBannerTests(unittest.TestCase):
             start.display_startup_banner()
 
         self.assertEqual(run.call_args_list[0].args[0], ["toilet", "-f", "big", "SCAN CRAWL"])
-        self.assertEqual(run.call_args_list[1].args[0], ["lolcat"])
-        self.assertEqual(run.call_args_list[1].kwargs["input"], "TOILET ART\n")
+        self.assertEqual(run.call_args_list[1].args[0], ["lolcat", "-f"])
+        self.assertEqual(run.call_args_list[1].kwargs["input"], "##### TOILET ART #####\n")
         rendered = output.getvalue()
-        self.assertIn("\033[31mTOILET ART\033[39m", rendered)
-        self.assertNotIn("\033[38;5;160m", rendered)
+        self.assertIn("\033[38;5;160m##### TOILET ART #####\033[0m", rendered)
+
+    def test_figlet_fallback_with_lolcat_and_toilet_without_lolcat(self):
+        output = TerminalBuffer()
+        figlet_results = [
+            subprocess.CompletedProcess(
+                ["figlet", "-f", "big", "-w", "80", "SCAN CRAWL"],
+                0,
+                stdout="FIGLET SCAN CRAWL\n",
+                stderr="",
+            ),
+            subprocess.CompletedProcess(
+                ["lolcat", "-f"],
+                0,
+                stdout="\033[38;5;208mFIGLET SCAN CRAWL\033[0m\n",
+                stderr="",
+            ),
+        ]
+        with patch(
+            "start.shutil.which",
+            side_effect=lambda command: command if command in ("figlet", "lolcat") else None,
+        ), patch("start.get_terminal_columns", return_value=80), patch(
+            "start.subprocess.run", side_effect=figlet_results
+        ), patch.object(start.sys, "stdout", output):
+            start.display_startup_banner()
+
+        self.assertIn("\033[38;5;208mFIGLET SCAN CRAWL\033[0m", output.getvalue())
+
+        # toilet without lolcat still uses toilet art + Python bold ANSI gradient
+        output2 = TerminalBuffer()
+        toilet_only = [
+            subprocess.CompletedProcess(
+                ["toilet", "-f", "big", "SCAN CRAWL"],
+                0,
+                stdout="TOILET ONLY ART\n",
+                stderr="",
+            ),
+        ]
+        with patch(
+            "start.shutil.which",
+            side_effect=lambda command: command if command == "toilet" else None,
+        ), patch("start.get_terminal_columns", return_value=80), patch(
+            "start.subprocess.run", side_effect=toilet_only
+        ), patch.object(start.sys, "stdout", output2):
+            start.display_startup_banner()
+
+        rendered2 = output2.getvalue()
+        self.assertIn("TOILET ONLY ART", rendered2)
+        self.assertIn("\033[1;31m", rendered2)
 
     def test_banner_is_printed_once_before_the_url_prompt(self):
         output = TerminalBuffer()

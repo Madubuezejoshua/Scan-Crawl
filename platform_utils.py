@@ -451,6 +451,10 @@ def optional_tool_install_hint(tool_name: str, info: PlatformInfo) -> str:
                 "Optional on Termux: sqlmap is not in default Termux pkg repos; "
                 "passive checks and --active socket/path checks work without it."
             )
+        if lower in ("toilet", "figlet"):
+            return f"Optional banner utility on Termux: pkg install {lower} (built-in Python ASCII banner fallback is active)."
+        if lower == "lolcat":
+            return "Optional gradient banner utility on Termux: install lolcat if desired (built-in Python ANSI banner fallback is active)."
         return f"Optional utility '{tool_name}' is not installed on Termux; native Python fallback is active."
 
     if info.is_windows:
@@ -459,11 +463,13 @@ def optional_tool_install_hint(tool_name: str, info: PlatformInfo) -> str:
                 f"Optional on Windows: install {lower} via winget/Chocolatey "
                 f"(e.g., choco install {lower}) only if needed for --active."
             )
-        return f"Optional utility '{tool_name}' is not installed; built-in fallback is active."
+        return f"Optional banner utility '{tool_name}' is not installed; built-in Python ASCII banner fallback is active."
 
     if info.is_kali or info.is_ubuntu or info.is_linux:
         if lower in ("nmap", "sqlmap"):
             return f"Optional on Linux: sudo apt install {lower} (only required for --active)."
+        if lower in ("toilet", "figlet", "lolcat"):
+            return f"Optional banner utility on Linux: sudo apt install {lower} (built-in Python ASCII banner fallback is active)."
         return f"Optional utility '{tool_name}' is not installed; built-in fallback is active."
 
     return f"Optional utility '{tool_name}' is not installed; built-in fallback is active."
@@ -500,7 +506,7 @@ def collect_environment_report(
         "yaml": _check_python_module("yaml"),
     }
     optional_tools: Dict[str, Dict[str, Any]] = {}
-    for tool in ("nmap", "sqlmap", "toilet", "lolcat"):
+    for tool in ("nmap", "sqlmap", "toilet", "figlet", "lolcat"):
         path = find_optional_tool(tool, env=env, os_name=os_name)
         optional_tools[tool] = {
             "available": path is not None,

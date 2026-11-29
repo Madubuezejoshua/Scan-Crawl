@@ -176,7 +176,7 @@ class TerminalBannerAndCliReadinessTests(unittest.TestCase):
         self.assertTrue(platform_utils.supports_ansi_color(tty, env={"WT_SESSION": "abc"}, os_name="nt"))
         self.assertTrue(platform_utils.supports_ansi_color(tty, env={"TERM": "xterm-256color"}, os_name="posix"))
 
-        # Narrow mobile/Termux viewport switches cleanly to compact banner
+        # Narrow mobile/Termux viewport (45 cols) renders large readable stacked ASCII banner
         buf = FakeTTY()
         with patch("start.shutil.which", return_value=None), patch(
             "start.get_terminal_columns", return_value=45
@@ -185,9 +185,21 @@ class TerminalBannerAndCliReadinessTests(unittest.TestCase):
         ):
             start.display_startup_banner()
         rendered = buf.getvalue()
-        self.assertIn("=== SCAN CRAWL ===", rendered)
-        self.assertNotIn("\033[31m", rendered)
+        self.assertIn("#####", rendered)
+        self.assertNotIn("\033[", rendered)
         self.assertIn("Authorized Website Security Scanner", rendered)
+        for line in rendered.splitlines():
+            self.assertLessEqual(len(line), 45)
+
+        # Ultra-narrow viewport (< 34 cols) falls back safely to compact heading
+        tiny_buf = FakeTTY()
+        with patch("start.shutil.which", return_value=None), patch(
+            "start.get_terminal_columns", return_value=30
+        ), patch.dict(os.environ, {"NO_COLOR": "1"}, clear=False), patch.object(
+            start.sys, "stdout", tiny_buf
+        ):
+            start.display_startup_banner()
+        self.assertIn("=== SCAN CRAWL ===", tiny_buf.getvalue())
 
     def test_check_env_cli_outputs_readiness_without_network_or_authorized_flag(self):
         out = io.StringIO()

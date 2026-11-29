@@ -469,6 +469,8 @@ class InteractiveScanCrawlApp:
         self._last_progress_render = 0.0
         self._last_stage_signature: Optional[Tuple[Any, ...]] = None
         self._last_progress_snapshot: Optional[Dict[str, Any]] = None
+        self._cached_banner_key: Optional[Tuple[int, bool]] = None
+        self._cached_banner_text: Optional[str] = None
 
     def _read_input(self, prompt: str) -> str:
         if self.input_fn is not None:
@@ -534,9 +536,25 @@ class InteractiveScanCrawlApp:
             return tuple(configured)
         return VALID_REPORT_FORMATS
 
-    def _render_banner(self) -> None:
+    def _render_banner(self) -> bool:
         if self.settings.get("no_banner"):
-            return
+            return False
+
+        from start import display_startup_banner, render_startup_banner
+
+        if self.banner_fn is None or self.banner_fn is display_startup_banner:
+            cols = get_terminal_columns(default=80)
+            cache_key = (cols, self._use_color())
+            if self._cached_banner_key != cache_key or self._cached_banner_text is None:
+                self._cached_banner_text = render_startup_banner(
+                    stream=self.out,
+                    columns=cols,
+                )
+                self._cached_banner_key = cache_key
+            self._write(self._cached_banner_text)
+            self._write("")
+            return True
+
         if callable(self.banner_fn):
             orig_stdout = sys.stdout
             try:
@@ -544,22 +562,26 @@ class InteractiveScanCrawlApp:
                 self.banner_fn()
             finally:
                 sys.stdout = orig_stdout
+            return True
+        return False
 
     def render_home_screen(self) -> Dict[str, Any]:
         """Render the main SCAN CRAWL interactive landing screen."""
         self._clear_screen_if_tty()
-        self._render_banner()
+        banner_rendered = self._render_banner()
         formats = self._effective_report_formats()
         status = self.status_fn(
             active=bool(self.settings.get("active", False)),
             report_formats=formats,
         )
 
-        self._write(self._style(self._rule("="), _RED))
-        self._write(self._style(self._center("SCAN CRAWL"), _BOLD, _RED))
-        self._write(self._center("Website Security Assessment Tool"))
-        self._write(self._style(self._rule("="), _RED))
-        self._write("")
+        if not banner_rendered:
+            self._write(self._style(self._rule("="), _RED))
+            self._write(self._style(self._center("SCAN CRAWL"), _BOLD, _RED))
+            self._write(self._center("Authorized Website Security Scanner"))
+            self._write(self._style(self._rule("="), _RED))
+            self._write("")
+
         self._write(self._style("[ SYSTEM STATUS ]", _BOLD, _CYAN))
         engine_color = _GREEN if status["engine_ready"] else _RED
         net_color = _GREEN if status["network_available"] else _YELLOW
@@ -671,10 +693,11 @@ class InteractiveScanCrawlApp:
             return
 
         self._clear_screen_if_tty()
-        self._write(self._style(self._rule("="), _RED))
-        self._write(self._style(self._center("SCAN CRAWL"), _BOLD, _RED))
-        self._write(self._style(self._rule("="), _RED))
-        self._write("")
+        if not self._render_banner():
+            self._write(self._style(self._rule("="), _RED))
+            self._write(self._style(self._center("SCAN CRAWL"), _BOLD, _RED))
+            self._write(self._style(self._rule("="), _RED))
+            self._write("")
         self._write(f"Target: {self._style(str(snapshot.get('target', '')), _BOLD)}")
         self._write("")
         self._write(self._style("[ SCAN PROGRESS ]", _BOLD, _CYAN))
@@ -903,6 +926,8 @@ class InteractiveScanCrawlApp:
     def render_completion_screen(self, result: Mapping[str, Any]) -> None:
         """Render the scan completion, partial, interruption, or failure summary."""
         self._clear_screen_if_tty()
+        if self._is_tty():
+            self._render_banner()
         status = str(result.get("status", "failed"))
         percent = int(result.get("percent", 0))
         target = str(result.get("target", ""))

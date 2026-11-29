@@ -626,6 +626,102 @@ class InteractiveRealScannerIntegrationTests(unittest.TestCase):
             self.assertNotIn("SCAN COMPLETED", rendered)
             self.assertNotIn("Progress: 100%", rendered)
 
+    def test_large_banner_renders_before_url_input_and_persists_across_tty_screens(self):
+        import subprocess
+
+        # 1) With toilet + lolcat installed: renders colourful gradient banner before URL prompt and caches it
+        out = FakeTTY()
+        results = [
+            subprocess.CompletedProcess(
+                ["toilet", "-f", "big", "SCAN CRAWL"],
+                0,
+                stdout="BIG TOILET SCAN CRAWL\n",
+                stderr="",
+            ),
+            subprocess.CompletedProcess(
+                ["lolcat", "-f"],
+                0,
+                stdout="\033[38;5;196mBIG TOILET SCAN CRAWL\033[0m\n",
+                stderr="",
+            ),
+        ]
+        app = interactive_ui.InteractiveScanCrawlApp(
+            input_fn=lambda _p: "exit",
+            output_stream=out,
+            settings={},
+        )
+        with patch(
+            "start.shutil.which",
+            side_effect=lambda cmd: cmd if cmd in ("toilet", "lolcat") else None,
+        ), patch("start.subprocess.run", side_effect=results) as run_mock, patch(
+            "interactive_ui.get_terminal_columns", return_value=80
+        ), patch("start.get_terminal_columns", return_value=80), patch(
+            "interactive_ui.supports_ansi_color", return_value=True
+        ), patch("start.supports_ansi_color", return_value=True):
+            app.render_home_screen()
+            # Live TTY progress and completion screens reuse the cached large banner
+            app.render_live_progress(
+                {
+                    "target": "https://example.test/",
+                    "status": "scanning",
+                    "percent": 40,
+                    "completed_stages": 2,
+                    "total_stages": 5,
+                    "current_stage_key": "headers",
+                    "current_stage_label": "Checking HTTP security headers and cookies",
+                    "stages": [
+                        {"key": "headers", "label": "Checking HTTP security headers and cookies", "enabled": True, "status": "running"}
+                    ],
+                    "elapsed_seconds": 1.0,
+                    "requests_completed": 2,
+                    "max_requests": 40,
+                    "pages_discovered": 1,
+                    "findings_count": 0,
+                },
+                force=True,
+            )
+            app.render_completion_screen(
+                {
+                    "target": "https://example.test/",
+                    "status": "completed",
+                    "percent": 100,
+                    "severity_counts": {"Critical": 0, "High": 0, "Medium": 0, "Low": 0, "Informational": 0},
+                    "generated_reports": {},
+                    "report_failures": {},
+                    "report_dir": None,
+                    "requests_completed": 2,
+                    "pages_discovered": 1,
+                    "elapsed_seconds": 1.0,
+                }
+            )
+
+        rendered = out.getvalue()
+        # Banner must appear BEFORE ENTER TARGET URL and across progress & completion screens
+        self.assertIn("\033[38;5;196mBIG TOILET SCAN CRAWL\033[0m", rendered)
+        self.assertLess(rendered.index("BIG TOILET SCAN CRAWL"), rendered.index("ENTER TARGET URL"))
+        self.assertEqual(rendered.count("BIG TOILET SCAN CRAWL"), 3)
+        # Cached: toilet + lolcat only executed once across all 3 screens
+        self.assertEqual(run_mock.call_count, 2)
+
+        # 2) Without external utilities on a 44-col Termux screen: renders large stacked Python ASCII banner
+        mobile_out = FakeTTY()
+        mobile_app = interactive_ui.InteractiveScanCrawlApp(
+            input_fn=lambda _p: "exit",
+            output_stream=mobile_out,
+            settings={},
+        )
+        with patch("start.shutil.which", return_value=None), patch(
+            "interactive_ui.get_terminal_columns", return_value=44
+        ), patch("start.get_terminal_columns", return_value=44), patch.dict(
+            os.environ, {"NO_COLOR": "1"}, clear=False
+        ):
+            rc = mobile_app.run()
+        self.assertEqual(rc, 0)
+        mobile_rendered = mobile_out.getvalue()
+        self.assertIn("#####", mobile_rendered)
+        self.assertLess(mobile_rendered.index("#####"), mobile_rendered.index("ENTER TARGET URL"))
+        self.assertNotIn("=== SCAN CRAWL ===", mobile_rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

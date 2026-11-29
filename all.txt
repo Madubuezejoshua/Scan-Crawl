@@ -1056,6 +1056,20 @@ weakening any security boundary.
   - **Kali Linux** and **Android Termux**: No live Kali host or Android device
     available in cloud sandbox/CI; verified via simulated platform/width/
     no-color tests, `bash -n`, and shared Debian/Ubuntu live execution.
+- Terminal Banner Upgrade (`start.py`, `interactive_ui.py`, `platform_utils.py`, `install-termux.sh`):
+  - Displays the prominent large `SCAN CRAWL` banner at the very top before the
+    URL input screen and preserves it (cached per terminal width/color mode)
+    across interactive TTY progress and completion screens without replacing it
+    with a small plain-text heading.
+  - Uses `toilet` (with `figlet` as optional alternative/fallback) for large
+    ASCII-style text and preserves real `lolcat` colourful gradient ANSI output
+    (invoking `lolcat -f` with fallback to `lolcat`) when installed and ANSI
+    colour is active.
+  - Keeps `toilet`, `figlet`, and `lolcat` strictly optional (added optional
+    `--with-banner-tools` to `install-termux.sh` and `figlet` detection to
+    `--check-env`) and provides a large Python ASCII block banner with bold
+    16-color ANSI gradient fallback (single-line wide on desktop terminals,
+    large stacked `SCAN` / `CRAWL` on narrow 34–67 column Termux screens).
 
 
 
