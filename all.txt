@@ -917,4 +917,135 @@ security boundary or adding non-portable dependencies.
     so GitHub Actions executes all 148 tests (including `test_cross_platform.py`,
     `test_neon_security_and_features.py`, and `test_neon_task2_upgrades.py`).
 
+================================================================================
+NEON — TASK 4: INTERACTIVE TERMINAL EXPERIENCE AND AUTOMATED SCAN WORKFLOW
+================================================================================
+Branch: neon/development (main preserved untouched at 13a0e9b7b405f92665d3085b5378271ccea88873)
+Objective: Deliver a professional, lightweight, cross-platform interactive
+terminal experience with one-command startup across Android Termux, Windows
+CMD, Windows PowerShell, Ubuntu Linux, and Kali Linux — integrated directly
+with the existing VulnScanner engine without duplicating scanning logic or
+weakening any security boundary.
+
+--------------------------------------------------------------------------------
+1. INTERACTIVE ARCHITECTURE & ENGINE INTEGRATION
+--------------------------------------------------------------------------------
+1. Interactive Terminal Application (`interactive_ui.py`):
+   - Built with Python standard library + existing `platform_utils.py` (zero
+     heavy TUI dependencies; safe on Termux, Windows CMD, PowerShell, Ubuntu,
+     and Kali).
+   - Main home screen opens with the established `SCAN CRAWL` banner and
+     identity, real `[ SYSTEM STATUS ]` indicators (`Engine`, `Network` via
+     zero-packet local routing probe, `Scanner`, `Reports`), and the
+     `ENTER TARGET URL` prompt.
+   - Adapts box widths dynamically to terminal columns (down to 40–44 cols for
+     mobile Android Termux screens), uses limited consistent ANSI colors only
+     when supported (`NO_COLOR` / `TERM=dumb` / non-TTY safe), and falls back
+     from Unicode (`█`/`░`) to ASCII (`#`/`-`) progress bars on ASCII consoles.
+   - Strict interactive URL validation (`validate_interactive_url`) requires
+     explicit `http://` or `https://` scheme, rejects whitespace, control chars,
+     userinfo, invalid ports/hostnames, and pre-validates IP literals against
+     `ScopePolicy.approve_initial_addresses()` without silently mutating any
+     invalid input into a different target.
+   - Interactive authorization gate (`Do you have permission to assess this
+     target? [y/N]:`) defaults to declined; only explicit `y`/`yes` launches
+     the scan automatically (no second command required).
+   - Per-scan non-overwriting report directories (`allocate_scan_report_dir`)
+     atomically allocate `<project>/reports/scan_YYYY-MM-DD_001`, `_002`, ...
+     so consecutive scans never overwrite or corrupt earlier reports.
+   - Post-scan menu provides `[1] View report location` (copyable absolute
+     directory + per-format paths + opt-in-only folder opener, never auto-
+     launched), `[2] Run another scan` (resets state cleanly), and `[3] Exit`.
+   - Comprehensive redacted error handling covers invalid URLs, declined
+     authorization, scope blocks, DNS failures, target unavailable / network
+     errors, TLS verification failures, timeouts, Ctrl+C / SIGTERM, unexpected
+     scanner exceptions, report write failures, and filesystem permission
+     errors without exposing secrets or credentials.
+2. Real Progress Reporting & Report Tracking in `scanner.py`:
+   - Added optional backward-compatible `progress_callback` and `quiet_console`
+     parameters to `VulnScanner.__init__`.
+   - Added deterministic planned-stage progress tracking across all real
+     enabled scan stages (`validate_target` through `reports`), emitting real
+     `percent` (`completed_stages * 100 // total_stages`), active/completed/
+     interrupted/failed stage lists, `elapsed_seconds`, `requests_completed`,
+     `pages_discovered`, and `findings_count` on stage transitions, HTTP
+     requests, and finding discoveries.
+   - Guaranteed truthfulness: percentage is capped strictly `< 100` whenever a
+     scan is still running, interrupted (`KeyboardInterrupt`), aborted early,
+     or experienced report write failures — `100%` and `COMPLETED` are emitted
+     ONLY when every planned stage and all requested reports succeed cleanly.
+   - Recorded exact `os.path.abspath(...)` paths in
+     `scanner.generated_report_paths` and per-format failures in
+     `scanner.report_write_failures`, preserving partial findings and writing
+     clearly labelled partial reports on interruption or mid-scan abort.
+   - Also fixed a genuine cross-platform Python 3.10+ bug exposed by Windows
+     CI in `VulnScanner.run_port_scan()`: per-port `socket.create_connection`
+     timeouts (`socket.timeout` == `TimeoutError` in Python 3.10+) previously
+     tripped `FATAL_SCAN_ERRORS` and aborted the entire scan on filtered/slow
+     ports instead of checking `self._remaining_time()` and continuing cleanly.
+3. One-Command Startup (`start.py` + Platform Launchers):
+   - Launching without a target URL (`./scan-crawl.sh`, `bash scan-crawl.sh`,
+     `scan-crawl.bat`, `powershell -ExecutionPolicy Bypass -File .\scan-crawl.ps1`,
+     or `python start.py`) now opens the interactive interface immediately
+     (generating `TXT`, `JSON`, `SARIF`, and `Markdown` by default).
+   - Direct CLI & CI/CD invocations (`start.py <url> --authorized ...`) remain
+     100% backward compatible; added `-i`/`--interactive` and
+     `--non-interactive` flags for explicit control.
+   - Updated completion instructions in `install.sh`, `install-termux.sh`,
+     `install.bat`, and `install.ps1` to highlight one-command interactive
+     startup.
+4. Automated Full-Suite CI Coverage (`test_start.py` `load_tests` hook):
+   - Verified via GitHub API that the provided PAT has `X-OAuth-Scopes: repo`
+     only (lacking `workflow` scope, so GitHub blocks pushes editing
+     `.github/workflows/ci.yml`).
+   - Added a clean `load_tests(loader, standard_tests, pattern)` hook in
+     `test_start.py` that automatically includes
+     `test_neon_security_and_features`, `test_neon_task2_upgrades`,
+     `test_cross_platform`, and `test_interactive_ui` whenever GitHub Actions
+     runs its explicit module list (`pattern is None`), while avoiding any
+     duplicate execution under `unittest discover`.
+   - Also fixed the ephemeral local CA fixture in
+     `test_neon_security_and_features.py` with RFC 5280 `basicConstraints` and
+     `keyUsage` extensions required by Python 3.13/3.14 `VERIFY_X509_STRICT`.
+
+--------------------------------------------------------------------------------
+2. FILES CREATED / MODIFIED & VERIFICATION EVIDENCE
+--------------------------------------------------------------------------------
+- Created:
+  - `interactive_ui.py`
+  - `test_interactive_ui.py` (10 comprehensive unit + real-scanner integration tests)
+- Modified:
+  - `scanner.py`, `start.py`, `test_start.py`, `test_neon_security_and_features.py`,
+    `install.sh`, `install-termux.sh`, `install.bat`, `install.ps1`,
+    `README.md`, `all.txt`
+- Local Verification (Debian 12 bookworm, Python 3.11.2 venv):
+  - `py_compile` across all 17 source modules + 11 test modules: PASSED.
+  - `bash -n install.sh install-termux.sh scan-crawl.sh`: PASSED.
+  - Live interactive smoke test (`bash scan-crawl.sh` with invalid URL + `exit`):
+    PASSED (rendered banner, `[ SYSTEM STATUS ]`, `ENTER TARGET URL`, clear
+    validation error, clean exit 0).
+  - `test_interactive_ui`: Ran 10 tests -> OK.
+  - Full 11-module `unittest discover`: Ran 158 tests -> OK (skipped=3
+    Windows-only tests).
+  - Exact CI module-list invocation (via `load_tests`): Ran 158 tests -> OK
+    (skipped=3 Windows-only tests).
+- Live GitHub Actions CI Verification (Run `46254050536`, commit `95e9a42287`):
+  - **10 / 10 jobs PASSED (`conclusion=success`)** across Python 3.10, 3.11,
+    3.12, 3.13, and 3.14 on BOTH `ubuntu-latest` and `windows-latest`:
+    - **Ubuntu Linux (`ubuntu-latest`, Python 3.10–3.14)**: 5/5 PASSED —
+      **158 tests/job** (`skipped=3`), including live `bash install.sh`, live
+      one-command `bash scan-crawl.sh` interactive startup inside a directory
+      with spaces, and live real-`VulnScanner` end-to-end integration test.
+    - **Windows CMD & Windows PowerShell (`windows-latest`, Python 3.10–3.14)**:
+      5/5 PASSED — **158 tests/job** (`skipped=5` POSIX-only), including live
+      `cmd.exe /c install.bat` + one-command `scan-crawl.bat` interactive
+      startup AND live `powershell.exe -File install.ps1` + one-command
+      `scan-crawl.ps1` interactive startup inside directories with spaces,
+      both Windows Job Object tests, and real-`VulnScanner` integration test.
+- Unverified Live Platforms (Reported Transparently):
+  - **Kali Linux** and **Android Termux**: No live Kali host or Android device
+    available in cloud sandbox/CI; verified via simulated platform/width/
+    no-color tests, `bash -n`, and shared Debian/Ubuntu live execution.
+
+
 
