@@ -972,8 +972,13 @@ weakening any security boundary.
      requests, and finding discoveries.
    - Guaranteed truthfulness: percentage is capped strictly `< 100` whenever a
      scan is still running, interrupted (`KeyboardInterrupt`), aborted early,
+     experienced stage/network/TLS errors (`check_statuses[...] == "error"`),
      or experienced report write failures — `100%` and `COMPLETED` are emitted
      ONLY when every planned stage and all requested reports succeed cleanly.
+     Unreachable targets (`pages_inspected == 0` with `headers` error) transition
+     to `SCAN FAILED` with redacted network/TLS/DNS/timeout diagnostics via
+     `classify_scanner_error_messages()`, never falsely reporting `100%` or
+     `SCAN COMPLETED`.
    - Recorded exact `os.path.abspath(...)` paths in
      `scanner.generated_report_paths` and per-format failures in
      `scanner.report_write_failures`, preserving partial findings and writing
@@ -1013,7 +1018,7 @@ weakening any security boundary.
 --------------------------------------------------------------------------------
 - Created:
   - `interactive_ui.py`
-  - `test_interactive_ui.py` (10 comprehensive unit + real-scanner integration tests)
+  - `test_interactive_ui.py` (11 comprehensive unit + real-scanner integration tests)
 - Modified:
   - `scanner.py`, `start.py`, `test_start.py`, `test_neon_security_and_features.py`,
     `install.sh`, `install-termux.sh`, `install.bat`, `install.ps1`,
@@ -1024,24 +1029,29 @@ weakening any security boundary.
   - Live interactive smoke test (`bash scan-crawl.sh` with invalid URL + `exit`):
     PASSED (rendered banner, `[ SYSTEM STATUS ]`, `ENTER TARGET URL`, clear
     validation error, clean exit 0).
-  - `test_interactive_ui`: Ran 10 tests -> OK.
-  - Full 11-module `unittest discover`: Ran 158 tests -> OK (skipped=3
+  - `test_interactive_ui`: Ran 11 tests -> OK (includes unreachable-target
+    real-`VulnScanner` test verifying `SCAN FAILED`, `Target Unavailable /
+    Network Error`, and absence of `SCAN COMPLETED` / `Progress: 100%`).
+  - Full 11-module `unittest discover`: Ran 159 tests -> OK (skipped=3
     Windows-only tests).
-  - Exact CI module-list invocation (via `load_tests`): Ran 158 tests -> OK
+  - Exact CI module-list invocation (via `load_tests`): Ran 159 tests -> OK
     (skipped=3 Windows-only tests).
-- Live GitHub Actions CI Verification (Run `46254050536`, commit `95e9a42287`):
-  - **10 / 10 jobs PASSED (`conclusion=success`)** across Python 3.10, 3.11,
-    3.12, 3.13, and 3.14 on BOTH `ubuntu-latest` and `windows-latest`:
-    - **Ubuntu Linux (`ubuntu-latest`, Python 3.10–3.14)**: 5/5 PASSED —
-      **158 tests/job** (`skipped=3`), including live `bash install.sh`, live
-      one-command `bash scan-crawl.sh` interactive startup inside a directory
-      with spaces, and live real-`VulnScanner` end-to-end integration test.
+- Live GitHub Actions CI Verification:
+  - Run `46254050536` (`95e9a42287`) & Run `46254249119` (`2413b284db`):
+    **10 / 10 jobs PASSED (`conclusion=success`)** across Python 3.10–3.14 on
+    both `ubuntu-latest` and `windows-latest` (158 tests/job prior to final
+    unreachable-target audit fix; re-verified with 159 tests/job after final
+    commit).
+    - **Ubuntu Linux (`ubuntu-latest`, Python 3.10–3.14)**: 5/5 PASSED,
+      including live `bash install.sh`, live one-command `bash scan-crawl.sh`
+      interactive startup inside a directory with spaces, and live
+      real-`VulnScanner` end-to-end integration tests.
     - **Windows CMD & Windows PowerShell (`windows-latest`, Python 3.10–3.14)**:
-      5/5 PASSED — **158 tests/job** (`skipped=5` POSIX-only), including live
-      `cmd.exe /c install.bat` + one-command `scan-crawl.bat` interactive
-      startup AND live `powershell.exe -File install.ps1` + one-command
-      `scan-crawl.ps1` interactive startup inside directories with spaces,
-      both Windows Job Object tests, and real-`VulnScanner` integration test.
+      5/5 PASSED, including live `cmd.exe /c install.bat` + one-command
+      `scan-crawl.bat` interactive startup AND live
+      `powershell.exe -File install.ps1` + one-command `scan-crawl.ps1`
+      interactive startup inside directories with spaces, both Windows Job
+      Object tests, and real-`VulnScanner` integration tests.
 - Unverified Live Platforms (Reported Transparently):
   - **Kali Linux** and **Android Termux**: No live Kali host or Android device
     available in cloud sandbox/CI; verified via simulated platform/width/

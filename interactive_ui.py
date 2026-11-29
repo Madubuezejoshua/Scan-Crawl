@@ -326,6 +326,44 @@ def describe_scan_error(exc: BaseException) -> Tuple[str, str]:
     )
 
 
+def classify_scanner_error_messages(errors: Sequence[str]) -> Tuple[str, str]:
+    """Classify recorded scanner errors (e.g., unreachable target, TLS failure, timeout)."""
+    joined = " ".join(str(item) for item in errors).lower()
+    if any(tok in joined for tok in ("certificate_verify_failed", "sslerror", "tls", "certificate verify failed")):
+        return (
+            "TLS Verification Failed",
+            "TLS certificate validation failed while connecting to this target. Strict certificate verification remains enforced.",
+        )
+    if any(
+        tok in joined
+        for tok in (
+            "connection refused",
+            "newconnectionerror",
+            "failed to establish a new connection",
+            "network is unreachable",
+            "connection reset",
+            "max retries exceeded",
+        )
+    ):
+        return (
+            "Target Unavailable / Network Error",
+            "Could not reach the target host during HTTP checks. Verify the target is online and reachable from your network.",
+        )
+    if any(tok in joined for tok in ("timed out", "timeout")):
+        return (
+            "Connection / Scan Timed Out",
+            "One or more scan requests timed out before receiving a response from the target.",
+        )
+    if any(tok in joined for tok in ("name or service not known", "nodename nor servname", "getaddrinfo failed")):
+        return (
+            "DNS Resolution Failed",
+            "Could not resolve the target hostname. Check the domain name and network connectivity.",
+        )
+    if errors:
+        return ("Scan Completed With Errors", redact_ui_text(errors[0]))
+    return ("Scan Did Not Complete", "One or more required assessment stages failed.")
+
+
 def can_open_directory_interactively() -> bool:
     info = detect_platform()
     if info.is_windows:
@@ -822,6 +860,9 @@ class InteractiveScanCrawlApp:
             elif report_failures:
                 error_title = "Report Generation Error"
                 error_message = "One or more report formats failed to save."
+            else:
+                recorded_errors = list(getattr(scanner, "errors", ()) or ()) if scanner is not None else []
+                error_title, error_message = classify_scanner_error_messages(recorded_errors)
         else:
             final_status = "completed"
 

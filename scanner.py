@@ -4540,20 +4540,20 @@ class VulnScanner:
         self.log(f"Starting Full Scan on {self.report_target}")
 
         stage_runners = (
-            ("port_scan", bool(self.active), self.run_port_scan),
-            ("tls", True, self.analyze_tls),
-            ("discovery_files", True, self.analyze_discovery_files),
-            ("crawl", bool(self.enable_crawl), self.crawl_target),
-            ("headers", True, self.analyze_headers),
-            ("cors", True, self.analyze_cors),
-            ("dns_mixed_content", True, self.analyze_dns_and_mixed_content),
-            ("secrets", True, self.scan_for_secrets),
-            ("forms", True, self.analyze_forms),
-            ("javascript", bool(self.enable_js_analysis), self.analyze_javascript),
-            ("api_discovery", bool(self.enable_api_discovery), self.discover_apis),
-            ("app_intelligence", True, self.analyze_app_intelligence),
-            ("sqlmap", bool(self.active), self.run_sqlmap),
-            ("directory_bruteforce", bool(self.active), self.run_directory_bruteforce),
+            ("port_scan", bool(self.active), self.run_port_scan, "port_scan"),
+            ("tls", True, self.analyze_tls, "tls"),
+            ("discovery_files", True, self.analyze_discovery_files, "discovery_files"),
+            ("crawl", bool(self.enable_crawl), self.crawl_target, "crawl"),
+            ("headers", True, self.analyze_headers, "headers"),
+            ("cors", True, self.analyze_cors, "cors"),
+            ("dns_mixed_content", True, self.analyze_dns_and_mixed_content, "mixed_content_and_sri"),
+            ("secrets", True, self.scan_for_secrets, "secret_scan"),
+            ("forms", True, self.analyze_forms, "forms"),
+            ("javascript", bool(self.enable_js_analysis), self.analyze_javascript, "javascript"),
+            ("api_discovery", bool(self.enable_api_discovery), self.discover_apis, "api_discovery"),
+            ("app_intelligence", True, self.analyze_app_intelligence, "app_intelligence"),
+            ("sqlmap", bool(self.active), self.run_sqlmap, "sqlmap"),
+            ("directory_bruteforce", bool(self.active), self.run_directory_bruteforce, "directory_paths"),
         )
 
         self._in_full_scan = True
@@ -4562,14 +4562,18 @@ class VulnScanner:
         unexpected_error: Optional[Exception] = None
         active_stage_key: Optional[str] = None
         try:
-            for stage_key, stage_enabled, stage_fn in stage_runners:
+            for stage_key, stage_enabled, stage_fn, status_key in stage_runners:
                 active_stage_key = stage_key
                 if stage_enabled:
                     self._set_stage_status(stage_key, "running")
                     self._emit_progress()
                 stage_fn()
                 if stage_enabled:
-                    self._set_stage_status(stage_key, "completed")
+                    recorded_status = str(self.check_statuses.get(status_key, "")).lower()
+                    if recorded_status in ("error", "aborted"):
+                        self._set_stage_status(stage_key, "failed")
+                    else:
+                        self._set_stage_status(stage_key, "completed")
                     self._emit_progress()
         except KeyboardInterrupt as interrupt_exc:
             interrupted_error = interrupt_exc
@@ -4627,7 +4631,19 @@ class VulnScanner:
         if unexpected_error is not None:
             self._emit_progress(status=self.scan_status)
             raise unexpected_error
+        failed_stages = [
+            stage for stage in self._progress_stages if stage["enabled"] and stage["status"] == "failed"
+        ]
+        pages_inspected = int(
+            ((self.last_summary or {}).get("coverage") or {}).get("pages_inspected_count", 0)
+        )
         if self._aborted_reason:
+            self.scan_status = "partial"
+            self._emit_progress(status="partial")
+        elif failed_stages and self.check_statuses.get("headers") == "error" and pages_inspected == 0:
+            self.scan_status = "failed"
+            self._emit_progress(status="failed")
+        elif failed_stages:
             self.scan_status = "partial"
             self._emit_progress(status="partial")
         else:

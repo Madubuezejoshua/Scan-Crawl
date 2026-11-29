@@ -592,6 +592,40 @@ class InteractiveRealScannerIntegrationTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_unreachable_target_never_reports_completed_and_surfaces_network_error(self):
+        probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe_sock.bind(("127.0.0.1", 0))
+        closed_port = probe_sock.getsockname()[1]
+        probe_sock.close()
+
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            target_url = f"http://example.test:{closed_port}/"
+            answers = iter([target_url, "y", "3"])
+            app = interactive_ui.InteractiveScanCrawlApp(
+                base_reports_dir=tmp,
+                input_fn=lambda _p: next(answers),
+                output_stream=out,
+                settings={
+                    "no_banner": True,
+                    "profile": "quick",
+                    "max_requests": 10,
+                    "enable_js_analysis": False,
+                    "enable_api_discovery": False,
+                },
+            )
+            with patch.object(
+                VulnScanner, "resolve_target", return_value={"127.0.0.1"}
+            ), patch.object(ScopePolicy, "_validate_single_ip", return_value=None):
+                rc = app.run()
+
+            self.assertEqual(rc, 0)
+            rendered = out.getvalue()
+            self.assertIn("SCAN FAILED", rendered)
+            self.assertIn("Target Unavailable / Network Error", rendered)
+            self.assertNotIn("SCAN COMPLETED", rendered)
+            self.assertNotIn("Progress: 100%", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()
