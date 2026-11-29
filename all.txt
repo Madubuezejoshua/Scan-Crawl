@@ -772,3 +772,149 @@ survived prior rounds:
   - Refactoring `scanner.py` (~4,300 lines) into a `checks/` subpackage remains
     the highest-leverage maintainability refactor for the next phase.
 
+================================================================================
+NEON — TASK 3: CROSS-PLATFORM COMPATIBILITY AND FINAL VERIFICATION
+================================================================================
+Branch: neon/development (main preserved untouched at 13a0e9b7b405f92665d3085b5378271ccea88873)
+Objective: Deliver native, space-safe installation, startup, runtime
+compatibility, graceful degradation, and regression verification across
+Android Termux, Windows Command Prompt (CMD), Windows PowerShell, Ubuntu Linux,
+and Kali Linux on one shared Python 3.10+ engine — without weakening any
+security boundary or adding non-portable dependencies.
+
+--------------------------------------------------------------------------------
+1. PLATFORM-SPECIFIC ASSUMPTIONS IDENTIFIED & RESOLVED
+--------------------------------------------------------------------------------
+1. Centralized Cross-Platform Runtime Layer (`platform_utils.py`):
+   - Accurate environment detection across `termux`, `windows_cmd`,
+     `windows_powershell`, `kali`, `ubuntu`, `linux`, and `macos`.
+   - `normalize_local_path()` normalizes user-supplied report, triage, baseline,
+     config, and history paths (expanding `~` and handling spaces cleanly).
+   - `sanitize_filename_component()` neutralizes Windows reserved device names
+     (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`), forbidden
+     filesystem characters, and trailing dots/spaces.
+   - `configure_console_io()` reconfigures stdout/stderr to UTF-8 with
+     `errors="replace"` so Windows CMD (cp1252) and narrow/minimal terminals
+     never crash on Unicode report/console output.
+   - `enable_windows_vt_mode()` + `supports_ansi_color()` respect `NO_COLOR`,
+     `TERM=dumb`, non-TTY redirection, and Windows VT100 console capabilities.
+   - `get_terminal_columns()` enables automatic compact banner fallback
+     (`< 70` columns) on Android Termux mobile screens.
+   - `find_tls_ca_bundle()` discovers trusted CA certificates across `certifi` /
+     `requests.certs.where()`, `SSL_CERT_FILE`, and Termux `$PREFIX/etc/tls/cert.pem`
+     while strictly keeping `ssl.CERT_REQUIRED` + `check_hostname = True`.
+   - `find_optional_tool()` & `build_tool_command()` resolve optional `nmap` /
+     `sqlmap` across `PATH`, Termux `$PREFIX/bin`, Windows `Program Files` /
+     `Program Files (x86)\Nmap\nmap.exe`, and `.py` wrappers (invoking via
+     `sys.executable` without `shell=True`).
+   - `collect_environment_report()` powers the new zero-network `--check-env`
+     CLI readiness check.
+2. CLI & Scanner Cross-Platform Integration (`start.py`, `scanner.py`):
+   - Added `--check-env` readiness diagnostics (prints OS/shell, Python version,
+     core dependencies, TLS CA bundle, optional active tools, and core scanner
+     readiness without touching the network or requiring `--authorized`).
+   - Added graceful POSIX `SIGTERM` -> `KeyboardInterrupt` shutdown handling
+     alongside cross-platform Ctrl+C (`SIGINT`) subprocess teardown.
+   - Preserved graceful degradation everywhere: when `nmap` is missing, port
+     scanning falls back cleanly to the bounded Python socket check; when
+     `sqlmap` is missing, active SQLi probing skips cleanly with platform-aware
+     installation hints; `dirb` remains intentionally excluded.
+3. Native Space-Safe Installers & Launchers (All 5 Target Environments):
+   - Ubuntu & Kali Linux: `install.sh` + `scan-crawl.sh` (PEP 668 isolated
+     `.venv` — never uses `--break-system-packages`; detects Ubuntu/Kali/Debian;
+     checks preinstalled Kali binaries before suggesting `apt`; auto-delegates
+     to `install-termux.sh` when Termux is detected; cleans up broken partial
+     `.venv` directories when `python3-venv` is missing — a real failure caught
+     and fixed during minimal Debian testing).
+   - Android Termux: `install-termux.sh` + `scan-crawl.sh` (zero `sudo`, uses
+     `pkg`, isolated pure-Python `.venv`, optional `--with-nmap`, documents
+     built-in socket fallback and `sqlmap` exclusion).
+   - Windows CMD: `install.bat` + `scan-crawl.bat` (space-safe `%~dp0`, skips
+     broken Windows Store `python` stubs, creates `.venv`, uses `goto` labels
+     instead of parenthesized `if (...)` blocks so `%ERRORLEVEL%` is evaluated
+     dynamically after Python exits — a real exit-code propagation bug caught
+     and fixed during live `windows-latest` CI verification!).
+   - Windows PowerShell: `install.ps1` + `scan-crawl.ps1` (space-safe
+     `$PSScriptRoot`, PowerShell 5.1 & 7+ compatible variable splatting and
+     `$ErrorActionPreference = "Continue"` with explicit `$LASTEXITCODE` checks,
+     never recommends globally disabling Windows ExecutionPolicy).
+
+--------------------------------------------------------------------------------
+2. DEPENDENCY & SECURITY REGRESSION VERIFICATION
+--------------------------------------------------------------------------------
+- Dependencies: ZERO new dependencies added. `requirements.txt` remains strictly
+  two pure-Python packages (`requests`, `beautifulsoup4`) so Termux, Windows,
+  Ubuntu, and Kali require no native C compiler toolchains.
+- Security Boundaries Re-Verified Intact:
+  - Explicit `--authorized` authorization gate unchanged.
+  - Strict scope validation, DNS/IP pinning, loopback/link-local/metadata
+    blocking, and redirect caps unchanged.
+  - Strict TLS `CERT_REQUIRED` + `check_hostname` unchanged.
+  - Bounded subprocess execution (`shell=False`, output caps, timeout kill,
+    Windows Job Object termination, POSIX process-group termination) unchanged.
+  - Secret redaction in reports, logs, and history unchanged.
+
+--------------------------------------------------------------------------------
+3. FILES ADDED / MODIFIED & HONEST VERIFICATION EVIDENCE
+--------------------------------------------------------------------------------
+- New Files:
+  - `platform_utils.py`
+  - `install-termux.sh`, `scan-crawl.sh`
+  - `install.bat`, `scan-crawl.bat`
+  - `install.ps1`, `scan-crawl.ps1`
+  - `test_cross_platform.py`
+- Modified Files:
+  - `start.py`, `scanner.py`, `install.sh`, `test_start.py`, `README.md`, `all.txt`
+- Local Linux Verification (Debian 12 bookworm sandbox):
+  - `py_compile` across all 16 source modules + 10 test modules: PASSED.
+  - `bash -n install.sh install-termux.sh scan-crawl.sh`: PASSED.
+  - `start.py --check-env`: PASSED (`Core Scanner Ready: YES`).
+  - Full 10-module `unittest discover` (Python 3.11.2 venv): Ran 148 tests ->
+    OK (skipped=3 Windows-only tests). Includes `test_cross_platform.py`
+    (simulated Termux/Kali/Ubuntu/Windows CMD/PowerShell detection, Termux CA &
+    `$PREFIX/bin` discovery, Windows reserved device-name sanitization, narrow
+    45-column banner fallback, spaced report directories, missing-tool fallback,
+    Ctrl+C subprocess cleanup, and security boundary regressions).
+- Live GitHub Actions CI Verification (Run `46209570341`, commit `bb7f32c3b6`):
+  - **10 / 10 jobs PASSED (`conclusion=success`)** across Python 3.10, 3.11,
+    3.12, 3.13, and 3.14 on BOTH `ubuntu-latest` and `windows-latest`:
+    - **Ubuntu Linux (`ubuntu-latest`, Python 3.10–3.14)**: 5/5 PASSED (105 CI
+      tests each, skipped=3 Windows-only). Executed live `bash install.sh`
+      (isolated `.venv` + `pip install`) and `scan-crawl.sh` (`--check-env`,
+      `--help`, non-zero exit propagation) inside a directory with spaces.
+    - **Windows CMD & Windows PowerShell (`windows-latest`, Python 3.10–3.14)**:
+      5/5 PASSED (105 CI tests each, skipped=1 POSIX-only; both Windows Job
+      Object tests executed and passed). Executed live `cmd.exe /c install.bat`
+      + `scan-crawl.bat` AND live `powershell.exe -NoProfile -ExecutionPolicy
+      Bypass -File install.ps1` + `scan-crawl.ps1` (`--check-env`, `--help`,
+      non-zero exit propagation) inside a directory with spaces.
+  - Note: Real Windows CI run `46209238069` caught a genuine CMD batch
+    parse-time `%ERRORLEVEL%` expansion bug in `scan-crawl.bat`; fixed in
+    `bb7f32c3b6` and verified green across all 5 Windows Python versions in run
+    `46209570341`.
+- Simulated / Unverified Live Platforms (Reported Transparently):
+  - **Kali Linux**: Not tested on a live Kali host (not available in cloud
+    sandbox/CI). Verified via simulated Kali `/etc/os-release` detection, live
+    Debian 12 & Ubuntu 24.04 PEP 668 `.venv` execution, and `bash -n` checks.
+    Manual verification on a live Kali host:
+      `./install.sh && ./scan-crawl.sh --check-env && ./scan-crawl.sh --help`
+      `python3 -m unittest discover -s . -p 'test_*.py'`
+  - **Android Termux**: Not tested on a live Android device (not available in
+    cloud sandbox/CI). Verified via simulated Termux detection (`TERMUX_VERSION`
+    / `PREFIX`), `$PREFIX/etc/tls/cert.pem` & `$PREFIX/bin` discovery tests,
+    45-column compact banner tests, `install.sh` -> `install-termux.sh`
+    auto-delegation, zero-`sudo` verification, and `bash -n`.
+    Manual verification on a real Android Termux device:
+      `pkg update && pkg install -y python git`
+      `./install-termux.sh && ./scan-crawl.sh --check-env`
+      `./.venv/bin/python -m unittest discover -s . -p 'test_*.py'`
+- Repository Owner Follow-Up (CI Workflow):
+  - `.github/workflows/ci.yml` was intentionally not modified (PAT lacks
+    `workflow` scope). The repository owner should update `.github/workflows/ci.yml`
+    to compile `platform_utils.py`, `profiles.py`, `lifecycle.py`,
+    `app_intelligence.py`, `owasp.py`, `correlation.py`, and `baseline.py`, and
+    switch test execution to `python -m unittest discover -s . -p "test_*.py" -v`
+    so GitHub Actions executes all 148 tests (including `test_cross_platform.py`,
+    `test_neon_security_and_features.py`, and `test_neon_task2_upgrades.py`).
+
+
