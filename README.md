@@ -21,31 +21,133 @@ A cross-platform Python tool (`SCAN CRAWL`, v2.3.0) for authorized, scope-bounde
   - **Built-in Path Check**: Sends same-origin `GET` requests for 9 common administrative/sensitive paths. External `dirb` is deliberately not launched because its redirect traffic cannot be constrained to the approved origin.
 - **Structured Findings & Enterprise Reporting**: Emits stable finding IDs, independent severity/confidence levels, validation status, lifecycle/triage state, CWE & OWASP mappings, redacted evidence, crawl/JS/API/application-intelligence coverage metrics, correlation clusters, OWASP coverage matrix, baseline diffs, scan history trends, explicit scan limitations, and **TXT**, **JSON**, **SARIF 2.1.0** (with native `suppressions` for active risk acceptances), and **Markdown** reports with accepted-risk-aware CI gating (`--fail-on`, `--fail-on-regression`).
 
-## Installation
+## Installation & Platform Guides
 
-### Prerequisites
-- Python 3.10+ (CI matrix covers Python 3.10–3.14 on Ubuntu and Windows)
-- `requests` and `beautifulsoup4` (see `requirements.txt`)
+All five supported environments run **one shared Python scanning engine** (`start.py`) with isolated `.venv` dependency installation and native platform launchers.
 
-### Linux / macOS
-1. Clone the repository and open a terminal in its folder.
-2. Run the PEP 668-compliant virtual-environment installer (passive dependencies by default):
-   ```bash
-   ./install.sh
-   ```
-   Pass `--with-active-tools` only if you intend to run authorized `--active` checks with `nmap` and `sqlmap`:
-   ```bash
-   ./install.sh --with-active-tools
-   ```
+### Prerequisites (All Platforms)
+- **Python 3.10+** (verified in CI across Python 3.10–3.14 on Ubuntu and Windows).
+- **Pure-Python core dependencies only**: `requests>=2.32.2` and `beautifulsoup4>=4.12.0` (`requirements.txt`). No C compiler, root access, or desktop tools are required for core passive assessments.
+- **Verify readiness anytime (zero network requests)**: run the platform launcher with `--check-env`.
 
-### Windows
-1. Clone the repository and open a terminal in its folder.
-2. Run `install.bat`.
-3. Install external tools only if you intend to run authorized `--active` checks:
-   ```text
-   choco install nmap sqlmap
-   ```
-   Dirb is not used by the scanner; the built-in path list is used instead.
+---
+
+### 1. Android Termux
+- **Prerequisites**: Termux (from F-Droid / GitHub releases) and `git`. No root required.
+- **Install**:
+  ```bash
+  pkg update && pkg install -y python git
+  git clone https://github.com/Madubuezejoshua/Scan-Crawl.git
+  cd Scan-Crawl
+  bash install-termux.sh
+  ```
+- **Optional Active Tool**:
+  ```bash
+  bash install-termux.sh --with-nmap
+  # or later: pkg install -y nmap
+  ```
+- **Startup Commands**:
+  ```bash
+  bash scan-crawl.sh --check-env
+  bash scan-crawl.sh https://your-authorized-host.example --authorized
+  bash scan-crawl.sh https://your-authorized-host.example --authorized --profile quick
+  ```
+- **Termux Notes & Limitations**:
+  - Uses `bash install-termux.sh` / `bash scan-crawl.sh` so execution works even if `termux-exec` is unavailable.
+  - `sqlmap` is not packaged in default Termux `pkg` repositories; passive scans and `--active` Python TCP socket / built-in path checks work natively without it.
+  - Non-rooted Android cannot send raw SYN packets; missing or restricted `nmap` degrades cleanly to the built-in Python TCP socket check.
+  - Narrow mobile screens (`<70` columns) automatically render a compact banner; `--profile quick` minimizes CPU, battery, and mobile data usage.
+  - TLS verification uses `certifi` (`requests.certs.where()`) with fallback to `$PREFIX/etc/tls/cert.pem`.
+- **Troubleshooting**: If `python -m venv` fails on older Termux installations, run `pkg upgrade -y && pkg install -y python` and re-run `bash install-termux.sh`.
+
+---
+
+### 2. Windows Command Prompt (CMD)
+- **Prerequisites**: Python 3.10+ from [python.org](https://www.python.org/downloads/windows/) (check **"Add python.exe to PATH"** or install the `py` launcher).
+- **Install** (handles directory paths containing spaces automatically):
+  ```cmd
+  install.bat
+  ```
+- **Optional Active Tools** (authorized `--active` checks only; never required for core scans):
+  ```cmd
+  winget install Insecure.Nmap
+  choco install nmap sqlmap
+  ```
+  (Standard `C:\Program Files (x86)\Nmap\nmap.exe` and `C:\Program Files\Nmap\nmap.exe` paths are auto-discovered even before reopening CMD. `dirb` is intentionally not used.)
+- **Startup Commands**:
+  ```cmd
+  scan-crawl.bat --check-env
+  scan-crawl.bat https://your-authorized-host.example --authorized
+  scan-crawl.bat https://your-authorized-host.example --authorized --output-dir "C:\Users\%USERNAME%\My Scan Reports" --format all
+  ```
+- **Windows CMD Notes & Troubleshooting**:
+  - `scan-crawl.bat` preserves exact exit codes (`0`, `1`, `2`) for batch scripts and CI.
+  - Console output enables UTF-8 and Windows Virtual Terminal (VT100) processing automatically, falling back cleanly to plain ASCII when `NO_COLOR=1` is set or VT100 is unavailable.
+  - If Windows opens the Microsoft Store when typing `python`, disable App Execution Aliases for `python.exe` in Windows Settings or install Python from python.org (`install.bat` automatically skips broken Store stubs and checks `py -3`).
+
+---
+
+### 3. Windows PowerShell
+- **Prerequisites**: Windows PowerShell 5.1 or PowerShell 7+ (`pwsh`) and Python 3.10+.
+- **Install** (safe per-process execution policy — **never** globally disable Windows execution policy):
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\install.ps1
+  ```
+  *(Optional: inspect active tool status during setup with `-WithActiveTools`.)*
+- **Optional Active Tools**:
+  ```powershell
+  winget install Insecure.Nmap
+  # Optional (if Chocolatey is installed): choco install nmap sqlmap
+  ```
+- **Startup Commands**:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\scan-crawl.ps1 --check-env
+  powershell -ExecutionPolicy Bypass -File .\scan-crawl.ps1 https://your-authorized-host.example --authorized
+  powershell -ExecutionPolicy Bypass -File .\scan-crawl.ps1 https://your-authorized-host.example --authorized --output-dir ".\My Reports" --format all
+  ```
+  *(If you prefer running `.\scan-crawl.ps1` directly without `-ExecutionPolicy Bypass`, you may scope the policy to your user only: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.)*
+- **PowerShell Notes & Troubleshooting**:
+  - `$PSScriptRoot` and `@args` preserve paths with spaces and quoted CLI flags accurately, and `scan-crawl.ps1` forwards `$LASTEXITCODE` (`0`, `1`, `2`).
+  - Tested against PowerShell 5.1 native-command `stderr` handling so `pip` notices never abort installation.
+
+---
+
+### 4. Ubuntu Linux
+- **Prerequisites**: Python 3.10+ and `python3-venv` (`sudo apt-get update && sudo apt-get install -y python3 python3-venv python3-pip`).
+- **Install** (PEP 668 compliant — creates an isolated `.venv` inside the project directory; never uses `--break-system-packages`):
+  ```bash
+  ./install.sh
+  ```
+  Pass `--with-active-tools` only if you want `apt-get` to install optional `nmap` and `sqlmap`:
+  ```bash
+  ./install.sh --with-active-tools
+  ```
+- **Startup Commands**:
+  ```bash
+  ./scan-crawl.sh --check-env
+  ./scan-crawl.sh https://your-authorized-host.example --authorized
+  ./scan-crawl.sh https://your-authorized-host.example --authorized --active
+  ```
+- **Ubuntu Troubleshooting**: If `python3 -m venv` fails on minimal Ubuntu server/container images, install `sudo apt-get update && sudo apt-get install -y python3-venv` and re-run `./install.sh` (partial `.venv` directories are automatically cleaned up on failure).
+
+---
+
+### 5. Kali Linux
+- **Prerequisites**: Python 3.10+ and `python3-venv` (`sudo apt-get update && sudo apt-get install -y python3-venv` if not already installed).
+- **Install** (respects Kali's PEP 668 externally managed Python by isolating dependencies in `.venv` — **never** modifies system Python packages):
+  ```bash
+  ./install.sh
+  ```
+  *(On Kali, `./install.sh` automatically detects already-installed `nmap` and `sqlmap` binaries on `PATH`. Pass `--with-active-tools` only if either optional binary is missing on a minimal Kali image.)*
+- **Startup Commands**:
+  ```bash
+  ./scan-crawl.sh --check-env
+  ./scan-crawl.sh https://your-authorized-host.example --authorized
+  ./scan-crawl.sh https://your-authorized-host.example --authorized --active
+  ```
+- **Kali Notes & Limitations**:
+  - Do **not** run `pip install --break-system-packages`; `./install.sh` + `./scan-crawl.sh` keeps all Python packages isolated inside `.venv` while still detecting system Kali security tools (`nmap`, `sqlmap`) on `PATH`.
+  - External `dirb` is intentionally never invoked even if preinstalled on Kali, because its redirects cannot be constrained to a single authorized origin.
 
 ## Usage
 All scans require explicit `--authorized` confirmation. Active port, SQL injection, and path checks are disabled by default:
@@ -105,6 +207,7 @@ python start.py https://your-authorized-host.example \
 - `--authorization-ref TEXT`: Optional ticket/change authorization reference recorded in reports.
 - `--assessor TEXT`: Optional assessor/team identifier recorded in reports.
 - `--no-banner`: Suppress the startup ASCII banner.
+- `--check-env`: Print local platform, Python, TLS CA bundle, terminal, dependency, and optional-tool readiness without sending any network request.
 
 ## Scope & Safety Controls
 - **Origin & Method Enforcement**: Single normalized scheme/hostname/port origin only; embedded URL credentials (including empty `@` authority) are rejected, and case-insensitive `Host` header overrides are stripped. Only bodyless `GET` and `OPTIONS` HTTP requests are permitted. The crawler, JS analyzer, and API discovery modules share the scanner's scope policy, never follow external links or external source maps, never submit forms, never execute JavaScript, never test discovered credentials, and never invoke discovered API routes.
@@ -128,7 +231,7 @@ Reports are written as `report_<safe-host>_<port>.{txt,json,sarif,md}` inside `-
 
 Run the local test suite (controlled local/loopback/local-CA fixtures only):
 ```bash
-python -m unittest -v test_start test_subprocess_utils test_scope test_findings test_reporting test_scanner_safety test_task2_capabilities test_neon_security_and_features test_neon_task2_upgrades
+python -m unittest -v test_start test_subprocess_utils test_scope test_findings test_reporting test_scanner_safety test_task2_capabilities test_neon_security_and_features test_neon_task2_upgrades test_cross_platform
 ```
 
 **Disclaimer:** Use only on systems you own or have explicit permission to assess. A clean first-pass scan does not prove an application is secure.

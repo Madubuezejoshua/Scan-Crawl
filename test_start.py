@@ -257,5 +257,230 @@ class StartupBannerTests(unittest.TestCase):
         self.assertEqual(perm_rc, 1)
 
 
+class CrossPlatformLiveShellTests(unittest.TestCase):
+    """Executes real platform installers and launchers on the active CI/host OS."""
+
+    @staticmethod
+    def _copy_project_for_shell_test(dest_dir: str) -> None:
+        import os
+        import shutil
+
+        repo_root = os.path.dirname(os.path.abspath(__file__))
+        os.makedirs(dest_dir, exist_ok=True)
+        for entry in os.listdir(repo_root):
+            if entry.startswith(".") or entry == "__pycache__" or entry.startswith("test_"):
+                continue
+            src = os.path.join(repo_root, entry)
+            if os.path.isfile(src) and entry.endswith((".py", ".txt", ".sh", ".bat", ".ps1")):
+                shutil.copy2(src, os.path.join(dest_dir, entry))
+
+    def test_check_env_cli_exits_zero_when_dependencies_ready(self):
+        out = io.StringIO()
+        with patch.object(start.sys, "stdout", out):
+            rc = start.main(["--check-env"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Core Scanner Ready: YES", out.getvalue())
+
+    def test_live_posix_install_and_launcher_in_directory_with_spaces(self):
+        import os
+        import shutil
+
+        if os.name != "posix" or shutil.which("bash") is None:
+            self.skipTest("POSIX bash host required")
+
+        ensurepip_probe = subprocess.run(
+            ["python3", "-c", "import ensurepip"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        has_ensurepip = ensurepip_probe.returncode == 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spaced_dir = os.path.join(tmp, "Scan Crawl Space Dir")
+            self._copy_project_for_shell_test(spaced_dir)
+
+            install_res = subprocess.run(
+                ["bash", os.path.join(spaced_dir, "install.sh")],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            if not has_ensurepip:
+                # Minimal Debian/Ubuntu container without python3-venv must fail cleanly
+                # with clear apt guidance and leave zero partial .venv behind.
+                self.assertEqual(install_res.returncode, 1)
+                self.assertIn("python3-venv", install_res.stderr)
+                self.assertFalse(os.path.exists(os.path.join(spaced_dir, ".venv")))
+                # Verify scan-crawl.sh still launches properly with the active Python in PATH
+                env = dict(os.environ)
+                env["PATH"] = f"{os.path.dirname(start.sys.executable)}:{env.get('PATH', '')}"
+                env_res = subprocess.run(
+                    ["bash", os.path.join(spaced_dir, "scan-crawl.sh"), "--check-env"],
+                    cwd=tmp,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(env_res.returncode, 0, env_res.stderr)
+                self.assertIn("Core Scanner Ready: YES", env_res.stdout)
+                return
+
+            self.assertEqual(
+                install_res.returncode,
+                0,
+                f"install.sh failed:\nSTDOUT:\n{install_res.stdout}\nSTDERR:\n{install_res.stderr}",
+            )
+            self.assertTrue(os.path.isfile(os.path.join(spaced_dir, ".venv", "bin", "python")))
+
+            env_res = subprocess.run(
+                ["bash", os.path.join(spaced_dir, "scan-crawl.sh"), "--check-env"],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(env_res.returncode, 0, env_res.stderr)
+            self.assertIn("Core Scanner Ready: YES", env_res.stdout)
+
+            err_res = subprocess.run(
+                [
+                    "bash",
+                    os.path.join(spaced_dir, "scan-crawl.sh"),
+                    "ftp://invalid.example",
+                    "--authorized",
+                    "--no-banner",
+                ],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(err_res.returncode, 1)
+
+    def test_live_windows_cmd_and_powershell_install_and_launchers_with_spaces(self):
+        import os
+        import shutil
+
+        if os.name != "nt":
+            self.skipTest("Windows host required for live CMD and PowerShell verification")
+
+        comspec = os.environ.get("COMSPEC", "cmd.exe")
+        pwsh = shutil.which("powershell.exe") or shutil.which("pwsh")
+        self.assertIsNotNone(pwsh, "PowerShell executable not found on Windows host")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Real Windows CMD workflow in a directory containing spaces
+            cmd_dir = os.path.join(tmp, "Scan Crawl CMD Space")
+            self._copy_project_for_shell_test(cmd_dir)
+            cmd_install = subprocess.run(
+                [comspec, "/c", "install.bat"],
+                cwd=cmd_dir,
+                capture_output=True,
+                text=True,
+                timeout=240,
+            )
+            self.assertEqual(
+                cmd_install.returncode,
+                0,
+                f"install.bat failed:\nSTDOUT:\n{cmd_install.stdout}\nSTDERR:\n{cmd_install.stderr}",
+            )
+            self.assertTrue(
+                os.path.isfile(os.path.join(cmd_dir, ".venv", "Scripts", "python.exe"))
+            )
+
+            cmd_check = subprocess.run(
+                [comspec, "/c", "scan-crawl.bat", "--check-env"],
+                cwd=cmd_dir,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(cmd_check.returncode, 0, cmd_check.stderr)
+            self.assertIn("Core Scanner Ready: YES", cmd_check.stdout)
+
+            cmd_bad = subprocess.run(
+                [
+                    comspec,
+                    "/c",
+                    "scan-crawl.bat",
+                    "ftp://invalid.example",
+                    "--authorized",
+                    "--no-banner",
+                ],
+                cwd=cmd_dir,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(cmd_bad.returncode, 1)
+
+            # 2. Real Windows PowerShell workflow in a directory containing spaces
+            ps_dir = os.path.join(tmp, "Scan Crawl PS Space")
+            self._copy_project_for_shell_test(ps_dir)
+            ps_install = subprocess.run(
+                [
+                    pwsh,
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    os.path.join(ps_dir, "install.ps1"),
+                ],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                timeout=240,
+            )
+            self.assertEqual(
+                ps_install.returncode,
+                0,
+                f"install.ps1 failed:\nSTDOUT:\n{ps_install.stdout}\nSTDERR:\n{ps_install.stderr}",
+            )
+            self.assertTrue(
+                os.path.isfile(os.path.join(ps_dir, ".venv", "Scripts", "python.exe"))
+            )
+
+            ps_check = subprocess.run(
+                [
+                    pwsh,
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    os.path.join(ps_dir, "scan-crawl.ps1"),
+                    "--check-env",
+                ],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(ps_check.returncode, 0, ps_check.stderr)
+            self.assertIn("Core Scanner Ready: YES", ps_check.stdout)
+
+            ps_bad = subprocess.run(
+                [
+                    pwsh,
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    os.path.join(ps_dir, "scan-crawl.ps1"),
+                    "ftp://invalid.example",
+                    "--authorized",
+                    "--no-banner",
+                ],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(ps_bad.returncode, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
+

@@ -46,6 +46,15 @@ from findings import (
     ValidationStatus,
     create_finding,
 )
+from platform_utils import (
+    build_tool_command,
+    detect_platform,
+    find_optional_tool,
+    find_tls_ca_bundle,
+    normalize_local_path,
+    optional_tool_install_hint,
+    sanitize_filename_component,
+)
 from js_analyzer import (
     DEFAULT_MAX_JS_FILES,
     DEFAULT_MAX_SOURCE_MAPS,
@@ -451,14 +460,14 @@ class VulnScanner:
         self.enable_api_discovery = bool(enable_api_discovery)
         self.max_api_specs = max_api_specs
         self.report_formats = normalized_formats
-        self.output_dir = (output_dir or ".").strip() or "."
+        self.output_dir = normalize_local_path(output_dir, default=".") or "."
         self.authorization_ref = authorization_ref.strip() if authorization_ref else None
         self.assessor = assessor.strip() if assessor else None
-        self.baseline_path = baseline_path.strip() if baseline_path else None
-        self.save_baseline_path = save_baseline_path.strip() if save_baseline_path else None
+        self.baseline_path = normalize_local_path(baseline_path)
+        self.save_baseline_path = normalize_local_path(save_baseline_path)
         self.profile = (profile or "standard").strip().lower() or "standard"
-        self.triage_file = triage_file.strip() if triage_file else None
-        self.history_dir = history_dir.strip() if history_dir else None
+        self.triage_file = normalize_local_path(triage_file)
+        self.history_dir = normalize_local_path(history_dir)
         self._baseline_data = load_baseline(self.baseline_path) if self.baseline_path else None
         self._triage_entries = load_triage_ledger(self.triage_file) if self.triage_file else {}
         self.baseline_diff: Optional[Dict[str, object]] = None
@@ -493,7 +502,7 @@ class VulnScanner:
         self.session.mount("http://", self.pinned_adapter)
         self.session.mount("https://", self.pinned_adapter)
 
-        safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", self.domain)
+        safe_name = sanitize_filename_component(self.domain)
         self.safe_target_name = f"{safe_name}_{self.target_port}"
         self.report_file = self._report_path(f"report_{self.safe_target_name}.txt")
         self.json_report_file = self._report_path(f"report_{self.safe_target_name}.json")
@@ -881,9 +890,27 @@ class VulnScanner:
                     self._log_write_error_reported = True
                     self.add_error(f"Could not append log to report file: {err}")
 
+    def resolve_tool_path(self, tool_name: str) -> Optional[str]:
+        """Locate an optional external tool on PATH or standard OS install locations."""
+        direct = shutil.which(tool_name)
+        if direct:
+            return direct
+        return find_optional_tool(tool_name)
+
+    def _build_optional_tool_cmd(self, tool_name: str, args: Sequence[str]) -> List[str]:
+        direct = shutil.which(tool_name)
+        if direct:
+            if direct.lower().endswith(".py"):
+                return build_tool_command(tool_name, args, resolved_path=direct)
+            return [tool_name, *args]
+        discovered = find_optional_tool(tool_name)
+        if discovered:
+            return build_tool_command(tool_name, args, resolved_path=discovered)
+        return [tool_name, *args]
+
     def check_tool_available(self, tool_name: str) -> bool:
         """Check if an external tool is installed on the system."""
-        return shutil.which(tool_name) is not None
+        return self.resolve_tool_path(tool_name) is not None
 
     @staticmethod
     def _parse_nmap_open_ports(output: str, default_host: str) -> List[Tuple[str, int, str, str]]:
@@ -938,10 +965,11 @@ class VulnScanner:
 
             for is_ipv6, hosts_batch in batches:
                 try:
-                    cmd = ["nmap", "-n", "-sV"]
+                    nmap_args = ["-n", "-sV"]
                     if is_ipv6:
-                        cmd.append("-6")
-                    cmd.extend(["-p", ",".join(map(str, ports)), *hosts_batch])
+                        nmap_args.append("-6")
+                    nmap_args.extend(["-p", ",".join(map(str, ports)), *hosts_batch])
+                    cmd = self._build_optional_tool_cmd("nmap", nmap_args)
                     result = run_bounded_process(
                         cmd,
                         timeout=min(60.0, self._remaining_time()),
@@ -1016,7 +1044,11 @@ class VulnScanner:
             self.check_statuses["port_scan"] = "error" if had_error else "completed (nmap)"
         else:
             had_error = False
-            self.log("Nmap not found. Using Python socket scan for common ports.", "WARN")
+            self.log(
+                f"Nmap not found. Using Python socket scan for common ports. "
+                f"({optional_tool_install_hint('nmap', detect_platform())})",
+                "WARN",
+            )
             for scan_host in scan_hosts:
                 for port in self.scope_policy.socket_ports:
                     try:
@@ -2042,13 +2074,7 @@ class VulnScanner:
             else:
                 current_addresses = self.validate_dns_scope()
             address = self.scope_policy.choose_approved_address(current_addresses)
-            cafile = None
-            try:
-                candidate_ca = requests.certs.where()
-                if candidate_ca and os.path.isfile(candidate_ca):
-                    cafile = candidate_ca
-            except Exception:
-                cafile = None
+            cafile = find_tls_ca_bundle()
             context = ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
             context.check_hostname = True
             context.verify_mode = ssl.CERT_REQUIRED
@@ -3218,16 +3244,18 @@ class VulnScanner:
                 with tempfile.TemporaryDirectory(
                     prefix="pentestee-sqlmap-"
                 ) as output_dir:
-                    cmd = [
+                    cmd = self._build_optional_tool_cmd(
                         "sqlmap",
-                        "-u",
-                        self.url,
-                        "--batch",
-                        "--level=1",
-                        "--risk=1",
-                        "--ignore-redirects",
-                        f"--output-dir={output_dir}",
-                    ]
+                        [
+                            "-u",
+                            self.url,
+                            "--batch",
+                            "--level=1",
+                            "--risk=1",
+                            "--ignore-redirects",
+                            f"--output-dir={output_dir}",
+                        ],
+                    )
                     self.validate_dns_scope()
                     self.log("Executing sqlmap (this may take a while)...")
                     result = run_bounded_process(
@@ -3307,7 +3335,11 @@ class VulnScanner:
                 self.add_error(f"sqlmap execution error: {e}")
         else:
             self.check_statuses["sqlmap"] = "skipped (not-installed)"
-            self.log("sqlmap not found; no SQL injection payload was sent.", "WARN")
+            self.log(
+                f"sqlmap not found; no SQL injection payload was sent. "
+                f"({optional_tool_install_hint('sqlmap', detect_platform())})",
+                "WARN",
+            )
 
     def run_directory_bruteforce(self) -> None:
         self.log("Running Directory/Path Bruteforce...")

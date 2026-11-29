@@ -1,12 +1,23 @@
 import argparse
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 from typing import Dict, Optional, Sequence, Set, Tuple
 from urllib.parse import urlparse
 
 from findings import Severity
+from platform_utils import (
+    collect_environment_report,
+    configure_console_io,
+    detect_platform,
+    format_environment_report,
+    get_terminal_columns,
+    normalize_local_path,
+    supports_ansi_color,
+)
 from profiles import SCAN_PROFILES, load_scan_config, resolve_effective_settings
 from reporting import VALID_REPORT_FORMATS
 from scope import has_control_chars, has_url_userinfo
@@ -35,6 +46,8 @@ _FAIL_ON_THRESHOLDS = {
 
 
 def _fallback_banner() -> str:
+    if get_terminal_columns() < 70:
+        return "=== SCAN CRAWL ==="
     return "\n".join(
         "  ".join(_BANNER_FONT[character][row] for character in _BANNER_TEXT)
         for row in range(7)
@@ -50,9 +63,12 @@ def _external_banner() -> Optional[str]:
     try:
         generated = subprocess.run(
             [toilet, "-f", "big", _BANNER_TEXT],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             check=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
         colored = subprocess.run(
@@ -61,6 +77,8 @@ def _external_banner() -> Optional[str]:
             check=True,
             input=generated.stdout,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
     except (OSError, subprocess.SubprocessError):
@@ -72,8 +90,7 @@ def _external_banner() -> Optional[str]:
 
 def display_startup_banner() -> None:
     banner = _external_banner() or _fallback_banner()
-    terminal_is_tty = getattr(sys.stdout, "isatty", lambda: False)()
-    if terminal_is_tty:
+    if supports_ansi_color(sys.stdout):
         print(f"\033[31m{banner}\033[39m")
     else:
         print(banner)
@@ -276,15 +293,38 @@ def build_argument_parser() -> argparse.ArgumentParser:
         default=None,
         help="Suppress the startup ASCII banner (useful for CI logs)",
     )
+    parser.add_argument(
+        "--check-env",
+        action="store_true",
+        help="Check local Python, TLS CA, terminal, and optional-tool readiness without scanning",
+    )
     return parser
 
 
+def _install_guidance_command() -> str:
+    info = detect_platform()
+    if info.is_termux:
+        return "bash install-termux.sh"
+    if info.platform_id == "windows_powershell":
+        return "powershell -ExecutionPolicy Bypass -File .\\install.ps1"
+    if info.is_windows:
+        return "install.bat"
+    return "./install.sh"
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    configure_console_io()
     parser = build_argument_parser()
     args = parser.parse_args(argv)
 
+    if args.check_env:
+        report = collect_environment_report()
+        print(format_environment_report(report))
+        return 0 if report["dependencies"]["ready"] else 1
+
     try:
-        config_data = load_scan_config(args.config) if args.config else {}
+        config_path = normalize_local_path(args.config) if args.config else None
+        config_data = load_scan_config(config_path) if config_path else {}
         cli_overrides: Dict[str, object] = {}
         if args.profile is not None:
             cli_overrides["profile"] = args.profile
@@ -303,7 +343,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.no_api_discovery:
             cli_overrides["enable_api_discovery"] = False
         if args.output_dir is not None:
-            cli_overrides["output_dir"] = args.output_dir
+            cli_overrides["output_dir"] = normalize_local_path(args.output_dir, default=".")
         if args.report_format is not None:
             cli_overrides["report_formats"] = parse_report_formats(args.report_format)
         if args.fail_on is not None:
@@ -317,13 +357,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.assessor is not None:
             cli_overrides["assessor"] = args.assessor
         if args.baseline is not None:
-            cli_overrides["baseline"] = args.baseline
+            cli_overrides["baseline"] = normalize_local_path(args.baseline)
         if args.save_baseline is not None:
-            cli_overrides["save_baseline"] = args.save_baseline
+            cli_overrides["save_baseline"] = normalize_local_path(args.save_baseline)
         if args.triage_file is not None:
-            cli_overrides["triage_file"] = args.triage_file
+            cli_overrides["triage_file"] = normalize_local_path(args.triage_file)
         if args.history_dir is not None:
-            cli_overrides["history_dir"] = args.history_dir
+            cli_overrides["history_dir"] = normalize_local_path(args.history_dir)
         if args.fail_on_regression:
             cli_overrides["fail_on_regression"] = True
         if args.no_banner:
@@ -376,6 +416,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"max_requests={settings['max_requests']}, timeout={settings['timeout']}s\n"
     )
 
+    previous_sigterm = None
+    sigterm_installed = False
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        def _handle_sigterm(_signum, _frame):
+            raise KeyboardInterrupt("Scan terminated by SIGTERM.")
+
+        try:
+            previous_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+            sigterm_installed = True
+        except (OSError, ValueError):
+            sigterm_installed = False
+
     try:
         from scanner import VulnScanner
 
@@ -384,7 +437,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             authorized=args.authorized,
             allow_private=bool(settings["allow_private"]),
             active=bool(settings["active"]),
-            output_dir=str(settings["output_dir"]),
+            output_dir=str(normalize_local_path(str(settings["output_dir"]), default=".")),
             report_formats=formats,
             max_requests=int(settings["max_requests"]),
             max_scan_seconds=int(settings["timeout"]),
@@ -397,11 +450,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_js_files=int(settings["max_js_files"]),
             enable_api_discovery=bool(settings["enable_api_discovery"]),
             max_api_specs=int(settings["max_api_specs"]),
-            baseline_path=settings["baseline"],
-            save_baseline_path=settings["save_baseline"],
+            baseline_path=normalize_local_path(settings["baseline"]),
+            save_baseline_path=normalize_local_path(settings["save_baseline"]),
             profile=str(settings["profile"]),
-            triage_file=settings["triage_file"],
-            history_dir=settings["history_dir"],
+            triage_file=normalize_local_path(settings["triage_file"]),
+            history_dir=normalize_local_path(settings["history_dir"]),
         )
         scanner.execute_full_scan()
     except KeyboardInterrupt:
@@ -409,11 +462,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
     except ImportError as e:
         print(f"Missing dependency: {e}")
-        print("Please run: pip install -r requirements.txt")
+        print(f"Please run the platform installer: {_install_guidance_command()}")
         return 1
     except Exception as e:
         print(f"An error occurred: {e}")
         return 1
+    finally:
+        if sigterm_installed:
+            try:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+            except (OSError, ValueError):
+                pass
 
     lifecycle_summary = getattr(scanner, "lifecycle_summary", None) or {}
     suppressed_ids = set(lifecycle_summary.get("accepted_risk_ids") or ())
