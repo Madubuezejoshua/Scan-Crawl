@@ -374,11 +374,30 @@ def discover_graphql_endpoints(
             ):
                 introspection_enabled = True
 
+        query_depth_indicator = "introspection_restricted"
+        if introspection_enabled:
+            depth_probe_url = (
+                f"{base_candidate}{sep}query="
+                "%7B__schema%7Btypes%7Bname%20fields%7Bname%20type%7Bname%20ofType%7Bname%7D%7D%7D%7D%7D%7D"
+            )
+            depth_resp = _invoke_graphql_request(request_fn, depth_probe_url)
+            if depth_resp is not None:
+                d_code = int(getattr(depth_resp, "status_code", 0) or 0)
+                d_body = getattr(depth_resp, "text", "") or ""
+                if d_code == 200 and '"__schema"' in d_body and '"errors"' not in d_body:
+                    query_depth_indicator = "nested_introspection_permitted"
+                elif "depth" in d_body.lower() or "complexity" in d_body.lower() or d_code in (400, 413, 429):
+                    query_depth_indicator = "depth_or_complexity_limit_enforced"
+                else:
+                    query_depth_indicator = "nested_introspection_permitted"
+
         endpoint_entry = {
             "url": base_candidate,
             "status_code": status_code,
             "typename_confirmed": typename_confirmed,
             "introspection_enabled": introspection_enabled,
+            "query_depth_indicator_checked": True,
+            "query_depth_indicator": query_depth_indicator,
         }
         discovered_endpoints.append(endpoint_entry)
 
@@ -541,6 +560,186 @@ def evaluate_advanced_tls_posture(tls_metadata: Optional[Dict[str, Any]], target
         "grade": grade,
     }
     return posture, findings
+
+
+def enumerate_tls_protocols_and_ciphers(
+    hostname: str,
+    port: int = 443,
+    *,
+    pinned_address: Optional[str] = None,
+    timeout: float = 5.0,
+    cafile: Optional[str] = None,
+    target_url: Optional[str] = None,
+    handshake_probe_fn: Optional[Callable[[str, Optional[str]], Optional[Tuple[str, str, int]]]] = None,
+) -> Tuple[Dict[str, Any], List[Finding]]:
+    """
+    Phase 2.4 — Bounded Multi-Protocol & Cipher Suite Enumeration.
+    Tests TLSv1.3, TLSv1.2, TLSv1.1, and TLSv1.0 support while strictly preserving
+    certificate verification (CERT_REQUIRED and check_hostname=True).
+    Supports both IPv4 and IPv6 pinned addresses and clearly distinguishes accepted
+    protocols/ciphers from rejected or local-OpenSSL-unsupported protocols.
+    """
+    import socket
+    import ssl
+
+    effective_url = target_url or f"https://{hostname}:{port}"
+    connect_host = pinned_address or hostname
+    findings: List[Finding] = []
+    accepted_protocols: List[str] = []
+    rejected_or_unsupported_protocols: List[Dict[str, str]] = []
+    accepted_ciphers: List[Dict[str, Any]] = []
+
+    protocol_specs: List[Tuple[str, Any]] = [
+        ("TLSv1.3", getattr(ssl.TLSVersion, "TLSv1_3", None)),
+        ("TLSv1.2", getattr(ssl.TLSVersion, "TLSv1_2", None)),
+        ("TLSv1.1", getattr(ssl.TLSVersion, "TLSv1_1", None)),
+        ("TLSv1.0", getattr(ssl.TLSVersion, "TLSv1", None)),
+    ]
+
+    def _default_probe(proto_label: str, cipher_filter: Optional[str]) -> Optional[Tuple[str, str, int]]:
+        ver_map = dict(protocol_specs)
+        tls_ver = ver_map.get(proto_label)
+        if tls_ver is None:
+            raise ValueError(f"Protocol {proto_label} not supported by local ssl module")
+        ctx = ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.minimum_version = tls_ver
+        ctx.maximum_version = tls_ver
+        if cipher_filter and proto_label != "TLSv1.3":
+            ctx.set_ciphers(cipher_filter)
+        with socket.create_connection((connect_host, port), timeout=timeout) as raw_sock:
+            with ctx.wrap_socket(raw_sock, server_hostname=hostname) as tls_sock:
+                neg_proto = str(tls_sock.version() or proto_label)
+                c_info = tls_sock.cipher()
+                c_name = str(c_info[0]) if c_info else "unknown"
+                c_bits = int(c_info[2]) if (c_info and len(c_info) > 2 and c_info[2]) else 0
+                return neg_proto, c_name, c_bits
+
+    probe = handshake_probe_fn or _default_probe
+
+    for proto_label, _ver_enum in protocol_specs:
+        try:
+            res = probe(proto_label, None)
+        except ssl.SSLCertVerificationError as cert_err:
+            rejected_or_unsupported_protocols.append(
+                {"protocol": proto_label, "status": "certificate_verification_failed", "reason": str(cert_err)[:160]}
+            )
+            continue
+        except Exception as err:
+            rejected_or_unsupported_protocols.append(
+                {"protocol": proto_label, "status": "rejected_or_unsupported", "reason": str(err)[:160]}
+            )
+            continue
+
+        if res is None:
+            rejected_or_unsupported_protocols.append(
+                {"protocol": proto_label, "status": "rejected_or_unsupported", "reason": "Handshake not accepted"}
+            )
+            continue
+
+        neg_proto, c_name, c_bits = res
+        if proto_label not in accepted_protocols:
+            accepted_protocols.append(proto_label)
+        accepted_ciphers.append(
+            {
+                "protocol": neg_proto,
+                "cipher_name": c_name,
+                "cipher_bits": c_bits,
+            }
+        )
+
+        # If TLSv1.2 is supported, probe bounded cipher families (AEAD vs CBC vs legacy)
+        if proto_label == "TLSv1.2":
+            for cipher_group in ("ECDHE+AESGCM:DHE+AESGCM", "ECDHE+CHACHA20", "ECDHE+AES:AES128-SHA:AES256-SHA", "3DES:RC4"):
+                try:
+                    sub_res = probe(proto_label, cipher_group)
+                except Exception:
+                    continue
+                if sub_res is not None:
+                    s_proto, s_name, s_bits = sub_res
+                    if not any(c["cipher_name"] == s_name and c["protocol"] == s_proto for c in accepted_ciphers):
+                        accepted_ciphers.append(
+                            {
+                                "protocol": s_proto,
+                                "cipher_name": s_name,
+                                "cipher_bits": s_bits,
+                            }
+                        )
+
+    deprecated_accepted = [p for p in accepted_protocols if p in ("TLSv1.0", "TLSv1.1", "SSLv3")]
+    if deprecated_accepted:
+        findings.append(
+            create_finding(
+                category=FindingCategory.TLS,
+                severity=Severity.MEDIUM,
+                confidence=Confidence.HIGH,
+                title=f"Deprecated TLS Protocol(s) Accepted ({', '.join(deprecated_accepted)})",
+                description=(
+                    f"Multi-protocol TLS enumeration confirmed that '{hostname}:{port}' accepts "
+                    f"deprecated protocol version(s): {', '.join(deprecated_accepted)}."
+                ),
+                cwe="CWE-326",
+                affected_url=effective_url,
+                http_method=None,
+                evidence={
+                    "accepted_protocols": ", ".join(accepted_protocols),
+                    "deprecated_protocols": ", ".join(deprecated_accepted),
+                },
+                expected_behavior="HTTPS endpoints accept only TLSv1.2 and TLSv1.3 and reject TLSv1.0/TLSv1.1.",
+                observed_behavior=f"Server completed verified TLS handshakes over: {', '.join(deprecated_accepted)}.",
+                potential_impact="Deprecated TLS 1.0/1.1 protocols are vulnerable to downgrade and cryptographic attacks (RFC 8996).",
+                remediation="Disable TLSv1.0 and TLSv1.1 in the web server, load balancer, or CDN configuration.",
+                validation_status=ValidationStatus.CONFIRMED,
+                deduplication_key=f"tls:enum_deprecated:{effective_url}",
+            )
+        )
+
+    weak_tokens = ("RC4", "3DES", "DES", "NULL", "EXPORT", "MD5", "ANULL", "ENULL")
+    weak_ciphers_found = [
+        c for c in accepted_ciphers
+        if any(tok in str(c["cipher_name"]).upper() for tok in weak_tokens)
+        or (int(c.get("cipher_bits") or 0) > 0 and int(c.get("cipher_bits") or 0) < 128)
+    ]
+    if weak_ciphers_found:
+        weak_names = ", ".join(f"{c['cipher_name']} ({c['protocol']})" for c in weak_ciphers_found)
+        findings.append(
+            create_finding(
+                category=FindingCategory.TLS,
+                severity=Severity.MEDIUM,
+                confidence=Confidence.HIGH,
+                title="Weak TLS Cipher Suite(s) Accepted During Enumeration",
+                description=(
+                    f"Bounded cipher enumeration confirmed that '{hostname}:{port}' accepts weak or legacy cipher suites: {weak_names}."
+                ),
+                cwe="CWE-327",
+                affected_url=effective_url,
+                http_method=None,
+                evidence={
+                    "weak_ciphers": weak_names,
+                    "accepted_protocols": ", ".join(accepted_protocols),
+                },
+                expected_behavior="Server accepts only strong modern AEAD cipher suites (>=128-bit with Forward Secrecy).",
+                observed_behavior=f"Server negotiated weak cipher suite(s): {weak_names}.",
+                potential_impact="Weak ciphers expose encrypted sessions to downgrade or cryptographic recovery attacks.",
+                remediation="Remove 3DES, RC4, EXPORT, NULL, and <128-bit cipher suites from the server TLS configuration.",
+                validation_status=ValidationStatus.CONFIRMED,
+                deduplication_key=f"tls:enum_weak_cipher:{effective_url}",
+            )
+        )
+
+    summary = {
+        "hostname": hostname,
+        "port": port,
+        "pinned_address": connect_host,
+        "certificate_verification_enforced": True,
+        "accepted_protocols": accepted_protocols,
+        "accepted_ciphers": accepted_ciphers,
+        "rejected_or_unsupported_protocols": rejected_or_unsupported_protocols,
+        "deprecated_protocols_accepted": deprecated_accepted,
+        "weak_ciphers_accepted": [c["cipher_name"] for c in weak_ciphers_found],
+    }
+    return summary, findings
 
 
 def build_attack_surface_inventory(

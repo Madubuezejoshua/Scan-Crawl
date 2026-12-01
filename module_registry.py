@@ -212,6 +212,8 @@ def _exec_auth_session_assessment(scanner: Any) -> None:
     scanner.analyze_headers()
     if hasattr(scanner, "run_auth_and_mfa_checks"):
         scanner.run_auth_and_mfa_checks(section="auth")
+    if hasattr(scanner, "run_authenticated_crawl_comparison"):
+        scanner.run_authenticated_crawl_comparison()
     scanner.check_statuses["auth_session_assessment"] = "completed"
 
 
@@ -251,6 +253,8 @@ def _exec_browser_dom_security(scanner: Any) -> None:
     if getattr(scanner, "enable_js_analysis", True) and getattr(scanner, "_js_result", None) is None:
         scanner.analyze_javascript()
     scanner.analyze_dns_and_mixed_content()
+    if hasattr(scanner, "run_browser_and_dom_security_checks"):
+        scanner.run_browser_and_dom_security_checks()
     scanner.check_statuses["browser_dom_security"] = "completed"
 
 
@@ -361,6 +365,8 @@ def _exec_graphql_security_assessment(scanner: Any) -> None:
 def _exec_advanced_tls_assessment(scanner: Any) -> None:
     if scanner.check_statuses.get("tls") != "completed":
         scanner.analyze_tls()
+    if hasattr(scanner, "run_advanced_tls_check"):
+        scanner.run_advanced_tls_check()
     scanner.check_statuses["advanced_tls_assessment"] = "completed"
 
 

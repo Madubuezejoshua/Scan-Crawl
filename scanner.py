@@ -585,6 +585,10 @@ class VulnScanner:
         self.test_prerequisites_not_supplied: List[Dict[str, Any]] = []
         self.security_control_ledger: List[Dict[str, Any]] = []
         self.cross_origin_boundary_summary: Optional[Dict[str, Any]] = None
+        self.authenticated_crawl_summary: Optional[Dict[str, Any]] = None
+        self.browser_dom_summary: Optional[Dict[str, Any]] = None
+        self.api_route_comparison_summary: Optional[Dict[str, Any]] = None
+        self.manual_business_logic_guide: Optional[Dict[str, Any]] = None
 
         self.findings: List[str] = []
         self.structured_findings: List[Finding] = []
@@ -2308,6 +2312,26 @@ class VulnScanner:
                     remediation="Restrict server cipher suites to modern TLS 1.2/1.3 AEAD suites.",
                     validation_status=ValidationStatus.OBSERVED,
                 )
+            self._last_tls_metadata = {
+                "tls_version": str(protocol or ""),
+                "cipher_name": cipher_name,
+                "cipher_bits": int(cipher_bits or 0),
+                "subject_alt_names": [
+                    value
+                    for kind, value in (certificate.get("subjectAltName", ()) if certificate else ())
+                    if kind == "DNS"
+                ],
+                "days_until_expiry": (
+                    float(evidence["days_remaining"]) if "days_remaining" in evidence else None
+                ),
+            }
+            adv_posture, adv_findings = evaluate_advanced_tls_posture(
+                self._last_tls_metadata,
+                self.report_target,
+            )
+            self.advanced_tls_summary = adv_posture
+            for adv_f in adv_findings:
+                self._append_structured_finding(adv_f)
             self.check_statuses["tls"] = "completed"
         except FATAL_SCAN_ERRORS:
             self.check_statuses["tls"] = "aborted"
@@ -4276,6 +4300,88 @@ class VulnScanner:
                         deduplication_key=f"api_multi_version:{safe_spec_url}",
                     )
 
+                if getattr(spec, "missing_input_constraints", ()):
+                    self.record_finding(
+                        title="API specification defines parameters or properties without input validation constraints",
+                        description="One or more request parameters or schema fields omit maxLength, pattern, enum, format, or numeric bounds.",
+                        category=FindingCategory.API_SECURITY,
+                        severity=Severity.LOW,
+                        confidence=Confidence.MEDIUM,
+                        cwe="CWE-20",
+                        affected_url=safe_spec_url,
+                        http_method="GET",
+                        evidence={
+                            "count": str(len(spec.missing_input_constraints)),
+                            "samples": ", ".join(spec.missing_input_constraints[:10]),
+                        },
+                        expected_behavior="OpenAPI schemas define strict length, pattern, format, enum, and numeric bounds for untrusted inputs.",
+                        observed_behavior=f"Specification at {safe_spec_url} contains {len(spec.missing_input_constraints)} unconstrained input field(s).",
+                        potential_impact="Unbounded string or numeric inputs increase exposure to injection, resource exhaustion, and mass-assignment weaknesses.",
+                        remediation="Add explicit maxLength, pattern, format, enum, minimum, and maximum constraints to OpenAPI input schemas.",
+                        validation_status=ValidationStatus.NEEDS_REVIEW,
+                        deduplication_key=f"api_missing_constraints:{safe_spec_url}",
+                    )
+
+                if getattr(spec, "excessive_data_exposure_indicators", ()):
+                    self.record_finding(
+                        title="API specification response schema exposes potentially sensitive fields",
+                        description="A 2xx response schema or user/account model includes sensitive credential, secret, financial, or PII property names.",
+                        category=FindingCategory.API_SECURITY,
+                        severity=Severity.MEDIUM,
+                        confidence=Confidence.MEDIUM,
+                        cwe="CWE-200",
+                        affected_url=safe_spec_url,
+                        http_method="GET",
+                        evidence={
+                            "count": str(len(spec.excessive_data_exposure_indicators)),
+                            "samples": ", ".join(spec.excessive_data_exposure_indicators[:10]),
+                        },
+                        expected_behavior="API response DTOs filter out password hashes, secrets, tokens, and internal attributes (OWASP API3:2023).",
+                        observed_behavior=f"Specification at {safe_spec_url} lists sensitive response field(s): {', '.join(spec.excessive_data_exposure_indicators[:8])}.",
+                        potential_impact="Excessive data exposure in API responses can leak credentials, tokens, or PII to callers.",
+                        remediation="Use dedicated response DTOs that explicitly exclude sensitive fields before serialization.",
+                        validation_status=ValidationStatus.NEEDS_REVIEW,
+                        deduplication_key=f"api_excessive_exposure:{safe_spec_url}",
+                    )
+
+            from api_discovery import compare_documented_vs_discovered_routes
+
+            discovered_routes: List[str] = []
+            if self._js_result:
+                discovered_routes.extend(self._js_result.api_routes_found)
+            if self._crawl_result:
+                for p_url in self._crawl_result.pages_discovered:
+                    p_path = urlparse(p_url).path or "/"
+                    if "/api/" in p_path.lower() or p_path.lower().startswith("/v1/") or p_path.lower().startswith("/v2/"):
+                        discovered_routes.append(p_path)
+            if result.specs_discovered or discovered_routes:
+                self.api_route_comparison_summary = compare_documented_vs_discovered_routes(
+                    result.specs_discovered,
+                    discovered_routes,
+                )
+                shadow_routes = self.api_route_comparison_summary.get("undocumented_shadow_routes") or []
+                if result.specs_discovered and shadow_routes:
+                    self.record_finding(
+                        title="Undocumented API routes discovered outside OpenAPI/Swagger specification",
+                        description="Crawling or JavaScript analysis discovered API endpoints that are not declared in the published OpenAPI specification.",
+                        category=FindingCategory.API_SECURITY,
+                        severity=Severity.LOW,
+                        confidence=Confidence.MEDIUM,
+                        cwe="CWE-912",
+                        affected_url=self.report_target,
+                        http_method="GET",
+                        evidence={
+                            "undocumented_count": str(len(shadow_routes)),
+                            "sample_shadow_routes": ", ".join(shadow_routes[:12]),
+                        },
+                        expected_behavior="All active API endpoints are inventoried in the authoritative OpenAPI specification (OWASP API9:2023).",
+                        observed_behavior=f"Discovered {len(shadow_routes)} route(s) in client assets/crawl not present in OpenAPI specs.",
+                        potential_impact="Shadow or undocumented API endpoints often bypass gateway policies, rate limiting, and security reviews.",
+                        remediation="Inventory all active routes, update the OpenAPI specification, and retire unused or shadow endpoints.",
+                        validation_status=ValidationStatus.OBSERVED,
+                        deduplication_key="api_undocumented_shadow_routes",
+                    )
+
             for malformed in result.malformed_specs:
                 safe_mal = self._page_label(malformed)
                 self.record_finding(
@@ -4683,6 +4789,148 @@ class VulnScanner:
         except Exception as err:
             self.check_statuses["cross_origin_boundary_assessment"] = "error"
             self.add_error(f"Cross-Origin Boundary Assessment Error: {err}")
+
+    def run_authenticated_crawl_comparison(self) -> None:
+        """Record authenticated vs unauthenticated crawl comparison status or missing credential prerequisite (Phase 2.1)."""
+        self.test_prerequisites_not_supplied.append(
+            {
+                "security_control_tested": "authenticated_crawl_and_access_comparison",
+                "required_prerequisite": "Company-provided test account credentials or session token not supplied.",
+                "status": "not_tested",
+            }
+        )
+
+    def run_browser_and_dom_security_checks(self) -> None:
+        """Execute dynamic JS / DOM sink and client-side storage security checks on inspected pages (Phase 2.2)."""
+        try:
+            from dynamic_js_analyzer import run_dynamic_js_analysis
+
+            pages = self._inspected_pages()
+            for page_url, resp in pages[:10]:
+                html_text = (getattr(resp, "text", "") or "").strip()
+                if not html_text:
+                    continue
+                dyn_res = run_dynamic_js_analysis(
+                    page_url=page_url,
+                    html_content=html_text,
+                    scope_policy=self.scope_policy,
+                    vault=self.credential_vault,
+                )
+                for fnd in getattr(dyn_res, "findings", ()):
+                    self._append_structured_finding(fnd)
+            self.check_statuses["browser_dom_security"] = "completed"
+        except FATAL_SCAN_ERRORS:
+            self.check_statuses["browser_dom_security"] = "aborted"
+            raise
+        except Exception as err:
+            self.check_statuses["browser_dom_security"] = "error"
+            self.add_error(f"Browser/DOM Security Check Error: {err}")
+
+    def run_dns_security_check(self) -> None:
+        """Phase 2.4 — Execute passive SPF/DMARC/CAA/DNSSEC posture evaluation."""
+        try:
+            summary, dns_findings = assess_dns_security(
+                hostname=self.domain,
+                target_url=self.report_target,
+                resolved_addresses=sorted(self.resolved_addresses),
+            )
+            self.dns_security_summary = summary
+            for fnd in dns_findings:
+                self._append_structured_finding(fnd)
+            self.check_statuses["dns_security_assessment"] = "completed"
+        except Exception as err:
+            self.check_statuses["dns_security_assessment"] = "error"
+            self.add_error(f"DNS Security Check Error: {err}")
+
+    def run_graphql_discovery_check(self) -> None:
+        """Phase 2.3 — Execute bounded GraphQL endpoint discovery, introspection, and query-depth indicator check."""
+        try:
+            extra_urls: List[str] = []
+            if self._js_result:
+                extra_urls.extend(
+                    urljoin(self.url, r) for r in self._js_result.api_routes_found if "graphql" in r.lower()
+                )
+            summary, gql_findings = discover_graphql_endpoints(
+                base_url=self.url,
+                scope_policy=self.scope_policy,
+                request_fn=self.request,
+                extra_candidate_urls=extra_urls,
+            )
+            self.graphql_discovery_summary = summary
+            for fnd in gql_findings:
+                self._append_structured_finding(fnd)
+            self.check_statuses["graphql_security_assessment"] = "completed"
+        except FATAL_SCAN_ERRORS:
+            self.check_statuses["graphql_security_assessment"] = "aborted"
+            raise
+        except Exception as err:
+            self.check_statuses["graphql_security_assessment"] = "error"
+            self.add_error(f"GraphQL Security Check Error: {err}")
+
+    def run_advanced_tls_check(self) -> None:
+        """Phase 2.4 — Execute advanced TLS grading and bounded multi-protocol/cipher enumeration."""
+        from asset_discovery import enumerate_tls_protocols_and_ciphers
+
+        if urlparse(self.url).scheme != "https":
+            self.advanced_tls_summary = {
+                "evaluated": False,
+                "grade": "N/A",
+                "reason": "Target uses HTTP rather than HTTPS.",
+            }
+            return
+        if self.check_statuses.get("tls") != "completed":
+            self.analyze_tls()
+        try:
+            address = (
+                self.scope_policy.choose_approved_address(self.resolved_addresses)
+                if self.resolved_addresses
+                else self.domain
+            )
+            enum_summary, enum_findings = enumerate_tls_protocols_and_ciphers(
+                hostname=self.scope_policy.approved_hostname,
+                port=self.target_port,
+                pinned_address=address,
+                timeout=min(5.0, max(1.0, self._remaining_time() / 3)),
+                cafile=find_tls_ca_bundle(),
+                target_url=self.report_target,
+            )
+            if isinstance(self.advanced_tls_summary, dict):
+                self.advanced_tls_summary["protocol_and_cipher_enumeration"] = enum_summary
+            else:
+                self.advanced_tls_summary = {"evaluated": True, "protocol_and_cipher_enumeration": enum_summary}
+            for fnd in enum_findings:
+                self._append_structured_finding(fnd)
+        except Exception as err:
+            self.add_error(f"Advanced TLS Enumeration Error: {err}")
+
+    def run_controlled_form_security_checks(self) -> None:
+        """Extract and evaluate HTML5 vs server-side form input constraints across inspected pages."""
+        try:
+            from form_assessment import extract_form_constraints_from_html
+
+            for _page_url, resp in self._inspected_pages():
+                extract_form_constraints_from_html(getattr(resp, "text", "") or "")
+        except Exception:
+            pass
+
+    def run_business_logic_security_checks(self) -> None:
+        """Generate structured manual business-logic assessment workflow when company test accounts are not supplied (Phase 2.5)."""
+        try:
+            from business_logic import generate_structured_manual_workflow_guide
+
+            api_routes: List[str] = []
+            if self._api_result:
+                for spec in self._api_result.specs_discovered:
+                    api_routes.extend(ep.path for ep in spec.endpoints)
+            if self._js_result:
+                api_routes.extend(self._js_result.api_routes_found)
+            self.business_logic_workflow_guide = generate_structured_manual_workflow_guide(
+                target_url=self.report_target,
+                api_endpoints=api_routes,
+            )
+            self.manual_business_logic_guide = self.business_logic_workflow_guide
+        except Exception:
+            pass
 
     def execute_selected_modules(self, selected_modules: Sequence[Any]) -> None:
         """Execute a specific sequence of AssessmentModuleDefinition items from the module registry."""

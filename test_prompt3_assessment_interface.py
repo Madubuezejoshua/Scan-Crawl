@@ -978,7 +978,196 @@ class Prompt3AssessmentInterfaceTests(unittest.TestCase):
         self.assertTrue(token.startswith("gcm$"))
         self.assertEqual(vault.retrieve_secret("api_token"), "super-secret-value-999")
 
+    def test_10_phase2_authenticated_crawl_js_api_tls_and_business_logic_integration(self) -> None:
+        """
+        Phase 2 & Phase 3 Verification:
+        1. Phase 2.1: AuthSessionManager.crawl_authenticated_and_compare handles missing prerequisites,
+           authenticated session crawling, mid-crawl session expiration + re-authentication,
+           authenticated-only route identification, and differential unauthenticated access detection (CWE-306).
+        2. Phase 2.3: OpenAPI missing_input_constraints, excessive_data_exposure_indicators,
+           compare_documented_vs_discovered_routes, and GraphQL query_depth_indicator.
+        3. Phase 2.4: enumerate_tls_protocols_and_ciphers multi-protocol & weak-cipher detection
+           with certificate verification preserved.
+        4. Phase 2.5: generate_structured_manual_workflow_guide covers all 15 business-logic domains.
+        """
+        from typing import Any, Dict, Optional, Tuple
+        from api_discovery import compare_documented_vs_discovered_routes, safe_parse_api_spec, _extract_spec_summary
+        from asset_discovery import discover_graphql_endpoints, enumerate_tls_protocols_and_ciphers
+        from auth_assessment import ApprovedTestAccount, AuthSessionManager
+        from business_logic import generate_structured_manual_workflow_guide
+        from evidence import CredentialVault, EvidenceCollector
+        from scope import ScopePolicy
+
+        policy = ScopePolicy("https://app.company-example.com", authorized=True, allow_private=True)
+        vault = CredentialVault()
+
+        # 1. Phase 2.1 — Missing prerequisite transparency when no test account is registered
+        call_counts: Dict[str, int] = {}
+
+        class _DummyResp:
+            def __init__(self, status_code: int, text: str = "", headers: Optional[Dict[str, str]] = None, cookies: Optional[Dict[str, str]] = None) -> None:
+                self.status_code = status_code
+                self.text = text
+                self.headers = headers or {}
+                self.cookies = cookies or {}
+
+        def _mock_auth_http(method: str, url: str, headers: Optional[Dict[str, str]] = None, data: Optional[Dict[str, Any]] = None) -> Any:
+            hdrs = headers or {}
+            has_cookie = "sid=valid-session-123" in str(hdrs.get("Cookie") or "")
+            if url.endswith("/login") and method == "POST":
+                call_counts["login"] = call_counts.get("login", 0) + 1
+                return _DummyResp(200, "Logged in", headers={"Set-Cookie": "sid=valid-session-123; Path=/; HttpOnly; Secure"})
+            if url.endswith("/"):
+                return _DummyResp(
+                    200,
+                    '<html><a href="/dashboard">Dashboard</a><a href="/account/leaked">Leaked</a><a href="/admin/only">Admin</a></html>',
+                )
+            if url.endswith("/dashboard"):
+                if not has_cookie:
+                    return _DummyResp(302, "", headers={"Location": "/login"})
+                # Simulate session expiration on the first authenticated request to /dashboard
+                call_counts["dashboard_auth"] = call_counts.get("dashboard_auth", 0) + 1
+                if call_counts["dashboard_auth"] == 1:
+                    return _DummyResp(401, "Session expired")
+                return _DummyResp(200, "<html>Private customer dashboard</html>")
+            if url.endswith("/account/leaked"):
+                # Broken auth: returns identical 200 content even without session cookie!
+                return _DummyResp(200, "<html>Account profile secret settings data</html>")
+            if url.endswith("/admin/only"):
+                return _DummyResp(403, "Forbidden")
+            return _DummyResp(404, "Not Found")
+
+        mgr = AuthSessionManager(
+            base_url="https://app.company-example.com",
+            scope_policy=policy,
+            request_fn=_mock_auth_http,
+            vault=vault,
+        )
+        missing_res = mgr.crawl_authenticated_and_compare("customer")
+        self.assertFalse(missing_res["tested"])
+        self.assertEqual(missing_res["status"], "prerequisite_missing")
+
+        mgr.register_account(
+            ApprovedTestAccount(
+                role="customer",
+                username="alice@company-example.com",
+                password="CorrectHorseBatteryStaple!1",
+                login_path="/login",
+            )
+        )
+        crawl_res = mgr.crawl_authenticated_and_compare(
+            "customer",
+            seed_paths=("/",),
+            unauthenticated_pages=("https://app.company-example.com/",),
+            max_pages=10,
+            max_depth=2,
+        )
+        self.assertTrue(crawl_res["tested"])
+        self.assertGreaterEqual(crawl_res["session_expirations_detected"], 1)
+        self.assertTrue(crawl_res["reauthentication_succeeded"])
+        self.assertIn("https://app.company-example.com/dashboard", crawl_res["authenticated_only_routes"])
+        self.assertEqual(len(crawl_res["inaccessible_workflows"]), 1)
+        self.assertIn("https://app.company-example.com/account/leaked", crawl_res["exposed_without_auth_routes"])
+        self.assertTrue(any(f.cwe == "CWE-306" for f in mgr.findings))
+
+        # 2. Phase 2.3 — OpenAPI schema constraint & excessive data exposure + shadow route comparison + GraphQL depth
+        raw_spec = json.dumps(
+            {
+                "openapi": "3.0.3",
+                "info": {"title": "Company API", "version": "1.0.0"},
+                "paths": {
+                    "/api/v1/users/{id}": {
+                        "get": {
+                            "parameters": [{"name": "filter", "in": "query", "schema": {"type": "string"}}],
+                            "responses": {
+                                "200": {
+                                    "description": "User",
+                                    "content": {
+                                        "application/json": {
+                                            "schema": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "id": {"type": "string", "maxLength": 36},
+                                                    "password_hash": {"type": "string"},
+                                                    "mfa_secret": {"type": "string"},
+                                                },
+                                            }
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        )
+        parsed_doc, fmt = safe_parse_api_spec(raw_spec, content_type="application/json", url="https://app.company-example.com/openapi.json")
+        self.assertIsNotNone(parsed_doc)
+        spec_summary = _extract_spec_summary("https://app.company-example.com/openapi.json", fmt, parsed_doc or {})
+        self.assertIsNotNone(spec_summary)
+        assert spec_summary is not None
+        self.assertTrue(len(spec_summary.missing_input_constraints) >= 1)
+        self.assertTrue(len(spec_summary.excessive_data_exposure_indicators) >= 2)
+
+        route_cmp = compare_documented_vs_discovered_routes(
+            [spec_summary],
+            ["/api/v1/users/42", "/api/v1/internal/shadow-export"],
+        )
+        self.assertEqual(route_cmp["matched_route_count"], 1)
+        self.assertIn("/api/v1/internal/shadow-export", route_cmp["undocumented_shadow_routes"])
+
+        def _mock_gql_req(url: str, method: str = "GET") -> Any:
+            if "__typename" in url:
+                return _DummyResp(200, '{"data":{"__typename":"Query"}}')
+            if "__schema" in url:
+                return _DummyResp(200, '{"data":{"__schema":{"queryType":{"name":"Query"}}}}')
+            return _DummyResp(404, "")
+
+        gql_summary, gql_findings = discover_graphql_endpoints(
+            "https://app.company-example.com",
+            policy,
+            _mock_gql_req,
+        )
+        self.assertGreaterEqual(gql_summary["endpoints_discovered"], 1)
+        self.assertTrue(gql_summary["endpoints"][0]["query_depth_indicator_checked"])
+        self.assertEqual(gql_summary["endpoints"][0]["query_depth_indicator"], "nested_introspection_permitted")
+        self.assertTrue(len(gql_findings) >= 1)
+
+        # 3. Phase 2.4 — Multi-protocol & cipher enumeration with deprecated TLSv1.1 and weak 3DES cipher detection
+        def _mock_tls_probe(proto: str, cipher_filter: Optional[str]) -> Optional[Tuple[str, str, int]]:
+            if proto == "TLSv1.3":
+                return ("TLSv1.3", "TLS_AES_256_GCM_SHA384", 256)
+            if proto == "TLSv1.2":
+                if cipher_filter == "3DES:RC4":
+                    return ("TLSv1.2", "DES-CBC3-SHA", 112)
+                return ("TLSv1.2", "ECDHE-RSA-AES128-GCM-SHA256", 128)
+            if proto == "TLSv1.1":
+                return ("TLSv1.1", "ECDHE-RSA-AES128-SHA", 128)
+            return None
+
+        tls_enum, tls_findings = enumerate_tls_protocols_and_ciphers(
+            "app.company-example.com",
+            443,
+            handshake_probe_fn=_mock_tls_probe,
+        )
+        self.assertTrue(tls_enum["certificate_verification_enforced"])
+        self.assertIn("TLSv1.1", tls_enum["deprecated_protocols_accepted"])
+        self.assertIn("DES-CBC3-SHA", tls_enum["weak_ciphers_accepted"])
+        self.assertTrue(any(f.cwe == "CWE-326" for f in tls_findings))
+        self.assertTrue(any(f.cwe == "CWE-327" for f in tls_findings))
+
+        # 4. Phase 2.5 — 15-domain structured manual business-logic assessment guide
+        guide = generate_structured_manual_workflow_guide(
+            target_url="https://app.company-example.com",
+            discovered_forms=[{"action": "https://app.company-example.com/checkout"}],
+            api_endpoints=["/api/v1/orders"],
+        )
+        self.assertEqual(guide["domains_count"], 15)
+        domain_ids = {d["domain_id"] for d in guide["domains"]}
+        self.assertIn("duplicate_transaction_protection", domain_ids)
+        self.assertIn("idempotency_behavior", domain_ids)
+        self.assertIn("privilege_boundaries", domain_ids)
+
 
 if __name__ == "__main__":
     unittest.main()
-

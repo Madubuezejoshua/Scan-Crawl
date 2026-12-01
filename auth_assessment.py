@@ -1059,3 +1059,235 @@ class AuthSessionManager:
             },
         }
 
+    def crawl_authenticated_and_compare(
+        self,
+        role: str,
+        *,
+        seed_paths: Sequence[str] = ("/",),
+        unauthenticated_pages: Sequence[str] = (),
+        max_pages: int = 10,
+        max_depth: int = 2,
+    ) -> Dict[str, Any]:
+        """
+        Perform a bounded in-scope authenticated crawl using an approved test account role,
+        detect session expiration and re-authenticate automatically when credentials exist,
+        identify authenticated-only routes, and compare unauthenticated vs. authenticated access
+        to detect protected resources exposed without authentication (Phase 2.1).
+        """
+        from bs4 import BeautifulSoup
+        from urllib.parse import urlparse
+
+        role_key = role.strip().lower()
+        account = self.accounts.get(role_key)
+        session = self.sessions.get(role_key)
+        if account is None or session is None:
+            prereq = f"Authenticated crawling requires a registered company test account for role '{role_key}'."
+            return {
+                "tested": False,
+                "status": "prerequisite_missing",
+                "role": role_key,
+                "required_prerequisite": prereq,
+                "authenticated_pages_crawled": [],
+                "authenticated_only_routes": [],
+                "exposed_without_auth_routes": [],
+                "inaccessible_workflows": [],
+                "session_expirations_detected": 0,
+                "reauthentication_succeeded": False,
+                "control_record": {
+                    "security_control_tested": "authenticated_crawl_and_access_comparison",
+                    "expected_behavior": "Authenticated-only routes require valid session credentials and reject unauthenticated access.",
+                    "observed_behavior": f"Not tested: no approved test account was supplied for role '{role_key}'.",
+                    "control_status": "prerequisite_missing",
+                    "affected_endpoint": self.base_url,
+                    "impact": "Authenticated route discovery and unauthenticated-vs-authenticated differential access checks require a test account.",
+                    "reproduction_steps": [
+                        f"1. Register an ApprovedTestAccount for role '{role_key}'.",
+                        "2. Run crawl_authenticated_and_compare() to compare authenticated vs unauthenticated route access.",
+                    ],
+                    "remediation": "Supply an approved test account credential or session token.",
+                    "required_prerequisite": prereq,
+                },
+            }
+
+        if not session.authenticated:
+            self.login_account(role_key)
+
+        unauth_known: Set[str] = set()
+        for raw_u in unauthenticated_pages:
+            try:
+                norm_u = urljoin(self.base_url, raw_u)
+                self.scope_policy.validate_url(norm_u)
+                unauth_known.add(norm_u)
+            except ScopeViolation:
+                continue
+
+        queue: List[Tuple[str, int]] = []
+        seen_urls: Set[str] = set()
+        for sp in seed_paths:
+            try:
+                full_seed = urljoin(self.base_url, sp)
+                self.scope_policy.validate_url(full_seed)
+                if full_seed not in seen_urls:
+                    seen_urls.add(full_seed)
+                    queue.append((full_seed, 0))
+            except ScopeViolation:
+                continue
+
+        crawled_auth_pages: List[str] = []
+        auth_page_bodies: Dict[str, str] = {}
+        inaccessible_workflows: List[Dict[str, Any]] = []
+        session_expirations = 0
+        reauth_succeeded = False
+        login_path_lower = (account.login_path or "/login").lower()
+
+        while queue and len(crawled_auth_pages) < max(1, int(max_pages)):
+            current_url, depth = queue.pop(0)
+            headers = self.build_auth_headers(role_key)
+            resp = self.request_fn("GET", current_url, headers=headers)
+            self._ingest_response_cookies(session, resp)
+            status = int(getattr(resp, "status_code", 0) or 0)
+            loc = str((getattr(resp, "headers", {}) or {}).get("Location", "") or "")
+
+            is_expired = status == 401 or (
+                status in (301, 302, 303, 307) and login_path_lower in loc.lower()
+            )
+            if is_expired:
+                session.expired_detected = True
+                session_expirations += 1
+                if self.login_account(role_key):
+                    reauth_succeeded = True
+                    headers = self.build_auth_headers(role_key)
+                    resp = self.request_fn("GET", current_url, headers=headers)
+                    self._ingest_response_cookies(session, resp)
+                    status = int(getattr(resp, "status_code", 0) or 0)
+
+            if status in (401, 403):
+                inaccessible_workflows.append(
+                    {
+                        "url": current_url,
+                        "status_code": status,
+                        "reason": "Access denied or higher privilege / MFA required",
+                    }
+                )
+                continue
+
+            if not (200 <= status < 400):
+                continue
+
+            crawled_auth_pages.append(current_url)
+            body_text = str(getattr(resp, "text", "") or "")
+            auth_page_bodies[current_url] = body_text
+
+            if depth >= max_depth or not body_text:
+                continue
+
+            soup = BeautifulSoup(body_text, "html.parser")
+            candidate_hrefs: List[str] = []
+            for anchor in soup.find_all("a", href=True):
+                candidate_hrefs.append(str(anchor.get("href") or ""))
+            for form in soup.find_all("form", action=True):
+                candidate_hrefs.append(str(form.get("action") or ""))
+
+            for raw_href in candidate_hrefs:
+                raw_href = raw_href.strip()
+                if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                    continue
+                if any(tok in raw_href.lower() for tok in ("logout", "signout", "sign-out")):
+                    continue
+                try:
+                    resolved = urljoin(current_url, raw_href)
+                    self.scope_policy.validate_url(resolved)
+                except ScopeViolation:
+                    continue
+                if resolved not in seen_urls:
+                    seen_urls.add(resolved)
+                    queue.append((resolved, depth + 1))
+
+        authenticated_only_routes: List[str] = []
+        exposed_without_auth_routes: List[str] = []
+        protected_keywords = ("/admin", "/account", "/dashboard", "/profile", "/internal", "/settings", "/billing", "/portal")
+
+        for auth_url in crawled_auth_pages:
+            path_lower = (urlparse(auth_url).path or "/").lower()
+            is_candidate_protected = (auth_url not in unauth_known) or any(
+                kw in path_lower for kw in protected_keywords
+            )
+            if not is_candidate_protected or path_lower in ("/", login_path_lower):
+                continue
+
+            unauth_resp = self.request_fn("GET", auth_url, headers={})
+            unauth_status = int(getattr(unauth_resp, "status_code", 0) or 0)
+            unauth_loc = str((getattr(unauth_resp, "headers", {}) or {}).get("Location", "") or "")
+            unauth_body = str(getattr(unauth_resp, "text", "") or "")
+
+            if unauth_status in (401, 403) or (
+                unauth_status in (301, 302, 303, 307) and ("login" in unauth_loc.lower() or login_path_lower in unauth_loc.lower())
+            ):
+                authenticated_only_routes.append(auth_url)
+            elif unauth_status == 200:
+                auth_body = auth_page_bodies.get(auth_url, "")
+                if auth_body and unauth_body and unauth_body.strip() == auth_body.strip() and any(
+                    kw in path_lower for kw in protected_keywords
+                ):
+                    exposed_without_auth_routes.append(auth_url)
+                    ev = self.evidence.capture_http_exchange(
+                        method="GET",
+                        url=auth_url,
+                        response=unauth_resp,
+                        notes=f"Route discovered during '{role_key}' authenticated crawl returned identical HTTP 200 protected content to an unauthenticated request",
+                    )
+                    ev["authenticated_role"] = role_key
+                    ev["security_control_tested"] = "authenticated_crawl_and_access_comparison"
+                    self.findings.append(
+                        create_finding(
+                            title=f"Protected route discovered during authenticated crawl is accessible without authentication ({urlparse(auth_url).path})",
+                            description=(
+                                f"Route {auth_url}, discovered during an authenticated crawl as role '{role_key}', "
+                                "returned an identical HTTP 200 response when requested without authentication credentials."
+                            ),
+                            category=FindingCategory.AUTHENTICATION,
+                            severity=Severity.HIGH,
+                            confidence=Confidence.HIGH,
+                            cwe="CWE-306",
+                            affected_url=auth_url,
+                            http_method="GET",
+                            evidence=ev,
+                            expected_behavior="Authenticated application routes reject unauthenticated requests with HTTP 401/403 or a login redirect.",
+                            observed_behavior=f"Unauthenticated GET {auth_url} returned HTTP 200 matching the authenticated response body.",
+                            potential_impact="Unauthenticated callers can directly access protected application pages or sensitive data.",
+                            remediation="Enforce server-side session authentication checks on all protected routes discovered behind login.",
+                            validation_status=ValidationStatus.CONFIRMED,
+                            deduplication_key=f"auth_crawl_unauth_exposure:{auth_url}",
+                        )
+                    )
+                else:
+                    authenticated_only_routes.append(auth_url)
+
+        return {
+            "tested": True,
+            "status": "completed",
+            "role": role_key,
+            "authenticated_pages_crawled": crawled_auth_pages,
+            "authenticated_only_routes": authenticated_only_routes,
+            "exposed_without_auth_routes": exposed_without_auth_routes,
+            "inaccessible_workflows": inaccessible_workflows,
+            "session_expirations_detected": session_expirations,
+            "reauthentication_succeeded": reauth_succeeded,
+            "control_record": {
+                "security_control_tested": "authenticated_crawl_and_access_comparison",
+                "expected_behavior": "Authenticated routes discovered behind login enforce session authentication against unauthenticated requests.",
+                "observed_behavior": (
+                    f"Crawled {len(crawled_auth_pages)} authenticated page(s); identified "
+                    f"{len(authenticated_only_routes)} auth-only route(s) and "
+                    f"{len(exposed_without_auth_routes)} route(s) exposed without authentication."
+                ),
+                "control_status": "failed" if exposed_without_auth_routes else "passed",
+                "affected_endpoint": exposed_without_auth_routes[0] if exposed_without_auth_routes else self.base_url,
+                "impact": "Routes lacking server-side authentication guards can be accessed directly by unauthenticated users.",
+                "reproduction_steps": [
+                    f"1. Authenticate as role '{role_key}' and crawl in-scope routes.",
+                    "2. Replay discovered protected URLs without authentication cookies or tokens and compare HTTP responses.",
+                ],
+                "remediation": "Enforce server-side authentication middleware across all post-login routes.",
+            },
+        }

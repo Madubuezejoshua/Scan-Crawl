@@ -523,3 +523,177 @@ class BusinessLogicTester:
             "step_results": step_results,
             "failed_invariants": failed_invariants,
         }
+
+    def generate_structured_manual_workflow_guide(
+        self,
+        *,
+        discovered_forms: Sequence[Dict[str, Any]] = (),
+        api_endpoints: Sequence[str] = (),
+    ) -> Dict[str, Any]:
+        """Generate a 15-domain structured manual/assisted business-logic test guide for this target."""
+        return generate_structured_manual_workflow_guide(
+            target_url=self.base_url,
+            discovered_forms=discovered_forms,
+            api_endpoints=api_endpoints,
+        )
+
+
+def generate_structured_manual_workflow_guide(
+    *,
+    target_url: str,
+    discovered_forms: Sequence[Dict[str, Any]] = (),
+    api_endpoints: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """
+    Phase 2.5 — Structured Manual / Assisted Business-Logic Assessment Guide.
+    When multi-account credentials or destructive workflow prerequisites are not
+    supplied for automated execution, generates a comprehensive 15-domain manual
+    verification guide tailored to discovered forms and API routes.
+    """
+    sample_forms = [str(f.get("action") or f.get("action_url") or target_url) for f in discovered_forms[:10]]
+    sample_apis = [str(ep) for ep in list(api_endpoints)[:15]]
+
+    workflow_domains = [
+        {
+            "domain_id": "authentication_requirements",
+            "title": "Authentication Requirements on Multi-Step Workflows",
+            "verification_steps": [
+                "Replay each post-login form action and API route without session cookies or Authorization headers.",
+                "Confirm the server returns HTTP 401/403 or redirects to login without executing the business action.",
+            ],
+            "target_endpoints": sample_forms or sample_apis or [target_url],
+        },
+        {
+            "domain_id": "authorization_requirements",
+            "title": "Vertical & Role-Based Authorization Requirements",
+            "verification_steps": [
+                "Authenticate as a low-privilege role (e.g., standard user/customer) and attempt administrative or back-office operations.",
+                "Confirm role checks are enforced server-side on every controller action.",
+            ],
+            "target_endpoints": sample_apis or [target_url],
+        },
+        {
+            "domain_id": "role_and_ownership_enforcement",
+            "title": "Resource Ownership & Tenant Boundary Enforcement",
+            "verification_steps": [
+                "Create or locate a resource owned by Account A and attempt read/write/delete operations using Account B's session.",
+                "Verify the backend binds resource lookup queries to the authenticated principal's account/tenant ID.",
+            ],
+            "target_endpoints": sample_apis or [target_url],
+        },
+        {
+            "domain_id": "transaction_state_transitions",
+            "title": "Transaction State Transition Integrity",
+            "verification_steps": [
+                "Attempt invalid state transitions (e.g., pending -> completed without payment, or cancelled -> refunded).",
+                "Confirm the server enforces a strict finite-state machine for order/workflow states.",
+            ],
+            "target_endpoints": sample_forms or sample_apis or [target_url],
+        },
+        {
+            "domain_id": "duplicate_transaction_protection",
+            "title": "Duplicate Submission & Concurrency Protection",
+            "verification_steps": [
+                "Submit identical non-destructive workflow requests rapidly or replay a completed submission.",
+                "Confirm duplicate submissions are rejected and do not double-credit or duplicate records.",
+            ],
+            "target_endpoints": sample_forms or sample_apis or [target_url],
+        },
+        {
+            "domain_id": "idempotency_behavior",
+            "title": "API Idempotency Key & Safe Retry Behavior",
+            "verification_steps": [
+                "Verify state-changing POST/PUT/PATCH endpoints honor Idempotency-Key headers or transaction nonces.",
+                "Confirm retrying a request with the same idempotency token returns the original result without side effects.",
+            ],
+            "target_endpoints": sample_apis or [target_url],
+        },
+        {
+            "domain_id": "parameter_tampering",
+            "title": "Server-Side Validation Against Parameter Tampering",
+            "verification_steps": [
+                "Modify hidden form inputs, numeric quantities, prices, discount codes, and status flags (e.g., negative or zero values).",
+                "Verify all financial and privilege values are recomputed server-side.",
+            ],
+            "target_endpoints": sample_forms or sample_apis or [target_url],
+        },
+        {
+            "domain_id": "idor_indicators",
+            "title": "Insecure Direct Object Reference (IDOR / BOLA) Verification",
+            "verification_steps": [
+                "Substitute sequential or UUID object identifiers in path segments, query parameters, and JSON bodies across two test accounts.",
+                "Verify unauthorized cross-account object references return HTTP 403/404.",
+            ],
+            "target_endpoints": sample_apis or [target_url],
+        },
+        {
+            "domain_id": "cross_account_data_isolation",
+            "title": "Cross-Account & Cross-Tenant Data Isolation",
+            "verification_steps": [
+                "Inspect bulk export, search, GraphQL list queries, and report endpoints for cross-tenant data leakage.",
+                "Confirm tenant/organization scoping filters cannot be overridden via client query parameters.",
+            ],
+            "target_endpoints": sample_apis or [target_url],
+        },
+        {
+            "domain_id": "function_level_access_control",
+            "title": "Broken Function Level Authorization (BFLA) Checks",
+            "verification_steps": [
+                "Test administrative HTTP methods (POST, PUT, DELETE, PATCH) on endpoints where standard users only have GET access.",
+                "Verify undocumented or internal management routes enforce role authorization.",
+            ],
+            "target_endpoints": sample_apis or [target_url],
+        },
+        {
+            "domain_id": "csrf_protection",
+            "title": "Cross-Site Request Forgery (CSRF) & Origin Validation",
+            "verification_steps": [
+                "Submit state-changing requests with an omitted or invalid anti-CSRF token and a cross-site Origin/Referer header.",
+                "Confirm the server rejects forged cross-origin state changes and sets SameSite=Lax/Strict on session cookies.",
+            ],
+            "target_endpoints": sample_forms or [target_url],
+        },
+        {
+            "domain_id": "workflow_sequencing",
+            "title": "Multi-Step Workflow Step-Skipping Prevention",
+            "verification_steps": [
+                "Call final confirmation or commit endpoints directly without completing prerequisite verification or review steps.",
+                "Confirm the server tracks step completion in server-side session state.",
+            ],
+            "target_endpoints": sample_forms or sample_apis or [target_url],
+        },
+        {
+            "domain_id": "rate_limit_enforcement",
+            "title": "Workflow & Action Rate-Limit Enforcement",
+            "verification_steps": [
+                "Send a bounded burst (<=5 requests) to high-value workflow endpoints (login, OTP, password reset, coupon check).",
+                "Verify rate-limiting headers (RateLimit-*, Retry-After) or HTTP 429 enforcement thresholds are configured.",
+            ],
+            "target_endpoints": sample_forms or sample_apis or [target_url],
+        },
+        {
+            "domain_id": "sensitive_action_confirmation",
+            "title": "Re-Authentication & Step-Up Confirmation for Sensitive Actions",
+            "verification_steps": [
+                "Attempt password change, email change, MFA modification, or API key creation inside an existing session.",
+                "Confirm the workflow requires current password re-entry or step-up MFA verification.",
+            ],
+            "target_endpoints": sample_forms or sample_apis or [target_url],
+        },
+        {
+            "domain_id": "privilege_boundaries",
+            "title": "Mass Assignment & Privilege Boundary Enforcement",
+            "verification_steps": [
+                "Inject privilege attributes (role, is_admin, permissions, organization_id, plan_tier) into profile or registration payloads.",
+                "Confirm server-side DTO allowlists ignore or reject unpermitted privilege fields.",
+            ],
+            "target_endpoints": sample_forms or sample_apis or [target_url],
+        },
+    ]
+
+    return {
+        "target_url": target_url,
+        "guide_type": "structured_manual_business_logic_assessment_guide",
+        "domains_count": len(workflow_domains),
+        "domains": workflow_domains,
+    }

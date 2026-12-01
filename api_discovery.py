@@ -79,6 +79,8 @@ class APISpecSummary:
     undefined_security_schemes: Tuple[str, ...] = ()
     deprecated_oauth_flows: Tuple[str, ...] = ()
     api_versions_detected: Tuple[str, ...] = ()
+    missing_input_constraints: Tuple[str, ...] = ()
+    excessive_data_exposure_indicators: Tuple[str, ...] = ()
 
 
 @dataclass
@@ -509,6 +511,97 @@ def _extract_spec_summary(spec_url: str, spec_format: str, doc: Dict[str, Any]) 
 
     undefined_schemes = sorted(name for name in referenced_schemes if name not in schemes_map)
 
+    missing_constraints: List[str] = []
+    excessive_exposure: List[str] = []
+    sensitive_prop_names = {
+        "password",
+        "password_hash",
+        "passhash",
+        "secret",
+        "client_secret",
+        "api_key",
+        "private_key",
+        "ssn",
+        "tax_id",
+        "credit_card",
+        "card_number",
+        "cvv",
+        "pin",
+        "totp_seed",
+        "mfa_secret",
+        "recovery_codes",
+        "refresh_token",
+        "session_token",
+        "internal_notes",
+        "salary",
+    }
+
+    def _inspect_schema_props(schema_obj: Any, context_label: str, *, is_response: bool) -> None:
+        if not isinstance(schema_obj, dict):
+            return
+        props = schema_obj.get("properties")
+        if isinstance(props, dict):
+            for prop_name, prop_def in props.items():
+                if not isinstance(prop_name, str) or not isinstance(prop_def, dict):
+                    continue
+                lower_prop = prop_name.lower()
+                if is_response and any(tok in lower_prop for tok in sensitive_prop_names):
+                    excessive_exposure.append(f"{context_label} -> {prop_name}")
+                if not is_response:
+                    p_type = str(prop_def.get("type") or "").lower()
+                    if p_type == "string" and not any(
+                        k in prop_def for k in ("maxLength", "pattern", "enum", "format")
+                    ):
+                        missing_constraints.append(f"{context_label}:{prop_name} (unbounded string)")
+                    elif p_type in ("integer", "number") and not any(
+                        k in prop_def for k in ("maximum", "minimum", "enum")
+                    ):
+                        missing_constraints.append(f"{context_label}:{prop_name} (unbounded {p_type})")
+
+    if isinstance(components, dict) and isinstance(components.get("schemas"), dict):
+        for s_name, s_def in components["schemas"].items():
+            if isinstance(s_name, str) and isinstance(s_def, dict):
+                is_resp_name = any(tok in s_name.lower() for tok in ("response", "output", "view", "user", "account", "profile"))
+                _inspect_schema_props(s_def, f"schema:{s_name}", is_response=is_resp_name)
+    if isinstance(doc.get("definitions"), dict):
+        for s_name, s_def in doc["definitions"].items():
+            if isinstance(s_name, str) and isinstance(s_def, dict):
+                is_resp_name = any(tok in s_name.lower() for tok in ("response", "output", "view", "user", "account", "profile"))
+                _inspect_schema_props(s_def, f"definition:{s_name}", is_response=is_resp_name)
+
+    for raw_path, path_item in paths.items():
+        if not isinstance(raw_path, str) or not isinstance(path_item, dict):
+            continue
+        for method_key, op in path_item.items():
+            if not isinstance(method_key, str) or method_key.lower() not in _HTTP_METHODS or not isinstance(op, dict):
+                continue
+            op_label = f"{method_key.upper()} {raw_path[:80]}"
+            for param in op.get("parameters") or []:
+                if isinstance(param, dict):
+                    p_name = str(param.get("name") or "param")
+                    p_schema = param.get("schema") if isinstance(param.get("schema"), dict) else param
+                    p_type = str(p_schema.get("type") or "").lower()
+                    if p_type == "string" and not any(
+                        k in p_schema for k in ("maxLength", "pattern", "enum", "format")
+                    ):
+                        missing_constraints.append(f"{op_label}:{p_name} (unbounded string)")
+            req_body = op.get("requestBody")
+            if isinstance(req_body, dict) and isinstance(req_body.get("content"), dict):
+                for _ct, media in req_body["content"].items():
+                    if isinstance(media, dict) and isinstance(media.get("schema"), dict):
+                        _inspect_schema_props(media["schema"], op_label, is_response=False)
+            responses = op.get("responses")
+            if isinstance(responses, dict):
+                for status_key, resp_def in responses.items():
+                    if not str(status_key).startswith("2") or not isinstance(resp_def, dict):
+                        continue
+                    if isinstance(resp_def.get("schema"), dict):
+                        _inspect_schema_props(resp_def["schema"], f"{op_label} ({status_key})", is_response=True)
+                    if isinstance(resp_def.get("content"), dict):
+                        for _ct, media in resp_def["content"].items():
+                            if isinstance(media, dict) and isinstance(media.get("schema"), dict):
+                                _inspect_schema_props(media["schema"], f"{op_label} ({status_key})", is_response=True)
+
     return APISpecSummary(
         spec_url=spec_url,
         spec_format=spec_format,
@@ -524,7 +617,67 @@ def _extract_spec_summary(spec_url: str, spec_format: str, doc: Dict[str, Any]) 
         undefined_security_schemes=tuple(undefined_schemes[:15]),
         deprecated_oauth_flows=tuple(dict.fromkeys(deprecated_oauth_flows[:15])),
         api_versions_detected=tuple(versions_found[:10]),
+        missing_input_constraints=tuple(dict.fromkeys(missing_constraints[:25])),
+        excessive_data_exposure_indicators=tuple(dict.fromkeys(excessive_exposure[:25])),
     )
+
+
+def compare_documented_vs_discovered_routes(
+    specs: Sequence[APISpecSummary],
+    discovered_routes: Sequence[str],
+) -> Dict[str, Any]:
+    """
+    Phase 2.3 — Compare documented OpenAPI/Swagger routes against routes discovered
+    via web crawling and JavaScript analysis to identify undocumented shadow API routes
+    and unreferenced documented routes.
+    """
+    documented_paths: Set[str] = set()
+    template_regexes: List[Tuple[str, Pattern[str]]] = []
+
+    for spec in specs:
+        for ep in spec.endpoints:
+            norm_p = "/" + (ep.path or "/").split("?", 1)[0].strip("/")
+            documented_paths.add(norm_p)
+            if "{" in norm_p and "}" in norm_p:
+                pattern_str = "^" + re.sub(r"\\\{[^/]+\\\}", r"[^/]+", re.escape(norm_p)) + "$"
+                try:
+                    template_regexes.append((norm_p, re.compile(pattern_str)))
+                except re.error:
+                    pass
+
+    discovered_norm: Set[str] = set()
+    for raw_r in discovered_routes:
+        if not isinstance(raw_r, str) or not raw_r.strip():
+            continue
+        parsed_path = urlsplit(raw_r.strip()).path or "/"
+        norm_r = "/" + parsed_path.strip("/")
+        if norm_r != "/":
+            discovered_norm.add(norm_r)
+
+    undocumented_shadow_routes: List[str] = []
+    matched_documented: Set[str] = set()
+
+    for disc in sorted(discovered_norm):
+        if disc in documented_paths:
+            matched_documented.add(disc)
+            continue
+        matched_tpl = False
+        for tpl_path, tpl_re in template_regexes:
+            if tpl_re.match(disc):
+                matched_documented.add(tpl_path)
+                matched_tpl = True
+                break
+        if not matched_tpl:
+            undocumented_shadow_routes.append(disc)
+
+    unreferenced_documented_routes = sorted(documented_paths - matched_documented)
+    return {
+        "documented_route_count": len(documented_paths),
+        "discovered_route_count": len(discovered_norm),
+        "matched_route_count": len(matched_documented),
+        "undocumented_shadow_routes": undocumented_shadow_routes[:30],
+        "unreferenced_documented_routes": unreferenced_documented_routes[:30],
+    }
 
 
 def run_api_discovery(
