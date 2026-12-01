@@ -38,7 +38,7 @@ class BoundedProcessTests(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired) as raised:
             run_bounded_process(
                 [sys.executable, "-c", script],
-                timeout=0.2,
+                timeout=0.8,
                 max_output_bytes=1024,
             )
 

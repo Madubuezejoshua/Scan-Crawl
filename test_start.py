@@ -16,7 +16,10 @@ class TerminalBuffer(io.StringIO):
 class StartupBannerTests(unittest.TestCase):
     def test_missing_optional_commands_uses_bold_gradient_ascii_fallback(self):
         output = TerminalBuffer()
-        with patch("start.shutil.which", return_value=None), patch(
+        with patch.dict(
+            "os.environ",
+            {"NO_COLOR": "", "TERM": "xterm-256color"},
+        ), patch("start.shutil.which", return_value=None), patch(
             "start.get_terminal_columns", return_value=80
         ), patch.object(
             start.sys,
@@ -49,7 +52,10 @@ class StartupBannerTests(unittest.TestCase):
                 stderr="",
             ),
         ]
-        with patch(
+        with patch.dict(
+            "os.environ",
+            {"NO_COLOR": "", "TERM": "xterm-256color"},
+        ), patch(
             "start.shutil.which",
             side_effect=lambda command: command if command in ("toilet", "lolcat") else None,
         ), patch("start.get_terminal_columns", return_value=80), patch(
@@ -83,7 +89,10 @@ class StartupBannerTests(unittest.TestCase):
                 stderr="",
             ),
         ]
-        with patch(
+        with patch.dict(
+            "os.environ",
+            {"NO_COLOR": "", "TERM": "xterm-256color"},
+        ), patch(
             "start.shutil.which",
             side_effect=lambda command: command if command in ("figlet", "lolcat") else None,
         ), patch("start.get_terminal_columns", return_value=80), patch(
@@ -103,7 +112,10 @@ class StartupBannerTests(unittest.TestCase):
                 stderr="",
             ),
         ]
-        with patch(
+        with patch.dict(
+            "os.environ",
+            {"NO_COLOR": "", "TERM": "xterm-256color"},
+        ), patch(
             "start.shutil.which",
             side_effect=lambda command: command if command == "toilet" else None,
         ), patch("start.get_terminal_columns", return_value=80), patch(
