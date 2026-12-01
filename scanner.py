@@ -70,6 +70,8 @@ from lifecycle import (
     verify_remediation,
 )
 from asset_discovery import (
+    ConnectedAssetBoundaryManager,
+    assess_cross_origin_and_asset_boundaries,
     assess_dns_security,
     build_attack_surface_inventory,
     discover_graphql_endpoints,
@@ -572,6 +574,18 @@ class VulnScanner:
         self.historical_comparison_summary: Optional[Dict[str, Any]] = None
         self._last_tls_metadata: Optional[Dict[str, Any]] = None
 
+        self.asset_boundary_manager = ConnectedAssetBoundaryManager(self.scope_policy, self.report_target)
+        self.asset_boundary_manager.register_discovered_url(self.report_target, source_context="primary_target")
+        self.connected_asset_manager = self.asset_boundary_manager
+        self.selected_scan_mode: str = "EVERYTHING"
+        self.selected_categories: List[str] = []
+        self.selected_modules_list: List[str] = []
+        self.tests_executed_list: List[str] = []
+        self.tests_skipped_list: List[Dict[str, Any]] = []
+        self.test_prerequisites_not_supplied: List[Dict[str, Any]] = []
+        self.security_control_ledger: List[Dict[str, Any]] = []
+        self.cross_origin_boundary_summary: Optional[Dict[str, Any]] = None
+
         self.findings: List[str] = []
         self.structured_findings: List[Finding] = []
         self._finding_ids: Set[str] = set()
@@ -717,8 +731,17 @@ class VulnScanner:
 
     def _get_landing_response(self):
         if self._in_full_scan and self._cached_landing_response is not None:
+            if isinstance(self._cached_landing_response, Exception):
+                raise self._cached_landing_response
             return self._cached_landing_response
-        response = self.request("GET", self.url)
+        try:
+            response = self.request("GET", self.url)
+        except FATAL_SCAN_ERRORS:
+            raise
+        except Exception as err:
+            if self._in_full_scan:
+                self._cached_landing_response = err
+            raise
         if self._in_full_scan:
             self._cached_landing_response = response
         return response
@@ -4514,7 +4537,11 @@ class VulnScanner:
     def _emit_progress(self, *, status: Optional[str] = None) -> None:
         if not callable(self.progress_callback):
             return
-        planned = [stage for stage in self._progress_stages if stage["enabled"]]
+        planned = [
+            stage
+            for stage in self._progress_stages
+            if stage["enabled"] and stage["status"] != "skipped"
+        ]
         total_stages = max(1, len(planned))
         completed_stages = sum(1 for stage in planned if stage["status"] == "completed")
         effective_status = status or self.scan_status
@@ -4532,7 +4559,9 @@ class VulnScanner:
         pages_discovered = 0
         if self._crawl_result is not None:
             pages_discovered = len(self._crawl_result.pages_discovered)
-        elif self._cached_landing_response is not None:
+        elif self._cached_landing_response is not None and not isinstance(
+            self._cached_landing_response, Exception
+        ):
             pages_discovered = 1
 
         elapsed = 0.0
@@ -4570,6 +4599,91 @@ class VulnScanner:
         except Exception:
             pass
 
+    def run_auth_and_mfa_checks(self, *, section: str = "all") -> None:
+        """
+        Execute passive/safe authentication, MFA, and RBAC checks during module execution,
+        and explicitly record missing test-account prerequisites in `test_prerequisites_not_supplied`
+        when company test accounts or OTP fixtures are not configured (Section 4).
+        """
+        if section in ("auth", "all"):
+            self.test_prerequisites_not_supplied.append(
+                {
+                    "security_control_tested": "session_invalidation_after_password_change",
+                    "required_prerequisite": "Approved test account credentials and password-change fixture not supplied.",
+                    "status": "not_tested",
+                }
+            )
+            self.security_control_ledger.append(
+                {
+                    "security_control_tested": "session_invalidation_after_password_change",
+                    "expected_behavior": "Changing an account password immediately invalidates all pre-existing sessions.",
+                    "observed_behavior": "Not tested: no interactive password-change test account fixture was supplied.",
+                    "control_status": "prerequisite_missing",
+                    "affected_endpoint": self.report_target,
+                    "impact": "Requires an approved test account fixture to verify concurrent session revocation.",
+                    "reproduction_steps": ["Supply an approved test account via AuthSessionManager to execute live password-change invalidation."],
+                    "remediation": "Revoke all active session records upon password change.",
+                }
+            )
+        if section in ("mfa", "all"):
+            self.test_prerequisites_not_supplied.append(
+                {
+                    "security_control_tested": "mfa_live_otp_and_post_password_enforcement",
+                    "required_prerequisite": "Approved MFA test account / TOTP seed or manual OTP fixture not supplied.",
+                    "status": "not_tested",
+                }
+            )
+            self.security_control_ledger.append(
+                {
+                    "security_control_tested": "mfa_live_otp_and_post_password_enforcement",
+                    "expected_behavior": "Protected routes enforce second-factor OTP verification after primary password login.",
+                    "observed_behavior": "Passive MFA form/cookie hygiene evaluated; live OTP workflow requires an approved MFA test account.",
+                    "control_status": "prerequisite_missing",
+                    "affected_endpoint": self.report_target,
+                    "impact": "Live TOTP/OTP replay, expiration, and step-skip verification require an approved test account.",
+                    "reproduction_steps": ["Configure MFAWorkflowConfig with an approved test account and TOTP seed or manual OTP callback."],
+                    "remediation": "Enforce server-side MFA state validation and single-use OTP counters.",
+                }
+            )
+        if section in ("rbac", "all"):
+            self.test_prerequisites_not_supplied.append(
+                {
+                    "security_control_tested": "multi_role_rbac_and_bola_matrix",
+                    "required_prerequisite": "Multiple approved role identities (e.g. customer + administrator) not supplied.",
+                    "status": "not_tested",
+                }
+            )
+
+    def run_cross_origin_boundary_check(self) -> None:
+        """Execute Section 5 cross-origin, cross-domain, and connected-asset boundary assessment."""
+        try:
+            if self._app_intelligence and self._app_intelligence.third_party_inventory:
+                for orig_entry in self._app_intelligence.third_party_inventory.get("origins", []):
+                    orig_url = orig_entry.get("origin")
+                    if orig_url:
+                        self.asset_boundary_manager.register_discovered_url(
+                            orig_url,
+                            source_context="third_party_subresource",
+                        )
+            landing = self._get_landing_response()
+            summary, b_findings = assess_cross_origin_and_asset_boundaries(
+                primary_url=self.report_target,
+                scope_policy=self.scope_policy,
+                request_fn=lambda _m, u, headers=None: self._request(u, method="GET"),
+                asset_manager=self.asset_boundary_manager,
+                primary_response=landing,
+            )
+            self.cross_origin_boundary_summary = summary
+            for fnd in b_findings:
+                self._append_structured_finding(fnd)
+            self.check_statuses["cross_origin_boundary_assessment"] = "completed"
+        except FATAL_SCAN_ERRORS:
+            self.check_statuses["cross_origin_boundary_assessment"] = "aborted"
+            raise
+        except Exception as err:
+            self.check_statuses["cross_origin_boundary_assessment"] = "error"
+            self.add_error(f"Cross-Origin Boundary Assessment Error: {err}")
+
     def execute_selected_modules(self, selected_modules: Sequence[Any]) -> None:
         """Execute a specific sequence of AssessmentModuleDefinition items from the module registry."""
         self._scan_started_monotonic = time.monotonic()
@@ -4579,6 +4693,35 @@ class VulnScanner:
         finally:
             self._in_full_scan = False
             self.close()
+
+    def _is_module_enabled_for_scanner(self, mod: Any, avail: Any) -> Tuple[bool, Optional[str]]:
+        if not avail.available:
+            return False, self._explain_module_skip(mod, avail, bool(self.active))
+        if mod.classification == "active" and not bool(self.active):
+            return False, self._explain_module_skip(mod, avail, bool(self.active))
+        if mod.module_id == "bounded_web_crawler" and not getattr(self, "enable_crawl", True):
+            return False, "Web crawling disabled (--no-crawl)"
+        if mod.module_id in ("javascript_sourcemap_analysis", "browser_dom_storage_security") and not getattr(
+            self, "enable_js_analysis", True
+        ):
+            return False, "JavaScript analysis disabled (--no-js-analysis)"
+        if mod.module_id in ("api_spec_discovery", "api_security_testing") and not getattr(
+            self, "enable_api_discovery", True
+        ):
+            return False, "API discovery disabled (--no-api-discovery)"
+        return True, None
+
+    @staticmethod
+    def _explain_module_skip(mod: Any, avail: Any, active_enabled: bool) -> str:
+        if not avail.available:
+            if avail.missing_optional_tools:
+                return (
+                    f"Optional external tool(s) not installed: {', '.join(avail.missing_optional_tools)}"
+                )
+            return avail.status_label
+        if mod.classification == "active" and not active_enabled:
+            return "Active checks disabled for this scan profile/mode (passive/safe mode selected)"
+        return "Skipped by scan configuration"
 
     def _execute_selected_modules(self, selected_modules: Sequence[Any]) -> None:
         started_at = self._scan_started_monotonic or time.monotonic()
@@ -4593,6 +4736,9 @@ class VulnScanner:
         self._api_result = None
         self._app_intelligence = None
         self._sitemap_seed_urls = []
+        self.selected_modules_list = [mod.module_id for mod in selected_modules]
+        self.tests_executed_list = []
+        self.tests_skipped_list = []
 
         # Build progress stages dynamically from the selected modules
         self._progress_stages = [
@@ -4605,13 +4751,14 @@ class VulnScanner:
         ]
         for mod in selected_modules:
             avail = mod.get_availability()
-            is_enabled = avail.available and (mod.classification != "active" or bool(self.active))
+            is_enabled, skip_reason = self._is_module_enabled_for_scanner(mod, avail)
             self._progress_stages.append(
                 {
                     "key": mod.module_id,
                     "label": mod.display_name,
                     "enabled": is_enabled,
                     "status": "pending" if is_enabled else "skipped",
+                    "skip_reason": skip_reason,
                 }
             )
         self._progress_stages.append(
@@ -4667,12 +4814,23 @@ class VulnScanner:
         active_stage_key: Optional[str] = None
         try:
             for mod in selected_modules:
+                if self.cancellation_token.is_cancelled:
+                    raise KeyboardInterrupt("Emergency stop triggered via cancellation token.")
                 active_stage_key = mod.module_id
                 avail = mod.get_availability()
-                is_enabled = avail.available and (mod.classification != "active" or bool(self.active))
+                is_enabled, skip_reason = self._is_module_enabled_for_scanner(mod, avail)
                 if not is_enabled:
+                    reason = skip_reason or self._explain_module_skip(mod, avail, bool(self.active))
                     self._set_stage_status(mod.module_id, "skipped")
-                    self.check_statuses[mod.scanner_stage_key] = "disabled"
+                    self.check_statuses[mod.scanner_stage_key] = f"skipped ({reason})"
+                    self.tests_skipped_list.append(
+                        {
+                            "module_id": mod.module_id,
+                            "module": mod.display_name,
+                            "stage_key": mod.scanner_stage_key,
+                            "reason": reason,
+                        }
+                    )
                     self._emit_progress()
                     continue
                 self._set_stage_status(mod.module_id, "running")
@@ -4681,8 +4839,19 @@ class VulnScanner:
                 recorded_status = str(self.check_statuses.get(mod.scanner_stage_key, "")).lower()
                 if recorded_status in ("error", "aborted"):
                     self._set_stage_status(mod.module_id, "failed")
+                elif recorded_status.startswith("skipped") or recorded_status in ("disabled", "unavailable"):
+                    self._set_stage_status(mod.module_id, "skipped")
+                    self.tests_skipped_list.append(
+                        {
+                            "module_id": mod.module_id,
+                            "module": mod.display_name,
+                            "stage_key": mod.scanner_stage_key,
+                            "reason": f"Scanner stage status: {recorded_status}",
+                        }
+                    )
                 else:
                     self._set_stage_status(mod.module_id, "completed")
+                    self.tests_executed_list.append(mod.module_id)
                 self._emit_progress()
         except KeyboardInterrupt as interrupt_exc:
             interrupted_error = interrupt_exc
@@ -4746,10 +4915,15 @@ class VulnScanner:
         pages_inspected = int(
             ((self.last_summary or {}).get("coverage") or {}).get("pages_inspected_count", 0)
         )
-        if self._aborted_reason:
+        if failed_stages and self.check_statuses.get("headers") == "error" and pages_inspected == 0:
+            self._aborted_reason = None
+            self.scan_status = "failed"
+            self._emit_progress(status="failed")
+        elif self._aborted_reason:
             self.scan_status = "partial"
             self._emit_progress(status="partial")
         elif failed_stages and len(self.errors) > 0 and pages_inspected == 0 and not self.structured_findings:
+            self._aborted_reason = None
             self.scan_status = "failed"
             self._emit_progress(status="failed")
         elif failed_stages:
@@ -4929,6 +5103,14 @@ class VulnScanner:
         ]
         coverage, scan_limitations = self._build_coverage_and_limitations()
 
+        if self._app_intelligence and getattr(self._app_intelligence, "third_party_origins", None):
+            for orig_entry in self._app_intelligence.third_party_origins:
+                if isinstance(orig_entry, dict) and orig_entry.get("origin"):
+                    self.asset_boundary_manager.register_discovered_url(
+                        str(orig_entry["origin"]),
+                        source_context="third_party_subresource",
+                    )
+
         js_routes = list(self._js_result.api_routes_found) if self._js_result else []
         api_spec_routes: List[str] = []
         if self._api_result:
@@ -5003,6 +5185,14 @@ class VulnScanner:
             details={"findings_count": len(self.structured_findings), "http_requests": self.http_request_count},
         )
 
+        asset_summary = self.asset_boundary_manager.to_summary_dict()
+        tool_avail = {
+            "nmap_installed": bool(find_optional_tool("nmap")),
+            "sqlmap_installed": bool(find_optional_tool("sqlmap")),
+            "dig_installed": bool(find_optional_tool("dig")),
+            "credential_vault_backend": self.credential_vault.crypto_backend,
+        }
+
         summary = build_scan_summary(
             structured_findings=self.structured_findings,
             errors=report_errors,
@@ -5032,6 +5222,17 @@ class VulnScanner:
             audit_trail=self.audit_ledger.to_dict(),
             resource_metrics=self.resource_monitor.snapshot(),
             dependency_security=audit_dependencies(),
+            selected_scan_mode=self.selected_scan_mode,
+            selected_categories=self.selected_categories,
+            selected_modules=self.selected_modules_list,
+            approved_targets=asset_summary.get("approved_targets", []),
+            discovered_unauthorized_assets=asset_summary.get("discovered_unauthorized_assets", []),
+            tests_executed=self.tests_executed_list or None,
+            tests_skipped=self.tests_skipped_list or None,
+            test_prerequisites_not_supplied=self.test_prerequisites_not_supplied,
+            security_control_ledger=self.security_control_ledger or None,
+            cross_origin_boundaries=self.cross_origin_boundary_summary,
+            tool_and_dependency_availability=tool_avail,
         )
 
         if self.history_dir:

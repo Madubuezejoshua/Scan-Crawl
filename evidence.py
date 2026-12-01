@@ -82,22 +82,35 @@ def _derive_keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
 class CredentialVault:
     """
     Encrypts stored authentication credentials, tokens, and TOTP seeds using
-    authenticated PBKDF2-HMAC-SHA256 + CTR-HMAC encryption (#91, #92, #96).
+    authenticated encryption (#91, #92, #96).
+    Prefers maintained `cryptography` AES-256-GCM (NIST SP 800-38D AEAD) when installed,
+    and falls back to PBKDF2-HMAC-SHA256 + CTR-HMAC-SHA256 Encrypt-then-MAC only on
+    minimal environments without compiled C cryptography packages.
     Also tracks sensitive values so they are automatically redacted from logs and reports.
     """
 
-    def __init__(self, master_key: Optional[bytes] = None) -> None:
+    def __init__(self, master_key: Optional[bytes] = None, *, force_stdlib_fallback: bool = False) -> None:
         self._master_key = bytearray(master_key or os.urandom(32))
         self._salt = os.urandom(16)
-        kdf_out = hashlib.pbkdf2_hmac("sha256", bytes(self._master_key), self._salt, 25_000, dklen=64)
+        kdf_out = hashlib.pbkdf2_hmac("sha256", bytes(self._master_key), self._salt, 50_000, dklen=64)
         self._enc_key = bytearray(kdf_out[:32])
         self._mac_key = bytearray(kdf_out[32:])
+        self._aesgcm: Any = None
+        self.crypto_backend: str = "stdlib-pbkdf2-ctr-hmac-sha256"
+        if not force_stdlib_fallback:
+            try:
+                from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # type: ignore
+
+                self._aesgcm = AESGCM(bytes(self._enc_key))
+                self.crypto_backend = "cryptography-aes-256-gcm"
+            except Exception:
+                self._aesgcm = None
         self._entries: Dict[str, str] = {}
         self._redaction_fingerprints: Set[str] = set()
         self._closed = False
 
     def store_secret(self, secret_id: str, plaintext: str) -> str:
-        """Encrypt a secret and return its opaque ciphertext token."""
+        """Encrypt a secret with authenticated encryption (AES-256-GCM preferred) and return its opaque token."""
         if self._closed:
             raise RuntimeError("CredentialVault has been closed and wiped.")
         if not isinstance(secret_id, str) or not secret_id.strip():
@@ -109,16 +122,22 @@ class CredentialVault:
             self._redaction_fingerprints.add(plaintext)
 
         raw_bytes = plaintext.encode("utf-8")
-        nonce = os.urandom(16)
-        stream = _derive_keystream(bytes(self._enc_key), nonce, len(raw_bytes))
-        ciphertext = bytes(a ^ b for a, b in zip(raw_bytes, stream))
-        tag = hmac.new(bytes(self._mac_key), nonce + ciphertext, hashlib.sha256).digest()
-        blob = base64.urlsafe_b64encode(nonce + tag + ciphertext).decode("ascii")
+        if self._aesgcm is not None:
+            nonce = os.urandom(12)
+            aad = b"scancrawl:credential_vault:v2"
+            ct_and_tag = self._aesgcm.encrypt(nonce, raw_bytes, aad)
+            blob = "gcm$" + base64.urlsafe_b64encode(nonce + ct_and_tag).decode("ascii")
+        else:
+            nonce = os.urandom(16)
+            stream = _derive_keystream(bytes(self._enc_key), nonce, len(raw_bytes))
+            ciphertext = bytes(a ^ b for a, b in zip(raw_bytes, stream))
+            tag = hmac.new(bytes(self._mac_key), nonce + ciphertext, hashlib.sha256).digest()
+            blob = base64.urlsafe_b64encode(nonce + tag + ciphertext).decode("ascii")
         self._entries[secret_id] = blob
         return blob
 
     def retrieve_secret(self, secret_id: str) -> str:
-        """Decrypt and return a stored secret after verifying its HMAC authentication tag."""
+        """Decrypt and return a stored secret after verifying its AEAD / HMAC authentication tag."""
         if self._closed:
             raise RuntimeError("CredentialVault has been closed and wiped.")
         blob = self._entries.get(secret_id)
@@ -129,6 +148,26 @@ class CredentialVault:
     def decrypt_blob(self, blob: str) -> str:
         if self._closed:
             raise RuntimeError("CredentialVault has been closed and wiped.")
+        if not isinstance(blob, str) or not blob:
+            raise ValueError("Encrypted credential blob must be a non-empty string.")
+        if blob.startswith("gcm$"):
+            if self._aesgcm is None:
+                raise ValueError("AES-GCM credential blob requires cryptography package.")
+            try:
+                raw = base64.urlsafe_b64decode(blob[4:].encode("ascii"))
+            except Exception as err:
+                raise ValueError("Malformed base64 in AES-GCM credential blob.") from err
+            if len(raw) < 28:
+                raise ValueError("Encrypted AES-GCM credential blob is truncated or malformed.")
+            nonce = raw[:12]
+            ct_and_tag = raw[12:]
+            aad = b"scancrawl:credential_vault:v2"
+            try:
+                plaintext_bytes = self._aesgcm.decrypt(nonce, ct_and_tag, aad)
+            except Exception as err:
+                raise ValueError("Credential AES-GCM authentication tag verification failed (tampered ciphertext).") from err
+            return plaintext_bytes.decode("utf-8")
+
         raw = base64.urlsafe_b64decode(blob.encode("ascii"))
         if len(raw) < 48:
             raise ValueError("Encrypted credential blob is truncated or malformed.")
@@ -160,6 +199,7 @@ class CredentialVault:
         """Zero key material and wipe stored secrets (#96)."""
         self._entries.clear()
         self._redaction_fingerprints.clear()
+        self._aesgcm = None
         for buf in (self._master_key, self._enc_key, self._mac_key):
             for i in range(len(buf)):
                 buf[i] = 0

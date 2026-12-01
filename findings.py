@@ -81,15 +81,72 @@ class ValidationStatus(str, Enum):
     NEEDS_REVIEW = "needs_review"
     TOOL_REPORTED = "tool_reported"
     CONFIRMED = "confirmed"
+    REPRODUCIBLE_WEAKNESS = "reproducible_weakness"
     STRONGLY_SUSPECTED = "strongly_suspected"
     POTENTIAL = "potential"
     INFORMATIONAL = "informational"
     REQUIRES_MANUAL_VALIDATION = "requires_manual_validation"
+    INCONCLUSIVE = "inconclusive"
+    NOT_TESTED = "not_tested"
+
+
+PROOF_OF_WEAKNESS_LABELS: Dict[str, str] = {
+    "confirmed_vulnerability": "Confirmed vulnerability",
+    "reproducible_weakness": "Reproducible weakness",
+    "potential_vulnerability": "Potential vulnerability",
+    "informational_observation": "Informational observation",
+    "inconclusive_test": "Inconclusive test",
+    "not_tested": "Not tested",
+}
+
+
+def classify_proof_of_weakness(finding: "Finding") -> str:
+    """
+    Map a finding to one of the six Section 6 proof-of-weakness classifications:
+    - 'Confirmed vulnerability'
+    - 'Reproducible weakness'
+    - 'Potential vulnerability'
+    - 'Informational observation'
+    - 'Inconclusive test'
+    - 'Not tested'
+    Never labels a vulnerability as confirmed without concrete, high-confidence evidence.
+    """
+    if finding.validation_status == ValidationStatus.NOT_TESTED:
+        return "Not tested"
+    if finding.validation_status == ValidationStatus.INCONCLUSIVE:
+        return "Inconclusive test"
+    if finding.severity == Severity.INFORMATIONAL or finding.validation_status == ValidationStatus.INFORMATIONAL:
+        return "Informational observation"
+    if finding.validation_status == ValidationStatus.CONFIRMED:
+        if finding.confidence == Confidence.HIGH and bool(finding.evidence):
+            return "Confirmed vulnerability"
+        return "Reproducible weakness"
+    if finding.validation_status in (
+        ValidationStatus.REPRODUCIBLE_WEAKNESS,
+        ValidationStatus.STRONGLY_SUSPECTED,
+    ):
+        return "Reproducible weakness"
+    if finding.validation_status == ValidationStatus.OBSERVED:
+        if finding.confidence == Confidence.HIGH and bool(finding.evidence):
+            return "Confirmed vulnerability"
+        return "Reproducible weakness"
+    if finding.validation_status == ValidationStatus.TOOL_REPORTED:
+        return "Reproducible weakness" if finding.confidence == Confidence.HIGH else "Potential vulnerability"
+    if finding.validation_status in (
+        ValidationStatus.POTENTIAL,
+        ValidationStatus.UNVALIDATED,
+        ValidationStatus.NEEDS_REVIEW,
+        ValidationStatus.REQUIRES_MANUAL_VALIDATION,
+    ):
+        if finding.confidence == Confidence.LOW and finding.validation_status == ValidationStatus.REQUIRES_MANUAL_VALIDATION:
+            return "Inconclusive test"
+        return "Potential vulnerability"
+    return "Potential vulnerability"
 
 
 def classify_verification_tier(finding: "Finding") -> str:
     """
-    Map a finding to one of the five Prompt 2 accuracy & evidence tiers (#110):
+    Map a finding to one of the Prompt 2 accuracy & evidence tiers (#110):
     - 'confirmed'
     - 'strongly_suspected'
     - 'potential'
@@ -100,11 +157,18 @@ def classify_verification_tier(finding: "Finding") -> str:
         return "informational"
     if finding.validation_status == ValidationStatus.CONFIRMED:
         return "confirmed"
-    if finding.validation_status == ValidationStatus.STRONGLY_SUSPECTED:
+    if finding.validation_status in (
+        ValidationStatus.STRONGLY_SUSPECTED,
+        ValidationStatus.REPRODUCIBLE_WEAKNESS,
+    ):
         return "strongly_suspected"
     if finding.validation_status == ValidationStatus.POTENTIAL:
         return "potential"
-    if finding.validation_status == ValidationStatus.REQUIRES_MANUAL_VALIDATION:
+    if finding.validation_status in (
+        ValidationStatus.REQUIRES_MANUAL_VALIDATION,
+        ValidationStatus.INCONCLUSIVE,
+        ValidationStatus.NOT_TESTED,
+    ):
         return "requires_manual_validation"
     if finding.validation_status == ValidationStatus.OBSERVED:
         if finding.confidence == Confidence.HIGH:

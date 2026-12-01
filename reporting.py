@@ -11,6 +11,7 @@ from findings import (
     FindingCategory,
     Severity,
     ValidationStatus,
+    classify_proof_of_weakness,
     classify_verification_tier,
 )
 from owasp import classify_company_policy_tags, classify_finding_owasp
@@ -109,6 +110,17 @@ def build_scan_summary(
     audit_trail: Optional[Dict[str, Any]] = None,
     resource_metrics: Optional[Dict[str, Any]] = None,
     dependency_security: Optional[Dict[str, Any]] = None,
+    selected_scan_mode: Optional[str] = None,
+    selected_categories: Optional[Sequence[str]] = None,
+    selected_modules: Optional[Sequence[str]] = None,
+    approved_targets: Optional[Sequence[Any]] = None,
+    discovered_unauthorized_assets: Optional[Sequence[Any]] = None,
+    tests_executed: Optional[Sequence[Any]] = None,
+    tests_skipped: Optional[Sequence[Dict[str, Any]]] = None,
+    test_prerequisites_not_supplied: Optional[Sequence[Dict[str, Any]]] = None,
+    security_control_ledger: Optional[Sequence[Dict[str, Any]]] = None,
+    cross_origin_boundaries: Optional[Dict[str, Any]] = None,
+    tool_and_dependency_availability: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build an aggregate summary dictionary suitable for JSON, Markdown, HTML, and TXT reports."""
     severity_counts = {severity.value: 0 for severity in reversed(list(Severity))}
@@ -122,6 +134,14 @@ def build_scan_summary(
         "informational": 0,
         "requires_manual_validation": 0,
     }
+    proof_of_weakness_counts = {
+        "Confirmed vulnerability": 0,
+        "Reproducible weakness": 0,
+        "Potential vulnerability": 0,
+        "Informational observation": 0,
+        "Inconclusive test": 0,
+        "Not tested": 0,
+    }
     risk_priorities: List[Dict[str, Any]] = []
     cwe_set = set()
     highest = None
@@ -133,6 +153,8 @@ def build_scan_summary(
         category_counts[finding.category.value] += 1
         tier = classify_verification_tier(finding)
         verification_tier_counts[tier] = verification_tier_counts.get(tier, 0) + 1
+        proof_label = classify_proof_of_weakness(finding)
+        proof_of_weakness_counts[proof_label] = proof_of_weakness_counts.get(proof_label, 0) + 1
         prio = compute_risk_priority(finding)
         risk_priorities.append(
             {
@@ -141,6 +163,7 @@ def build_scan_summary(
                 "category": finding.category.value,
                 "severity": finding.severity.value,
                 "verification_tier": tier,
+                "proof_of_weakness": proof_label,
                 **prio,
             }
         )
@@ -149,11 +172,30 @@ def build_scan_summary(
         if highest is None or finding.severity.rank() > highest.rank():
             highest = finding.severity
 
+    if test_prerequisites_not_supplied:
+        proof_of_weakness_counts["Not tested"] += len(test_prerequisites_not_supplied)
+
     risk_priorities.sort(key=lambda item: (-float(item.get("score", 0.0)), item.get("finding_id", "")))
 
     merged_coverage = default_coverage_summary()
     if coverage:
         merged_coverage.update(coverage)
+
+    checks_map = dict(check_statuses or {})
+    computed_tests_executed = (
+        list(tests_executed)
+        if tests_executed is not None
+        else [name for name, st in checks_map.items() if str(st).lower() in ("completed", "ran", "evaluated")]
+    )
+    computed_tests_skipped = (
+        list(tests_skipped)
+        if tests_skipped is not None
+        else [
+            {"module": name, "reason": f"Check status: {st}"}
+            for name, st in checks_map.items()
+            if str(st).lower() not in ("completed", "ran", "evaluated")
+        ]
+    )
 
     result: Dict[str, Any] = {
         "total_findings": len(structured_findings),
@@ -162,6 +204,7 @@ def build_scan_summary(
         "confidence_counts": confidence_counts,
         "validation_counts": validation_counts,
         "verification_tier_counts": verification_tier_counts,
+        "proof_of_weakness_counts": proof_of_weakness_counts,
         "category_counts": category_counts,
         "risk_priorities": risk_priorities[:50],
         "unique_cwes": sorted(cwe_set),
@@ -176,10 +219,24 @@ def build_scan_summary(
         "authorization_ref": authorization_ref,
         "assessor": assessor,
         "profile": profile or "standard",
-        "checks": dict(check_statuses or {}),
+        "selected_scan_mode": selected_scan_mode or "standard",
+        "selected_categories": list(selected_categories or []),
+        "selected_modules": list(selected_modules or []),
+        "approved_targets": list(approved_targets or []),
+        "discovered_unauthorized_assets": list(discovered_unauthorized_assets or []),
+        "tests_executed": computed_tests_executed,
+        "tests_skipped": computed_tests_skipped,
+        "test_prerequisites_not_supplied": list(test_prerequisites_not_supplied or []),
+        "checks": checks_map,
         "coverage": merged_coverage,
         "scan_limitations": list(scan_limitations or []),
     }
+    if security_control_ledger is not None:
+        result["security_control_ledger"] = list(security_control_ledger)
+    if cross_origin_boundaries is not None:
+        result["cross_origin_boundaries"] = cross_origin_boundaries
+    if tool_and_dependency_availability is not None:
+        result["tool_and_dependency_availability"] = tool_and_dependency_availability
     if correlation is not None:
         result["correlation"] = correlation
     if owasp_coverage is not None:
@@ -464,6 +521,7 @@ def build_json_report(
         entry["owasp_tags"] = list(classify_finding_owasp(finding))
         entry["company_policy_tags"] = list(classify_company_policy_tags(finding))
         entry["verification_tier"] = classify_verification_tier(finding)
+        entry["proof_of_weakness"] = classify_proof_of_weakness(finding)
         entry["risk_priority"] = compute_risk_priority(finding)
         state = finding_states.get(finding.finding_id)
         if state:

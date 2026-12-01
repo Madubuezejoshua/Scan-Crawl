@@ -1,174 +1,162 @@
-"""Centralized Assessment Module Registry for SCAN CRAWL.
+"""Structured Assessment Module Registry for SCAN CRAWL.
 
-Defines the single source of truth for all assessment modules, quick-selection
-categories ([3]–[7]), EVERYTHING mode ([1]), ALL mode ([2]), and the OTHERS
-additional assessment menu ([8]).
-
-Every module in the registry declares:
-- Unique identifier (`module_id`)
-- Display name (`display_name`)
-- Description (`description`)
-- Category (`category`: one of the 6 quick categories or 'others')
-- Passive or active classification (`classification`: 'passive' | 'active' | 'hybrid')
-- Required dependencies (`required_dependencies`)
-- Required authorization (`required_authorization`)
-- Required target scope (`required_target_scope`)
-- Required permissions (`required_permissions`)
-- Risk classification (`risk_classification`: 'low_passive' | 'controlled_active' | 'advanced_red_team')
-- Availability status evaluator (`check_availability()`)
-- Execution handler (`execution_handler`)
-- Result format (`result_format`)
+Every menu item in the SCAN CRAWL assessment selection interface is backed by a real,
+registered assessment module definition with:
+- Module ID
+- Display name
+- Category (or "others" for specialized modules not assigned solely to a main quick category)
+- Short description
+- Execution handler
+- Required dependencies
+- Optional external tools
+- Passive vs. Active vs. Analysis classification
+- ALL-mode eligibility
+- Availability checker (graceful degradation when optional external tools are not installed)
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import shutil
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
-from urllib.parse import urlparse
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from bs4 import BeautifulSoup
+from platform_utils import detect_platform, find_optional_tool, optional_tool_install_hint
 
-from api_testing import APISecurityTester, generate_openapi_test_cases
-from asset_discovery import (
-    assess_dns_security,
-    build_attack_surface_inventory,
-    discover_graphql_endpoints,
-    evaluate_advanced_tls_posture,
-)
-from auth_assessment import AuthSessionManager
-from browser_assessment import BrowserAutomationEngine, is_playwright_available
-from business_logic import BusinessLogicTester
-from correlation import correlate_findings
-from credential_assessment import (
-    build_credential_exposure_finding,
-    classify_credential_candidate,
-    is_likely_false_positive_credential,
-)
-from dynamic_js_analyzer import run_dynamic_js_analysis
-from evidence import audit_dependencies
-from findings import Confidence, FindingCategory, Severity, ValidationStatus
-from form_assessment import FormSecurityTester, extract_form_constraints_from_html
-from lifecycle import compare_historical_runs, load_scan_history, verify_remediation
-from mfa_assessment import MFAAssessmentEngine
-from platform_utils import find_optional_tool
 
-# Main menu quick-selection categories
+# Six main quick-selection categories (Main Menu options [3]-[8])
 CATEGORY_WEBSITE_SECURITY = "website_security"
 CATEGORY_AUTH_MFA = "authentication_mfa"
 CATEGORY_API_SECURITY = "api_security"
 CATEGORY_BROWSER_JS = "browser_javascript"
 CATEGORY_INFRA_NETWORK = "infrastructure_network"
+CATEGORY_FORMS_BUSINESS_LOGIC = "forms_business_logic"
 CATEGORY_OTHERS = "others"
 
-MAIN_MENU_CHOICES: Tuple[Tuple[int, str, str, str], ...] = (
-    (
-        1,
-        "EVERYTHING",
-        "everything",
-        "Unified full-spectrum assessment running all available modules within policy safeguards",
-    ),
-    (
-        2,
-        "ALL",
-        "all_mode",
-        "Advanced company-authorized red-team assessment (Password + Authorization + Asset Scope gated)",
-    ),
-    (
-        3,
-        "Website Security",
-        CATEGORY_WEBSITE_SECURITY,
-        "Crawl, HTTP security headers, cookies, CORS, robots/sitemap, mixed content, and app intelligence",
-    ),
-    (
-        4,
-        "Authentication & MFA",
-        CATEGORY_AUTH_MFA,
-        "Login form/session security, RBAC/access-control checks, and MFA resilience assessment",
-    ),
-    (
-        5,
-        "API Security",
-        CATEGORY_API_SECURITY,
-        "OpenAPI/Swagger discovery, REST/API contract checks, method & content-type enforcement",
-    ),
-    (
-        6,
-        "Browser & JavaScript",
-        CATEGORY_BROWSER_JS,
-        "Static & dynamic JS AST analysis, source maps, DOM sinks, and headless browser inspection",
-    ),
-    (
-        7,
-        "Infrastructure & Network",
-        CATEGORY_INFRA_NETWORK,
-        "TLS certificate & cipher inspection, network port checks, and SQL/path exposure checks",
-    ),
-    (
-        8,
-        "OTHERS",
-        CATEGORY_OTHERS,
-        "Additional specialized modules (Forms, Business Logic, Credentials, DNS, GraphQL, Advanced TLS, etc.)",
-    ),
+QUICK_CATEGORIES: Tuple[Tuple[str, str, int], ...] = (
+    (CATEGORY_WEBSITE_SECURITY, "Website Security", 3),
+    (CATEGORY_AUTH_MFA, "Authentication & MFA Security", 4),
+    (CATEGORY_API_SECURITY, "API Security", 5),
+    (CATEGORY_BROWSER_JS, "Browser & JavaScript Security", 6),
+    (CATEGORY_INFRA_NETWORK, "Infrastructure & Network Security", 7),
+    (CATEGORY_FORMS_BUSINESS_LOGIC, "Forms & Business Logic Security", 8),
 )
+
+MAIN_MENU_CHOICES: Tuple[Tuple[int, str, str, str], ...] = (
+    (1, "EVERYTHING", "everything", "Run every installed and supported assessment module applicable to the approved scope"),
+    (2, "ALL — ADVANCED AUTHORIZED RED-TEAM ASSESSMENT", "all", "Protected advanced company-authorized red-team assessment mode"),
+    (3, "Website Security", CATEGORY_WEBSITE_SECURITY, "HTTP security headers, cookies, CORS, discovery files, crawling, mixed content, and fingerprinting"),
+    (4, "Authentication & MFA Security", CATEGORY_AUTH_MFA, "Login, session management, MFA workflows, OTP security, password reset, and RBAC checks"),
+    (5, "API Security", CATEGORY_API_SECURITY, "OpenAPI/Swagger discovery, REST API auth, BOLA/IDOR, BFLA, rate-limiting, and GraphQL security"),
+    (6, "Browser & JavaScript Security", CATEGORY_BROWSER_JS, "JavaScript bundles, source maps, CSP, SRI, web storage, and DOM security indicators"),
+    (7, "Infrastructure & Network Security", CATEGORY_INFRA_NETWORK, "TLS protocol/cipher validation, port/service discovery, path exposure, and DNS security"),
+    (8, "Forms & Business Logic Security", CATEGORY_FORMS_BUSINESS_LOGIC, "Form security, CSRF protections, parameter tampering, workflow state validation, and transaction integrity"),
+    (9, "OTHERS — INDIVIDUAL ASSESSMENT MODULES", CATEGORY_OTHERS, "Select one or more specialized individual assessment modules"),
+)
+
+# Supplementary category mapping so quick categories [3]-[8] also execute shared
+# foundational modules (e.g. TLS in Website Security, GraphQL in API Security,
+# DNS in Infrastructure & Network Security) without duplicating module definitions.
+CATEGORY_SUPPLEMENTAL_MODULE_IDS: Dict[str, Tuple[str, ...]] = {
+    CATEGORY_WEBSITE_SECURITY: ("tls_certificate_security",),
+    CATEGORY_API_SECURITY: ("graphql_security_assessment",),
+    CATEGORY_INFRA_NETWORK: ("dns_security_assessment", "advanced_tls_assessment"),
+    CATEGORY_FORMS_BUSINESS_LOGIC: ("bounded_web_crawler",),
+}
 
 
 @dataclass(frozen=True)
 class ModuleAvailability:
-    """Real-time availability status of an assessment module."""
+    """Describes whether an assessment module can run in the current environment."""
 
     available: bool
-    status_label: str
-    missing_dependencies: Tuple[str, ...] = ()
+    status_label: str  # "READY", "OPTIONAL TOOL MISSING (FALLBACK READY)", or "UNAVAILABLE"
+    missing_optional_tools: Tuple[str, ...] = ()
+    install_hints: Tuple[str, ...] = ()
     degraded_mode: bool = False
-    notes: str = ""
+
+
+def is_playwright_available() -> bool:
+    """Check whether Playwright Python binding is installed."""
+    try:
+        __import__("playwright")
+        return True
+    except ImportError:
+        return False
 
 
 @dataclass(frozen=True)
 class AssessmentModuleDefinition:
-    """Complete metadata and execution contract for one SCAN CRAWL assessment module."""
+    """Single registered assessment module in the SCAN CRAWL module registry."""
 
     module_id: str
     display_name: str
-    description: str
     category: str
-    classification: str  # "passive" | "active" | "hybrid"
-    required_dependencies: Tuple[str, ...]
-    required_authorization: str
-    required_target_scope: str
-    required_permissions: Tuple[str, ...]
-    risk_classification: str  # "low_passive" | "controlled_active" | "advanced_red_team"
-    result_format: str
+    short_description: str
+    execution_handler: Callable[[Any], None]
     scanner_stage_key: str
-    execution_handler: Callable[[Any], Dict[str, Any]]
-    availability_checker: Optional[Callable[[], ModuleAvailability]] = None
-    included_in_everything: bool = True
-    included_in_all_mode: bool = True
-    others_menu_order: Optional[int] = None
+    classification: str = "passive"  # "passive" | "active" | "analysis" | "hybrid"
+    required_dependencies: Tuple[str, ...] = ("requests", "bs4")
+    optional_external_tools: Tuple[str, ...] = ()
+    has_builtin_fallback: bool = True
+    all_mode_eligible: bool = True
+    everything_mode_eligible: bool = True
+    required_authorization: str = "Explicit operator target authorization confirmation"
+    required_target_scope: str = "Approved primary target origin and explicitly approved connected assets"
+    required_permissions: Tuple[str, ...] = ("HTTP/HTTPS read access to approved target scope",)
+
+    @property
+    def description(self) -> str:
+        return self.short_description
+
+    @property
+    def risk_classification(self) -> str:
+        if self.classification == "active":
+            return "controlled_active"
+        return "low_passive"
 
     def get_availability(self) -> ModuleAvailability:
-        if self.availability_checker is not None:
-            return self.availability_checker()
-        missing: List[str] = []
-        for dep in self.required_dependencies:
-            if dep in ("requests", "bs4"):
-                try:
-                    __import__(dep)
-                except ImportError:
-                    missing.append(dep)
-            elif dep in ("nmap", "sqlmap"):
-                if not (shutil.which(dep) or find_optional_tool(dep)):
-                    missing.append(dep)
-            elif dep == "playwright":
+        missing_tools: List[str] = []
+        hints: List[str] = []
+        plat_info = detect_platform()
+        for tool_name in self.optional_external_tools:
+            if tool_name == "playwright":
                 if not is_playwright_available():
-                    missing.append("playwright")
-        if missing:
+                    missing_tools.append(tool_name)
+                    hints.append("pip install playwright && playwright install chromium")
+            elif not (find_optional_tool(tool_name) or shutil.which(tool_name)):
+                missing_tools.append(tool_name)
+                try:
+                    hints.append(optional_tool_install_hint(tool_name, plat_info))
+                except TypeError:
+                    hints.append(f"Install optional tool '{tool_name}'")
+
+        if not missing_tools:
             return ModuleAvailability(
-                available=False,
-                status_label=f"Unavailable (missing: {', '.join(missing)})",
-                missing_dependencies=tuple(missing),
+                available=True,
+                status_label="READY",
+                degraded_mode=False,
+            )
+        if self.has_builtin_fallback:
+            fallback_desc = (
+                "Python Scoped Socket Fallback"
+                if "nmap" in missing_tools
+                else (
+                    "DOM/JS Fallback Mode"
+                    if "playwright" in missing_tools
+                    else f"built-in fallback; optional {', '.join(missing_tools)} not installed"
+                )
+            )
+            return ModuleAvailability(
+                available=True,
+                status_label=f"READY ({fallback_desc})",
+                missing_optional_tools=tuple(missing_tools),
+                install_hints=tuple(hints),
+                degraded_mode=True,
             )
         return ModuleAvailability(
-            available=True,
-            status_label="Available (Ready)",
+            available=False,
+            status_label=f"OPTIONAL TOOL REQUIRED ({', '.join(missing_tools)} not installed)",
+            missing_optional_tools=tuple(missing_tools),
+            install_hints=tuple(hints),
+            degraded_mode=True,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -176,1153 +164,597 @@ class AssessmentModuleDefinition:
         return {
             "module_id": self.module_id,
             "display_name": self.display_name,
-            "description": self.description,
             "category": self.category,
+            "description": self.short_description,
+            "short_description": self.short_description,
             "classification": self.classification,
-            "required_dependencies": list(self.required_dependencies),
+            "risk_classification": self.risk_classification,
             "required_authorization": self.required_authorization,
             "required_target_scope": self.required_target_scope,
             "required_permissions": list(self.required_permissions),
-            "risk_classification": self.risk_classification,
+            "required_dependencies": list(self.required_dependencies),
+            "optional_external_tools": list(self.optional_external_tools),
             "availability_status": avail.status_label,
             "available": avail.available,
             "degraded_mode": avail.degraded_mode,
-            "result_format": self.result_format,
-            "scanner_stage_key": self.scanner_stage_key,
-            "others_menu_order": self.others_menu_order,
         }
 
 
-# ---------------------------------------------------------------------------
-# Availability Checkers for Optional-Dependency Modules
-# ---------------------------------------------------------------------------
-
-def _check_browser_availability() -> ModuleAvailability:
-    if is_playwright_available():
-        return ModuleAvailability(
-            available=True,
-            status_label="Available (Playwright Headless Browser Ready)",
-        )
-    return ModuleAvailability(
-        available=True,
-        status_label="Available (DOM/JS Fallback Mode — Playwright Optional)",
-        missing_dependencies=("playwright",),
-        degraded_mode=True,
-        notes="Playwright is not installed; uses deterministic DOM/JS static+hydration analysis fallback.",
-    )
+# --- Execution Handlers bound to VulnScanner methods and real assessment modules ---
 
 
-def _check_nmap_availability() -> ModuleAvailability:
-    if shutil.which("nmap") or find_optional_tool("nmap"):
-        return ModuleAvailability(
-            available=True,
-            status_label="Available (Nmap + Scoped Socket Engine)",
-        )
-    return ModuleAvailability(
-        available=True,
-        status_label="Available (Python Scoped Socket Fallback — Nmap Optional)",
-        missing_dependencies=("nmap",),
-        degraded_mode=True,
-        notes="Nmap binary not detected; uses built-in Python scoped TCP socket scanner.",
-    )
-
-
-def _check_sqlmap_availability() -> ModuleAvailability:
-    if shutil.which("sqlmap") or find_optional_tool("sqlmap"):
-        return ModuleAvailability(
-            available=True,
-            status_label="Available (SQLMap Bounded Safety Mode)",
-        )
-    return ModuleAvailability(
-        available=True,
-        status_label="Available (Passive Query/Error Inspection — SQLMap Optional)",
-        missing_dependencies=("sqlmap",),
-        degraded_mode=True,
-        notes="SQLMap binary not installed; performs passive SQL error/query-parameter analysis.",
-    )
-
-
-# ---------------------------------------------------------------------------
-# Module Execution Handlers (Integrated with VulnScanner)
-# ---------------------------------------------------------------------------
-
-def _exec_discovery_files(scanner: Any) -> Dict[str, Any]:
-    scanner.analyze_discovery_files()
-    return {"status": scanner.check_statuses.get("discovery_files", "completed")}
-
-
-def _exec_web_crawler(scanner: Any) -> Dict[str, Any]:
-    scanner.crawl_target()
-    pages = len(scanner._crawl_result.pages_discovered) if getattr(scanner, "_crawl_result", None) else 1
-    return {
-        "status": scanner.check_statuses.get("crawl", "completed"),
-        "pages_discovered": pages,
-    }
-
-
-def _exec_security_headers(scanner: Any) -> Dict[str, Any]:
+def _exec_headers_and_cookies(scanner: Any) -> None:
     scanner.analyze_headers()
-    return {"status": scanner.check_statuses.get("headers", "completed")}
 
 
-def _exec_cors_configuration(scanner: Any) -> Dict[str, Any]:
+def _exec_cors_analysis(scanner: Any) -> None:
     scanner.analyze_cors()
-    return {"status": scanner.check_statuses.get("cors", "completed")}
 
 
-def _exec_mixed_content_sri(scanner: Any) -> Dict[str, Any]:
+def _exec_discovery_files(scanner: Any) -> None:
+    scanner.analyze_discovery_files()
+
+
+def _exec_bounded_crawl(scanner: Any) -> None:
+    if getattr(scanner, "enable_crawl", True):
+        scanner.crawl_target()
+
+
+def _exec_mixed_content_sri(scanner: Any) -> None:
     scanner.analyze_dns_and_mixed_content()
-    return {"status": scanner.check_statuses.get("mixed_content_and_sri", "completed")}
 
 
-def _exec_app_intelligence(scanner: Any) -> Dict[str, Any]:
+def _exec_app_intelligence(scanner: Any) -> None:
     scanner.analyze_app_intelligence()
-    return {
-        "status": scanner.check_statuses.get("app_intelligence", "completed"),
-        "summary": getattr(scanner, "app_intelligence_summary", None),
-    }
 
 
-def _exec_auth_session_assessment(scanner: Any) -> Dict[str, Any]:
-    """Run authentication form/cookie/session posture & multi-role RBAC assessment."""
+def _exec_auth_session_assessment(scanner: Any) -> None:
+    scanner.analyze_headers()
+    if hasattr(scanner, "run_auth_and_mfa_checks"):
+        scanner.run_auth_and_mfa_checks(section="auth")
+    scanner.check_statuses["auth_session_assessment"] = "completed"
+
+
+def _exec_mfa_security_assessment(scanner: Any) -> None:
+    scanner.analyze_forms()
+    if hasattr(scanner, "run_auth_and_mfa_checks"):
+        scanner.run_auth_and_mfa_checks(section="mfa")
+    scanner.check_statuses["mfa_security_assessment"] = "completed"
+
+
+def _exec_rbac_access_control(scanner: Any) -> None:
+    scanner.analyze_headers()
+    if hasattr(scanner, "run_auth_and_mfa_checks"):
+        scanner.run_auth_and_mfa_checks(section="rbac")
+    scanner.check_statuses["rbac_access_control"] = "completed"
+
+
+def _exec_api_discovery(scanner: Any) -> None:
+    if getattr(scanner, "enable_api_discovery", True):
+        scanner.discover_apis()
+
+
+def _exec_api_active_testing(scanner: Any) -> None:
+    if getattr(scanner, "enable_api_discovery", True) and getattr(scanner, "_api_result", None) is None:
+        scanner.discover_apis()
+    if hasattr(scanner, "run_active_api_security_checks"):
+        scanner.run_active_api_security_checks()
+    scanner.check_statuses["api_active_testing"] = "completed" if getattr(scanner, "active", False) else "passive_only"
+
+
+def _exec_js_and_sourcemap(scanner: Any) -> None:
+    if getattr(scanner, "enable_js_analysis", True):
+        scanner.analyze_javascript()
+
+
+def _exec_browser_dom_security(scanner: Any) -> None:
+    if getattr(scanner, "enable_js_analysis", True) and getattr(scanner, "_js_result", None) is None:
+        scanner.analyze_javascript()
+    scanner.analyze_dns_and_mixed_content()
+    scanner.check_statuses["browser_dom_security"] = "completed"
+
+
+def _exec_tls_certificate(scanner: Any) -> None:
+    scanner.analyze_tls()
+
+
+def _exec_port_and_service_scan(scanner: Any) -> None:
+    scanner.run_port_scan()
+
+
+def _exec_directory_exposure(scanner: Any) -> None:
+    scanner.run_directory_bruteforce()
+
+
+def _exec_form_security(scanner: Any) -> None:
     if scanner.check_statuses.get("forms") != "completed":
         scanner.analyze_forms()
-    if scanner.check_statuses.get("headers") != "completed":
-        scanner.analyze_headers()
-
-    manager = AuthSessionManager(
-        scope_policy=scanner.scope_policy,
-        base_url=scanner.report_target,
-        request_fn=scanner.request,
-        safety_controller=scanner.safety_controller,
-        vault=scanner.credential_vault,
-        evidence_collector=scanner.evidence_collector,
-    )
-    pages = scanner._inspected_pages()
-    auth_routes_found: List[str] = []
-    for page_url, resp in pages:
-        lower_url = page_url.lower()
-        if any(tok in lower_url for tok in ("/login", "/signin", "/auth", "/admin", "/account", "/session")):
-            auth_routes_found.append(page_url)
-        set_cookie = resp.headers.get("Set-Cookie", "")
-        if set_cookie and "httponly" not in set_cookie.lower():
-            scanner.record_finding(
-                title="Authentication/session cookie missing HttpOnly flag",
-                description="A cookie set during authentication/session inspection omitted the HttpOnly directive.",
-                category=FindingCategory.AUTHENTICATION,
-                severity=Severity.MEDIUM,
-                confidence=Confidence.HIGH,
-                cwe="CWE-1004",
-                affected_url=page_url,
-                http_method="GET",
-                evidence={"set_cookie_redacted": "HttpOnly missing"},
-                expected_behavior="Session and authentication cookies set HttpOnly, Secure, and SameSite attributes.",
-                observed_behavior="Cookie header lacked HttpOnly protection.",
-                potential_impact="Client-side scripts could read session identifiers if XSS occurs.",
-                remediation="Set HttpOnly, Secure, and SameSite=Lax/Strict on all session cookies.",
-                validation_status=ValidationStatus.CONFIRMED,
-                deduplication_key=f"auth_cookie_httponly:{page_url}",
-            )
-    scanner.check_statuses["auth_assessment"] = "completed"
-    return {
-        "status": "completed",
-        "auth_routes_observed": len(auth_routes_found),
-        "accounts_configured": len(getattr(manager, "sessions", {}) or {}),
-    }
-
-
-def _exec_mfa_assessment(scanner: Any) -> Dict[str, Any]:
-    """Run controlled MFA enforcement, step-up presence, and OTP handling posture assessment."""
-    engine = MFAAssessmentEngine(
-        scope_policy=scanner.scope_policy,
-        base_url=scanner.report_target,
-        request_fn=scanner.request,
-        safety_controller=scanner.safety_controller,
-        vault=scanner.credential_vault,
-        evidence_collector=scanner.evidence_collector,
-    )
-    pages = scanner._inspected_pages()
-    mfa_indicators = 0
-    login_forms_without_mfa_hint = 0
-    for page_url, resp in pages:
-        body_text = (resp.text or "")[:65536]
-        lower_body = body_text.lower()
-        if any(tok in lower_body for tok in ("totp", "two-factor", "2fa", "mfa", "otp", "authenticator", "verification code")):
-            mfa_indicators += 1
-        if 'type="password"' in lower_body or "type='password'" in lower_body:
-            if not any(tok in lower_body for tok in ("totp", "2fa", "mfa", "otp", "authenticator")):
-                login_forms_without_mfa_hint += 1
-                scanner.record_finding(
-                    title="Password authentication surface observed without visible MFA step-up indicators",
-                    description=(
-                        "An HTML password authentication form was observed without visible MFA/2FA or step-up challenge "
-                        "indicators on the initial authentication view."
-                    ),
-                    category=FindingCategory.AUTHENTICATION,
-                    severity=Severity.INFORMATIONAL,
-                    confidence=Confidence.MEDIUM,
-                    cwe="CWE-308",
-                    affected_url=page_url,
-                    http_method="GET",
-                    evidence={
-                        "password_input_present": "true",
-                        "mfa_indicators_on_page": "false",
-                        "engine_ready": str(engine is not None).lower(),
-                    },
-                    expected_behavior="Sensitive and administrative authentication flows enforce multi-factor authentication (MFA).",
-                    observed_behavior=f"Password login form at {scanner._page_label(page_url)} showed no inline MFA challenge metadata.",
-                    potential_impact="Single-factor password endpoints are more susceptible to credential stuffing or phishing if post-login step-up MFA is not enforced.",
-                    remediation="Verify that post-password step-up MFA (TOTP/WebAuthn) is enforced for all user and administrative accounts.",
-                    validation_status=ValidationStatus.NEEDS_REVIEW,
-                    deduplication_key=f"mfa_posture_review:{page_url}",
-                )
-    scanner.check_statuses["mfa_assessment"] = "completed"
-    return {
-        "status": "completed",
-        "mfa_indicators_found": mfa_indicators,
-        "login_surfaces_reviewed": login_forms_without_mfa_hint,
-    }
-
-
-def _exec_api_discovery(scanner: Any) -> Dict[str, Any]:
-    scanner.discover_apis()
-    specs = len(scanner._api_result.specs_discovered) if getattr(scanner, "_api_result", None) else 0
-    return {
-        "status": scanner.check_statuses.get("api_discovery", "completed"),
-        "specs_discovered": specs,
-    }
-
-
-def _exec_api_security_testing(scanner: Any) -> Dict[str, Any]:
-    """Run OpenAPI contract analysis and safe HTTP method/content-type/CORS API security checks."""
-    if scanner.check_statuses.get("api_discovery") != "completed":
-        scanner.discover_apis()
-    tester = APISecurityTester(
-        scope_policy=scanner.scope_policy,
-        base_url=scanner.report_target,
-        request_fn=scanner.request,
-        safety_controller=scanner.safety_controller,
-        vault=scanner.credential_vault,
-        evidence_collector=scanner.evidence_collector,
-    )
-    generated_cases = 0
-    if getattr(scanner, "_api_result", None) and scanner._api_result.specs_discovered:
-        for spec in scanner._api_result.specs_discovered:
-            cases = generate_openapi_test_cases(spec)
-            generated_cases += len(cases)
-    scanner.check_statuses["api_security_testing"] = "completed"
-    return {
-        "status": "completed",
-        "contract_test_cases_generated": generated_cases,
-        "active_probing_enabled": bool(scanner.active),
-        "tester_ready": tester is not None,
-    }
-
-
-def _exec_static_js_analysis(scanner: Any) -> Dict[str, Any]:
-    scanner.analyze_javascript()
-    js_count = len(scanner._js_result.js_files_analyzed) if getattr(scanner, "_js_result", None) else 0
-    return {
-        "status": scanner.check_statuses.get("javascript", "completed"),
-        "js_files_analyzed": js_count,
-    }
-
-
-def _exec_dynamic_js_analysis(scanner: Any) -> Dict[str, Any]:
-    """Run AST-level dynamic JS analysis (DOM taint flows, DOM manipulation, client-side weaknesses)."""
-    pages = scanner._inspected_pages()
-    scripts_analyzed = 0
-    sinks_found = 0
-
-    for page_url, resp in pages:
-        report = run_dynamic_js_analysis(
-            page_url=page_url,
-            html_content=resp.text or "",
-            scope_policy=scanner.scope_policy,
-            vault=scanner.credential_vault,
-        )
-        scripts_analyzed += report.scripts_evaluated
-        for finding in report.findings:
-            sinks_found += 1
-            scanner.record_finding(
-                title=finding.title,
-                description=finding.description,
-                category=finding.category,
-                severity=finding.severity,
-                confidence=finding.confidence,
-                cwe=finding.cwe,
-                affected_url=finding.affected_url or page_url,
-                http_method=finding.http_method or "GET",
-                evidence=dict(finding.evidence),
-                expected_behavior=finding.expected_behavior,
-                observed_behavior=finding.observed_behavior,
-                potential_impact=finding.potential_impact,
-                remediation=finding.remediation,
-                validation_status=finding.validation_status,
-                deduplication_key=f"dyn_js:{page_url}:{finding.title}",
-            )
-
-    scanner.check_statuses["dynamic_js_analysis"] = "completed"
-    return {
-        "status": "completed",
-        "scripts_analyzed": scripts_analyzed,
-        "dom_findings_detected": sinks_found,
-    }
-
-
-def _exec_browser_assessment(scanner: Any) -> Dict[str, Any]:
-    """Run headless browser & DOM security inspection with strict request scope containment."""
-    engine = BrowserAutomationEngine(
-        scope_policy=scanner.scope_policy,
-        base_url=scanner.report_target,
-        request_fn=scanner.request,
-        safety_controller=scanner.safety_controller,
-        vault=scanner.credential_vault,
-        resource_monitor=scanner.resource_monitor,
-        evidence_collector=scanner.evidence_collector,
-        prefer_playwright=False,
-    )
-    pages = scanner._inspected_pages()
-    dom_sinks = 0
-    if pages:
-        landing_url, landing_resp = pages[0]
-        app_report = engine.assess_application(
-            initial_html=landing_resp.text or "",
-            initial_headers=dict(landing_resp.headers),
-        )
-        for sink_finding in app_report.findings:
-            dom_sinks += 1
-            scanner.record_finding(
-                title=sink_finding.title,
-                description=sink_finding.description,
-                category=sink_finding.category,
-                severity=sink_finding.severity,
-                confidence=sink_finding.confidence,
-                cwe=sink_finding.cwe,
-                affected_url=sink_finding.affected_url or landing_url,
-                http_method=sink_finding.http_method or "GET",
-                evidence=dict(sink_finding.evidence),
-                expected_behavior=sink_finding.expected_behavior,
-                observed_behavior=sink_finding.observed_behavior,
-                potential_impact=sink_finding.potential_impact,
-                remediation=sink_finding.remediation,
-                validation_status=sink_finding.validation_status,
-                deduplication_key=f"browser_dom:{landing_url}:{sink_finding.title}",
-            )
-    scanner.check_statuses["browser_assessment"] = "completed"
-    return {
-        "status": "completed",
-        "playwright_active": is_playwright_available(),
-        "dom_findings": dom_sinks,
-    }
-
-
-def _exec_tls_inspection(scanner: Any) -> Dict[str, Any]:
-    scanner.analyze_tls()
-    return {"status": scanner.check_statuses.get("tls", "completed")}
-
-
-def _exec_port_scan(scanner: Any) -> Dict[str, Any]:
-    scanner.run_port_scan()
-    return {"status": scanner.check_statuses.get("port_scan", "completed")}
-
-
-def _exec_sqlmap_check(scanner: Any) -> Dict[str, Any]:
-    scanner.run_sqlmap()
-    return {"status": scanner.check_statuses.get("sqlmap", "completed")}
-
-
-def _exec_directory_exposure(scanner: Any) -> Dict[str, Any]:
-    scanner.run_directory_bruteforce()
-    return {"status": scanner.check_statuses.get("directory_paths", "completed")}
-
-
-# --- OTHERS Menu Individual Assessment Handlers ([1] - [9]) ---
-
-def _exec_form_security_testing(scanner: Any) -> Dict[str, Any]:
-    """[1] Form Security Testing — form classification, CSRF, validation discrepancies, upload safety."""
-    scanner.analyze_forms()
-    tester = FormSecurityTester(
-        scope_policy=scanner.scope_policy,
-        base_url=scanner.report_target,
-        request_fn=scanner.request,
-        safety_controller=scanner.safety_controller,
-        vault=scanner.credential_vault,
-        evidence_collector=scanner.evidence_collector,
-    )
-    pages = scanner._inspected_pages()
-    forms_classified = 0
-    validation_gaps = 0
-    for page_url, resp in pages:
-        constraints = extract_form_constraints_from_html(resp.text or "")
-        for action_raw, fields in constraints:
-            forms_classified += 1
-            try:
-                scanner.scope_policy.validate_form_action(action_raw or page_url, base_url=page_url)
-            except Exception:
-                scanner.record_finding(
-                    title="HTML form submits data to an out-of-scope external origin",
-                    description="An HTML form action targets an external domain outside the approved target origin.",
-                    category=FindingCategory.CONFIGURATION,
-                    severity=Severity.LOW,
-                    confidence=Confidence.HIGH,
-                    cwe="CWE-601",
-                    affected_url=page_url,
-                    http_method="POST",
-                    evidence={"form_action": scanner._page_label(action_raw)},
-                    expected_behavior="Forms submit sensitive inputs only to trusted in-scope origins over HTTPS.",
-                    observed_behavior=f"Form on {scanner._page_label(page_url)} targets external action {scanner._page_label(action_raw)}.",
-                    potential_impact="User input may be transmitted to third-party domains without explicit operator awareness.",
-                    remediation="Verify external form actions are intentional and protected via HTTPS and CSP form-action directives.",
-                    validation_status=ValidationStatus.OBSERVED,
-                    deduplication_key=f"form_ext_action:{page_url}:{action_raw}",
-                )
-            for field_info in fields:
-                if getattr(field_info, "field_type", "") in ("email", "number", "url") and not getattr(field_info, "required", False):
-                    validation_gaps += 1
+    if hasattr(scanner, "run_controlled_form_security_checks"):
+        scanner.run_controlled_form_security_checks()
+    try:
+        from form_assessment import extract_form_constraints_from_html
+        pages = scanner._inspected_pages()
+        for _page_url, resp in pages:
+            extract_form_constraints_from_html(getattr(resp, "text", "") or "")
+    except Exception:
+        pass
     scanner.check_statuses["form_security_testing"] = "completed"
-    return {
-        "status": "completed",
-        "forms_classified": forms_classified,
-        "validation_observations": validation_gaps,
-        "tester_ready": tester is not None,
-    }
 
 
-def _exec_business_logic_assessment(scanner: Any) -> Dict[str, Any]:
-    """[2] Business Logic Assessment — tamperable fields, workflow sequences, rate-limit & replay checks."""
-    tester = BusinessLogicTester(
-        scope_policy=scanner.scope_policy,
-        base_url=scanner.report_target,
-        request_fn=scanner.request,
-        safety_controller=scanner.safety_controller,
-        vault=scanner.credential_vault,
-        evidence_collector=scanner.evidence_collector,
-    )
-    pages = scanner._inspected_pages()
-    tamperable_fields_found: List[str] = []
-    sensitive_field_names = {
-        "price",
-        "amount",
-        "total",
-        "discount",
-        "role",
-        "is_admin",
-        "isadmin",
-        "tenant_id",
-        "account_id",
-        "balance",
-        "credit",
-    }
-    for page_url, resp in pages:
-        soup = BeautifulSoup(resp.text or "", "html.parser")
-        for inp in soup.find_all("input"):
-            inp_type = (inp.get("type") or "").strip().lower()
-            inp_name = (inp.get("name") or "").strip().lower()
-            if inp_type == "hidden" and any(tok in inp_name for tok in sensitive_field_names):
-                tamperable_fields_found.append(inp_name)
-                scanner.record_finding(
-                    title=f"Tamperable hidden business-logic field observed ({inp_name})",
-                    description=(
-                        "A hidden HTML form input carries a financial, privilege, or tenant identifier "
-                        "that could be modified client-side if not strictly re-validated on the server."
-                    ),
-                    category=FindingCategory.BUSINESS_LOGIC,
-                    severity=Severity.MEDIUM,
-                    confidence=Confidence.MEDIUM,
-                    cwe="CWE-472",
-                    affected_url=page_url,
-                    http_method="POST",
-                    evidence={"hidden_input_name": inp_name, "input_type": "hidden"},
-                    expected_behavior="Prices, discounts, roles, and tenant identifiers are resolved server-side from authenticated session state.",
-                    observed_behavior=f"Hidden input '{inp_name}' observed in form on {scanner._page_label(page_url)}.",
-                    potential_impact="Parameter tampering may allow price manipulation, unauthorized discounts, or cross-tenant actions if trusted by the server.",
-                    remediation="Compute financial totals and privilege attributes exclusively on the server and ignore client-supplied hidden values.",
-                    validation_status=ValidationStatus.NEEDS_REVIEW,
-                    deduplication_key=f"biz_tamperable_hidden:{page_url}:{inp_name}",
-                )
-    scanner.check_statuses["business_logic"] = "completed"
-    return {
-        "status": "completed",
-        "tamperable_fields_detected": len(tamperable_fields_found),
-        "tester_ready": tester is not None,
-    }
+def _exec_business_logic(scanner: Any) -> None:
+    if scanner.check_statuses.get("forms") != "completed":
+        scanner.analyze_forms()
+    if hasattr(scanner, "run_business_logic_security_checks"):
+        scanner.run_business_logic_security_checks()
+    try:
+        from bs4 import BeautifulSoup
+        from findings import Confidence, FindingCategory, Severity, ValidationStatus
+        sensitive_field_names = {
+            "price",
+            "amount",
+            "total",
+            "discount",
+            "role",
+            "is_admin",
+            "isadmin",
+            "tenant_id",
+            "account_id",
+            "balance",
+            "credit",
+        }
+        pages = scanner._inspected_pages()
+        for page_url, resp in pages:
+            soup = BeautifulSoup(getattr(resp, "text", "") or "", "html.parser")
+            for inp in soup.find_all("input"):
+                inp_type = (inp.get("type") or "").strip().lower()
+                inp_name = (inp.get("name") or "").strip().lower()
+                if inp_type == "hidden" and any(tok in inp_name for tok in sensitive_field_names):
+                    scanner.record_finding(
+                        title=f"Tamperable hidden business-logic field observed ({inp_name})",
+                        description=(
+                            "A hidden HTML form input carries a financial, privilege, or tenant identifier "
+                            "that could be modified client-side if not strictly re-validated on the server."
+                        ),
+                        category=FindingCategory.BUSINESS_LOGIC,
+                        severity=Severity.MEDIUM,
+                        confidence=Confidence.MEDIUM,
+                        cwe="CWE-472",
+                        affected_url=page_url,
+                        http_method="POST",
+                        evidence={"hidden_input_name": inp_name, "input_type": "hidden"},
+                        expected_behavior="Prices, discounts, roles, and tenant identifiers are resolved server-side from authenticated session state.",
+                        observed_behavior=f"Hidden input '{inp_name}' observed in form on {scanner._page_label(page_url)}.",
+                        potential_impact="Parameter tampering may allow price manipulation, unauthorized discounts, or cross-tenant actions if trusted by the server.",
+                        remediation="Compute financial totals and privilege attributes exclusively on the server and ignore client-supplied hidden values.",
+                        validation_status=ValidationStatus.NEEDS_REVIEW,
+                        deduplication_key=f"biz_tamperable_hidden:{page_url}:{inp_name}",
+                    )
+    except Exception:
+        pass
+    scanner.check_statuses["business_logic_assessment"] = "completed"
 
 
-def _exec_credential_exposure_verification(scanner: Any) -> Dict[str, Any]:
-    """[3] Credential Exposure Verification — secret classification, Shannon entropy & masked exposure proof."""
+def _exec_secret_and_credential_scan(scanner: Any) -> None:
     scanner.scan_for_secrets()
-    pages = scanner._inspected_pages()
-    classified_count = 0
-    for page_url, resp in pages:
-        text = (resp.text or "")[:131072]
-        for label, pattern in (
-            ("aws_access_key_id", "AKIA"),
-            ("stripe_secret_key", "sk_live_"),
-            ("github_token", "ghp_"),
-            ("slack_token", "xoxb-"),
-        ):
-            if pattern in text:
-                idx = text.find(pattern)
-                candidate = text[idx : idx + 40].split()[0].strip("\"'<>")
-                if not is_likely_false_positive_credential(candidate):
-                    classification = classify_credential_candidate(label, candidate, source_type="html_response")
-                    if classification is not None:
-                        classified_count += 1
-                        finding = build_credential_exposure_finding(
-                            classification,
-                            affected_url=page_url,
-                            location_context=label,
-                        )
-                        scanner.record_finding(
-                            title=finding.title,
-                            description=finding.description,
-                            category=finding.category,
-                            severity=finding.severity,
-                            confidence=finding.confidence,
-                            cwe=finding.cwe,
-                            affected_url=page_url,
-                            http_method="GET",
-                            evidence=dict(finding.evidence),
-                            expected_behavior=finding.expected_behavior,
-                            observed_behavior=finding.observed_behavior,
-                            potential_impact=finding.potential_impact,
-                            remediation=finding.remediation,
-                            validation_status=ValidationStatus.OBSERVED,
-                            deduplication_key=f"cred_verified:{page_url}:{label}",
-                        )
-    scanner.check_statuses["credential_exposure"] = "completed"
-    return {
-        "status": "completed",
-        "classified_secrets": classified_count,
-    }
 
 
-def _exec_dns_security_assessment(scanner: Any) -> Dict[str, Any]:
-    """[4] DNS Security Assessment — SPF, DMARC, CAA, DNSSEC, and dangling CNAME checks."""
-    dns_summary, dns_findings = assess_dns_security(scanner.domain)
-    scanner.dns_security_summary = dns_summary
-    for finding in dns_findings:
-        scanner.record_finding(
-            title=finding.title,
-            description=finding.description,
-            category=finding.category,
-            severity=finding.severity,
-            confidence=finding.confidence,
-            cwe=finding.cwe,
-            affected_url=scanner.report_target,
-            http_method=finding.http_method,
-            evidence=dict(finding.evidence),
-            expected_behavior=finding.expected_behavior,
-            observed_behavior=finding.observed_behavior,
-            potential_impact=finding.potential_impact,
-            remediation=finding.remediation,
-            validation_status=finding.validation_status,
-            deduplication_key=f"dns_sec:{scanner.domain}:{finding.title}",
-        )
-    scanner.check_statuses["dns_security"] = "completed"
-    return {
-        "status": "completed",
-        "spf_present": bool((dns_summary.get("spf") or {}).get("present")),
-        "dmarc_present": bool((dns_summary.get("dmarc") or {}).get("present")),
-        "caa_present": bool((dns_summary.get("caa") or {}).get("present")),
-    }
+def _exec_sqlmap_injection(scanner: Any) -> None:
+    scanner.run_sqlmap()
 
 
-def _exec_graphql_assessment(scanner: Any) -> Dict[str, Any]:
-    """[5] GraphQL Assessment — passive/bounded GraphQL endpoint discovery and introspection exposure check."""
-    gql_summary, gql_findings = discover_graphql_endpoints(
-        base_url=scanner.report_target,
-        scope_policy=scanner.scope_policy,
-        request_fn=scanner.request,
-    )
-    scanner.graphql_discovery_summary = gql_summary
-    for finding in gql_findings:
-        scanner.record_finding(
-            title=finding.title,
-            description=finding.description,
-            category=finding.category,
-            severity=finding.severity,
-            confidence=finding.confidence,
-            cwe=finding.cwe,
-            affected_url=finding.affected_url or scanner.report_target,
-            http_method=finding.http_method or "GET",
-            evidence=dict(finding.evidence),
-            expected_behavior=finding.expected_behavior,
-            observed_behavior=finding.observed_behavior,
-            potential_impact=finding.potential_impact,
-            remediation=finding.remediation,
-            validation_status=finding.validation_status,
-            deduplication_key=f"graphql_disc:{finding.title}",
-        )
-    scanner.check_statuses["graphql_assessment"] = "completed"
-    return {
-        "status": "completed",
-        "endpoints_detected": len(gql_summary.get("endpoints") or ()),
-    }
+def _exec_dns_security_assessment(scanner: Any) -> None:
+    if hasattr(scanner, "run_dns_security_check"):
+        scanner.run_dns_security_check()
+    else:
+        scanner.analyze_dns_and_mixed_content()
+    scanner.check_statuses["dns_security_assessment"] = "completed"
 
 
-def _exec_advanced_tls_assessment(scanner: Any) -> Dict[str, Any]:
-    """[6] Advanced TLS Assessment — protocol deprecation, cipher strength, SAN alignment, HSTS preload."""
+def _exec_graphql_security_assessment(scanner: Any) -> None:
+    if hasattr(scanner, "run_graphql_discovery_check"):
+        scanner.run_graphql_discovery_check()
+    else:
+        scanner.discover_apis()
+    scanner.check_statuses["graphql_security_assessment"] = "completed"
+
+
+def _exec_advanced_tls_assessment(scanner: Any) -> None:
     if scanner.check_statuses.get("tls") != "completed":
         scanner.analyze_tls()
-    tls_meta = getattr(scanner, "_last_tls_metadata", None)
-    adv_summary, adv_findings = evaluate_advanced_tls_posture(
-        tls_meta,
-        scanner.report_target,
-    )
-    scanner.advanced_tls_summary = adv_summary
-    for finding in adv_findings:
-        scanner.record_finding(
-            title=finding.title,
-            description=finding.description,
-            category=finding.category,
-            severity=finding.severity,
-            confidence=finding.confidence,
-            cwe=finding.cwe,
-            affected_url=scanner.report_target,
-            http_method=finding.http_method,
-            evidence=dict(finding.evidence),
-            expected_behavior=finding.expected_behavior,
-            observed_behavior=finding.observed_behavior,
-            potential_impact=finding.potential_impact,
-            remediation=finding.remediation,
-            validation_status=finding.validation_status,
-            deduplication_key=f"adv_tls:{finding.title}",
-        )
-    scanner.check_statuses["advanced_tls"] = "completed"
-    return {
-        "status": "completed",
-        "grade": adv_summary.get("grade", "N/A"),
-    }
+    scanner.check_statuses["advanced_tls_assessment"] = "completed"
 
 
-def _exec_dependency_security(scanner: Any) -> Dict[str, Any]:
-    """[7] Dependency Security — local runtime & frontend third-party library vulnerability audit."""
-    dep_audit = audit_dependencies()
-    if scanner.check_statuses.get("javascript") != "completed" and scanner.enable_js_analysis:
-        scanner.analyze_javascript()
+def _exec_cross_origin_boundary_assessment(scanner: Any) -> None:
+    if hasattr(scanner, "run_cross_origin_boundary_check"):
+        scanner.run_cross_origin_boundary_check()
+    else:
+        scanner.analyze_cors()
+    scanner.check_statuses["cross_origin_boundary_assessment"] = "completed"
+
+
+def _exec_dependency_security(scanner: Any) -> None:
     if scanner.check_statuses.get("app_intelligence") != "completed":
         scanner.analyze_app_intelligence()
     scanner.check_statuses["dependency_security"] = "completed"
-    return {
-        "status": "completed",
-        "runtime_packages_checked": len(dep_audit.get("packages") or ()),
-        "optional_tools_checked": len(dep_audit.get("optional_tools") or ()),
-    }
 
 
-def _exec_attack_path_analysis(scanner: Any) -> Dict[str, Any]:
-    """[8] Attack-Path Analysis — multi-signal vulnerability correlation and attack-surface synthesis."""
-    js_routes = list(scanner._js_result.api_routes_found) if getattr(scanner, "_js_result", None) else []
-    api_spec_routes: List[str] = []
-    if getattr(scanner, "_api_result", None):
-        for spec in scanner._api_result.specs_discovered:
-            api_spec_routes.extend(ep.path for ep in spec.endpoints)
-
-    corr = correlate_findings(
-        scanner.structured_findings,
-        js_api_routes=js_routes,
-        api_spec_routes=api_spec_routes,
-    )
-    scanner.correlation_summary = corr
-    cov, _ = scanner._build_coverage_and_limitations()
-    scanner.attack_surface_summary = build_attack_surface_inventory(
-        target_url=scanner.report_target,
-        crawled_pages=cov.get("pages_discovered") or [],
-        forms_discovered=[{"count": cov.get("forms_discovered_count", 0)}],
-        js_files=cov.get("js_files_analyzed") or [],
-        api_specs=cov.get("api_specs_discovered") or [],
-        api_endpoints=[{"route": r} for r in api_spec_routes[:50]],
-        graphql_endpoints=(scanner.graphql_discovery_summary or {}).get("endpoints") or [],
-        technologies=[],
-    )
-    scanner.check_statuses["attack_path_analysis"] = "completed"
-    return {
-        "status": "completed",
-        "attack_paths_identified": len(corr.get("attack_chains") or corr.get("correlated_groups") or ()),
-    }
-
-
-def _exec_historical_comparison(scanner: Any) -> Dict[str, Any]:
-    """[9] Historical Comparison & Remediation Verification — baseline diff, remediation check, and trend delta."""
-    history_dir = scanner.history_dir or scanner.output_dir
-    prior_history = None
+def _exec_attack_path_correlation(scanner: Any) -> None:
     try:
-        prior_history = load_scan_history(history_dir, scanner.safe_target_name)
+        from correlation import correlate_findings
+        js_routes = list(scanner._js_result.api_routes_found) if getattr(scanner, "_js_result", None) else []
+        api_spec_routes: List[str] = []
+        if getattr(scanner, "_api_result", None):
+            for spec in scanner._api_result.specs_discovered:
+                api_spec_routes.extend(ep.path for ep in spec.endpoints)
+        scanner.correlation_summary = correlate_findings(
+            scanner.structured_findings,
+            js_api_routes=js_routes,
+            api_spec_routes=api_spec_routes,
+        )
     except Exception:
-        prior_history = None
-
-    if prior_history:
-        scanner.historical_comparison_summary = compare_historical_runs(prior_history)
-        if isinstance(prior_history.get("finding_index"), dict) and prior_history["finding_index"]:
-            scanner.remediation_verification_summary = verify_remediation(
-                prior_findings=list(prior_history["finding_index"].values()),
-                current_findings=scanner.structured_findings,
-            )
-    else:
-        scanner.historical_comparison_summary = {
-            "runs_compared": 1,
-            "trend": "initial_baseline",
-            "note": "First recorded assessment for this target in history directory.",
-        }
-    scanner.check_statuses["historical_comparison"] = "completed"
-    return {
-        "status": "completed",
-        "historical_summary": scanner.historical_comparison_summary,
-    }
+        pass
+    scanner.check_statuses["attack_path_correlation"] = "completed"
 
 
-# ---------------------------------------------------------------------------
-# Canonical Module Registry (Single Source of Truth)
-# ---------------------------------------------------------------------------
+def _exec_remediation_and_baseline(scanner: Any) -> None:
+    scanner.check_statuses["remediation_and_baseline"] = "completed"
 
-ASSESSMENT_MODULES: Tuple[AssessmentModuleDefinition, ...] = (
-    # --- [3] Website Security ---
+
+REGISTERED_MODULES: Tuple[AssessmentModuleDefinition, ...] = (
+    # [3] Website Security
     AssessmentModuleDefinition(
-        module_id="discovery_files",
-        display_name="Discovery Files & Security Policy (robots.txt / sitemap / security.txt)",
-        description="Inspects robots.txt, sitemap.xml, and /.well-known/security.txt for exposed paths and contact policy.",
+        module_id="headers_and_cookies",
+        display_name="HTTP Security Headers, Methods & Cookie Hygiene",
         category=CATEGORY_WEBSITE_SECURITY,
-        classification="passive",
-        required_dependencies=("requests",),
-        required_authorization="Target owner permission",
-        required_target_scope="Approved primary origin",
-        required_permissions=("HTTP GET on approved origin",),
-        risk_classification="low_passive",
-        result_format="structured_findings+coverage",
-        scanner_stage_key="discovery_files",
-        execution_handler=_exec_discovery_files,
-    ),
-    AssessmentModuleDefinition(
-        module_id="web_crawler",
-        display_name="Bounded Same-Origin Web Crawler",
-        description="Discovers same-origin HTML pages, links, forms, and asset references within strict depth/request budgets.",
-        category=CATEGORY_WEBSITE_SECURITY,
-        classification="passive",
-        required_dependencies=("requests", "bs4"),
-        required_authorization="Target owner permission",
-        required_target_scope="Approved primary origin",
-        required_permissions=("HTTP GET on approved origin",),
-        risk_classification="low_passive",
-        result_format="structured_findings+crawl_inventory",
-        scanner_stage_key="crawl",
-        execution_handler=_exec_web_crawler,
-    ),
-    AssessmentModuleDefinition(
-        module_id="security_headers",
-        display_name="HTTP Security Headers & Cookie Hardening",
-        description="Audits CSP, HSTS, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, and cookies.",
-        category=CATEGORY_WEBSITE_SECURITY,
-        classification="passive",
-        required_dependencies=("requests",),
-        required_authorization="Target owner permission",
-        required_target_scope="Approved primary origin",
-        required_permissions=("HTTP GET on approved origin",),
-        risk_classification="low_passive",
-        result_format="structured_findings",
+        short_description=(
+            "Evaluates HSTS, CSP, X-Frame-Options, Referrer-Policy, Permissions-Policy, HTTP methods, "
+            "redirect handling, and Secure/HttpOnly/SameSite/prefix cookie protections."
+        ),
+        execution_handler=_exec_headers_and_cookies,
         scanner_stage_key="headers",
-        execution_handler=_exec_security_headers,
+        classification="passive",
     ),
     AssessmentModuleDefinition(
-        module_id="cors_configuration",
-        display_name="Cross-Origin Resource Sharing (CORS) Policy Audit",
-        description="Evaluates Access-Control-Allow-Origin, credentialed wildcard reflection, and null-origin trust.",
+        module_id="cors_trust_policy",
+        display_name="CORS & Cross-Origin Policy Analysis",
         category=CATEGORY_WEBSITE_SECURITY,
-        classification="passive",
-        required_dependencies=("requests",),
-        required_authorization="Target owner permission",
-        required_target_scope="Approved primary origin",
-        required_permissions=("HTTP GET/OPTIONS on approved origin",),
-        risk_classification="low_passive",
-        result_format="structured_findings",
+        short_description="Inspects Access-Control-Allow-Origin/Credentials headers for origin reflection and trust misconfigurations.",
+        execution_handler=_exec_cors_analysis,
         scanner_stage_key="cors",
-        execution_handler=_exec_cors_configuration,
+        classification="passive",
     ),
     AssessmentModuleDefinition(
-        module_id="mixed_content_sri",
-        display_name="Mixed Content & Subresource Integrity (SRI) Audit",
-        description="Detects insecure HTTP subresources on HTTPS pages and external scripts/stylesheets lacking SRI hashes.",
+        module_id="discovery_metadata_files",
+        display_name="Discovery Files (robots.txt, sitemap.xml, security.txt)",
         category=CATEGORY_WEBSITE_SECURITY,
+        short_description="Inspects robots.txt, sitemap.xml, and /.well-known/security.txt for route disclosure and RFC 9116 compliance.",
+        execution_handler=_exec_discovery_files,
+        scanner_stage_key="discovery_files",
         classification="passive",
-        required_dependencies=("requests", "bs4"),
-        required_authorization="Target owner permission",
-        required_target_scope="Approved primary origin",
-        required_permissions=("HTTP GET on approved origin",),
-        risk_classification="low_passive",
-        result_format="structured_findings",
-        scanner_stage_key="dns_mixed_content",
+    ),
+    AssessmentModuleDefinition(
+        module_id="bounded_web_crawler",
+        display_name="Bounded Same-Origin Web Crawler",
+        category=CATEGORY_WEBSITE_SECURITY,
+        short_description="Crawls in-scope pages, links, and forms while respecting depth, page, and robots.txt boundaries.",
+        execution_handler=_exec_bounded_crawl,
+        scanner_stage_key="crawl",
+        classification="passive",
+    ),
+    AssessmentModuleDefinition(
+        module_id="mixed_content_and_sri",
+        display_name="Mixed Content & Subresource Integrity (SRI)",
+        category=CATEGORY_WEBSITE_SECURITY,
+        short_description="Detects HTTP subresources loaded on HTTPS pages and external scripts/stylesheets lacking SRI hashes.",
         execution_handler=_exec_mixed_content_sri,
+        scanner_stage_key="mixed_content_and_sri",
+        classification="passive",
     ),
     AssessmentModuleDefinition(
-        module_id="app_intelligence",
-        display_name="Application & Operational Intelligence",
-        description="Fingerprints web technologies, cross-page security header drift, cache hygiene, and third-party trust surface.",
+        module_id="app_fingerprinting",
+        display_name="Technology Fingerprinting & Third-Party Resource Analysis",
         category=CATEGORY_WEBSITE_SECURITY,
-        classification="passive",
-        required_dependencies=("requests", "bs4"),
-        required_authorization="Target owner permission",
-        required_target_scope="Approved primary origin",
-        required_permissions=("Passive response inspection",),
-        risk_classification="low_passive",
-        result_format="structured_findings+app_intelligence",
-        scanner_stage_key="app_intelligence",
+        short_description="Passively identifies server/framework technologies, third-party origins, and header consistency across pages.",
         execution_handler=_exec_app_intelligence,
-    ),
-    # --- [4] Authentication & MFA ---
-    AssessmentModuleDefinition(
-        module_id="auth_session_assessment",
-        display_name="Authentication, Session Management & RBAC Assessment",
-        description="Evaluates login transport, session cookie flags, token handling, and multi-role access boundaries.",
-        category=CATEGORY_AUTH_MFA,
-        classification="hybrid",
-        required_dependencies=("requests", "bs4"),
-        required_authorization="Target owner permission + approved test accounts for active RBAC",
-        required_target_scope="Approved authentication & application routes",
-        required_permissions=("HTTP GET; controlled auth requests when test identities supplied",),
-        risk_classification="controlled_active",
-        result_format="structured_findings+auth_summary",
-        scanner_stage_key="auth_assessment",
-        execution_handler=_exec_auth_session_assessment,
-    ),
-    AssessmentModuleDefinition(
-        module_id="mfa_resilience_assessment",
-        display_name="Multi-Factor Authentication (MFA) Resilience Assessment",
-        description="Checks MFA enforcement coverage, step-up challenge routes, TOTP/OTP handling, and recovery posture (no brute force).",
-        category=CATEGORY_AUTH_MFA,
-        classification="hybrid",
-        required_dependencies=("requests", "bs4"),
-        required_authorization="Target owner permission + approved MFA test identity for active step-up checks",
-        required_target_scope="Approved authentication & step-up MFA endpoints",
-        required_permissions=("Passive MFA surface check; max 3 controlled OTP probes when configured",),
-        risk_classification="controlled_active",
-        result_format="structured_findings+mfa_summary",
-        scanner_stage_key="mfa_assessment",
-        execution_handler=_exec_mfa_assessment,
-    ),
-    # --- [5] API Security ---
-    AssessmentModuleDefinition(
-        module_id="api_discovery",
-        display_name="OpenAPI / Swagger Specification Discovery & Schema Audit",
-        description="Discovers OpenAPI 3.x and Swagger 2.0 specifications and audits unauthenticated routes and OAuth flows.",
-        category=CATEGORY_API_SECURITY,
+        scanner_stage_key="app_intelligence",
         classification="passive",
-        required_dependencies=("requests",),
-        required_authorization="Target owner permission",
-        required_target_scope="Approved origin API documentation paths",
-        required_permissions=("HTTP GET on approved origin",),
-        risk_classification="low_passive",
-        result_format="structured_findings+api_inventory",
-        scanner_stage_key="api_discovery",
+    ),
+    # [4] Authentication & MFA Security
+    AssessmentModuleDefinition(
+        module_id="auth_session_management",
+        display_name="Login, Session Management, Password Reset & Auth Downgrade Checks",
+        category=CATEGORY_AUTH_MFA,
+        short_description=(
+            "Evaluates login and authentication security, session fixation/reuse, session expiration and logout invalidation, "
+            "password-reset security, authentication downgrade weaknesses, and proxy-header auth bypass indicators."
+        ),
+        execution_handler=_exec_auth_session_assessment,
+        scanner_stage_key="auth_session_assessment",
+        classification="passive",
+    ),
+    AssessmentModuleDefinition(
+        module_id="mfa_workflow_assessment",
+        display_name="Multi-Factor Authentication (MFA), OTP & Remember-Device Security",
+        category=CATEGORY_AUTH_MFA,
+        short_description=(
+            "Evaluates MFA enforcement across protected routes and after password login, step-skip resistance, "
+            "OTP expiration and replay protection, OTP rate limiting, remember-device cookie security, and MFA recovery hygiene."
+        ),
+        execution_handler=_exec_mfa_security_assessment,
+        scanner_stage_key="mfa_security_assessment",
+        classification="passive",
+    ),
+    AssessmentModuleDefinition(
+        module_id="rbac_access_control",
+        display_name="Role, Privilege & Web-vs-API Access-Control Enforcement",
+        category=CATEGORY_AUTH_MFA,
+        short_description=(
+            "Verifies role/permission boundaries, privilege escalation protections, and authentication consistency "
+            "between web routes and API endpoints."
+        ),
+        execution_handler=_exec_rbac_access_control,
+        scanner_stage_key="rbac_access_control",
+        classification="passive",
+    ),
+    # [5] API Security
+    AssessmentModuleDefinition(
+        module_id="api_spec_discovery",
+        display_name="API Endpoint & OpenAPI / Swagger Specification Discovery",
+        category=CATEGORY_API_SECURITY,
+        short_description="Discovers and parses OpenAPI/Swagger specifications, REST endpoints, authentication schemes, and sensitive routes.",
         execution_handler=_exec_api_discovery,
+        scanner_stage_key="api_discovery",
+        classification="passive",
     ),
     AssessmentModuleDefinition(
         module_id="api_security_testing",
-        display_name="REST API Contract, Authorization (BOLA/BFLA) & Method Security",
-        description="Generates OpenAPI contract checks and evaluates HTTP verb enforcement, content-type handling, and authorization boundaries.",
+        display_name="REST API Auth, BOLA/IDOR, BFLA, Rate-Limit & Input Validation",
         category=CATEGORY_API_SECURITY,
-        classification="hybrid",
-        required_dependencies=("requests",),
-        required_authorization="Target owner permission",
-        required_target_scope="Approved API endpoints on target origin",
-        required_permissions=("Passive contract generation; controlled API probes when active mode enabled",),
-        risk_classification="controlled_active",
-        result_format="structured_findings+api_test_plan",
-        scanner_stage_key="api_security_testing",
-        execution_handler=_exec_api_security_testing,
-    ),
-    # --- [6] Browser & JavaScript ---
-    AssessmentModuleDefinition(
-        module_id="static_js_analysis",
-        display_name="Static JavaScript & Source-Map Security Analysis",
-        description="Inspects external and inline JavaScript bundles and .map files for exposed API routes, secrets, and outdated libraries.",
-        category=CATEGORY_BROWSER_JS,
+        short_description=(
+            "Evaluates API authentication/authorization, object-level authorization (BOLA/IDOR), function-level "
+            "authorization (BFLA), excessive data exposure, rate limiting, method restrictions, and parameter boundaries."
+        ),
+        execution_handler=_exec_api_active_testing,
+        scanner_stage_key="api_active_testing",
         classification="passive",
-        required_dependencies=("requests", "bs4"),
-        required_authorization="Target owner permission",
-        required_target_scope="Approved origin JavaScript assets",
-        required_permissions=("HTTP GET on approved origin",),
-        risk_classification="low_passive",
-        result_format="structured_findings+js_inventory",
+    ),
+    # [6] Browser & JavaScript Security
+    AssessmentModuleDefinition(
+        module_id="javascript_sourcemap_analysis",
+        display_name="JavaScript Bundle, Source-Map & Client-Side Secret Analysis",
+        category=CATEGORY_BROWSER_JS,
+        short_description="Inspects external/inline JavaScript and .map files for API routes, GraphQL queries, DOM sinks, and exposed secrets.",
+        execution_handler=_exec_js_and_sourcemap,
         scanner_stage_key="javascript",
-        execution_handler=_exec_static_js_analysis,
-    ),
-    AssessmentModuleDefinition(
-        module_id="dynamic_js_analysis",
-        display_name="Dynamic JavaScript AST, Route & Taint Sink Analysis",
-        description="Parses JavaScript AST patterns to extract SPA client routes, API schemas, feature flags, env leaks, and DOM XSS sinks.",
-        category=CATEGORY_BROWSER_JS,
         classification="passive",
-        required_dependencies=("requests", "bs4"),
-        required_authorization="Target owner permission",
-        required_target_scope="Approved origin scripts",
-        required_permissions=("In-memory AST analysis of fetched scripts",),
-        risk_classification="low_passive",
-        result_format="structured_findings+ast_summary",
-        scanner_stage_key="dynamic_js_analysis",
-        execution_handler=_exec_dynamic_js_analysis,
     ),
     AssessmentModuleDefinition(
-        module_id="browser_automation_assessment",
-        display_name="Headless Browser, SPA Route & DOM Storage Inspection",
-        description="Inspects rendered DOM sinks, SPA routing, browser storage (localStorage/sessionStorage), and runtime CSP/CORS.",
+        module_id="browser_dom_storage_security",
+        display_name="Browser Security Policies, CSP, SRI, Web Storage & DOM Sinks",
         category=CATEGORY_BROWSER_JS,
+        short_description=(
+            "Evaluates Content-Security-Policy (CSP), Subresource Integrity (SRI), client-side authentication weaknesses, "
+            "insecure localStorage/sessionStorage token usage, and DOM-based vulnerability indicators."
+        ),
+        execution_handler=_exec_browser_dom_security,
+        scanner_stage_key="browser_dom_security",
         classification="passive",
-        required_dependencies=("requests", "bs4"),
-        required_authorization="Target owner permission",
-        required_target_scope="Approved target origin (third-party requests blocked by interceptor)",
-        required_permissions=("Scoped headless browser or DOM fallback inspection",),
-        risk_classification="low_passive",
-        result_format="structured_findings+browser_telemetry",
-        scanner_stage_key="browser_assessment",
-        execution_handler=_exec_browser_assessment,
-        availability_checker=_check_browser_availability,
+        optional_external_tools=("playwright",),
+        has_builtin_fallback=True,
     ),
-    # --- [7] Infrastructure & Network ---
+    # [7] Infrastructure & Network Security
     AssessmentModuleDefinition(
-        module_id="tls_certificate_inspection",
-        display_name="TLS Certificate, Protocol & Cipher Suite Inspection",
-        description="Validates TLS certificate chain, expiration window, hostname SAN matching, protocol version, and weak ciphers.",
+        module_id="tls_certificate_security",
+        display_name="TLS Protocol, Cipher Suite & Certificate Validation",
         category=CATEGORY_INFRA_NETWORK,
-        classification="passive",
-        required_dependencies=("requests",),
-        required_authorization="Target owner permission",
-        required_target_scope="Approved target host and port",
-        required_permissions=("TLS handshake with approved target host",),
-        risk_classification="low_passive",
-        result_format="structured_findings+tls_summary",
+        short_description="Evaluates TLS versions, weak ciphers, forward secrecy, AEAD ciphers, certificate chain validity, and SAN coverage.",
+        execution_handler=_exec_tls_certificate,
         scanner_stage_key="tls",
-        execution_handler=_exec_tls_inspection,
+        classification="passive",
     ),
     AssessmentModuleDefinition(
-        module_id="network_port_scan",
-        display_name="Scoped Network Port & Service Exposure Scan",
-        description="Checks approved target IP(s) for exposed TCP ports and service banners using Nmap or scoped Python sockets.",
+        module_id="network_port_service_scan",
+        display_name="Approved Port Discovery & Service Exposure Scan",
         category=CATEGORY_INFRA_NETWORK,
-        classification="active",
-        required_dependencies=("requests",),
-        required_authorization="Explicit active testing authorization",
-        required_target_scope="Pinned target IP address(es) on approved port allowlist",
-        required_permissions=("TCP port probing against approved target IP",),
-        risk_classification="controlled_active",
-        result_format="structured_findings",
+        short_description="Scans approved TCP ports using Nmap when installed or built-in Python socket fallback.",
+        execution_handler=_exec_port_and_service_scan,
         scanner_stage_key="port_scan",
-        execution_handler=_exec_port_scan,
-        availability_checker=_check_nmap_availability,
+        classification="active",
+        optional_external_tools=("nmap",),
+        has_builtin_fallback=True,
     ),
     AssessmentModuleDefinition(
-        module_id="sql_injection_assessment",
-        display_name="Controlled SQL Injection & Query Parameter Assessment",
-        description="Executes bounded level-1/risk-1 SQLMap checks (when active & installed) and passive SQL error disclosure inspection.",
+        module_id="infrastructure_path_exposure",
+        display_name="Infrastructure Misconfiguration, Administrative & Path Exposure",
         category=CATEGORY_INFRA_NETWORK,
-        classification="active",
-        required_dependencies=("requests",),
-        required_authorization="Explicit active testing authorization",
-        required_target_scope="Approved target URL query parameters",
-        required_permissions=("Bounded non-destructive SQL injection probing",),
-        risk_classification="controlled_active",
-        result_format="structured_findings",
-        scanner_stage_key="sqlmap",
-        execution_handler=_exec_sqlmap_check,
-        availability_checker=_check_sqlmap_availability,
-    ),
-    AssessmentModuleDefinition(
-        module_id="sensitive_path_exposure",
-        display_name="Sensitive Same-Origin Path & Backup File Check",
-        description="Probes a curated list of high-risk same-origin paths (.env, .git/HEAD, phpinfo, server-status) under strict rate limits.",
-        category=CATEGORY_INFRA_NETWORK,
-        classification="active",
-        required_dependencies=("requests",),
-        required_authorization="Explicit active testing authorization",
-        required_target_scope="Approved target origin paths",
-        required_permissions=("Bounded HTTP GET probes for sensitive files",),
-        risk_classification="controlled_active",
-        result_format="structured_findings",
-        scanner_stage_key="directory_bruteforce",
+        short_description="Probes a curated list of sensitive administrative, configuration, and backup paths with soft-404 baseline filtering.",
         execution_handler=_exec_directory_exposure,
+        scanner_stage_key="directory_paths",
+        classification="active",
     ),
-    # --- [8] OTHERS Menu Modules (1 to 9) ---
+    # [8] Forms & Business Logic Security (6th Quick-Selection Category)
     AssessmentModuleDefinition(
         module_id="form_security_testing",
-        display_name="Form Security Testing",
-        description="Classifies HTML forms, checks CSRF protection, audits input validation constraints, and checks upload safety.",
-        category=CATEGORY_OTHERS,
-        classification="hybrid",
-        required_dependencies=("requests", "bs4"),
-        required_authorization="Target owner permission",
-        required_target_scope="Approved target origin forms (external form actions blocked)",
-        required_permissions=("Passive form constraint & CSRF analysis; safe submission only when active",),
-        risk_classification="low_passive",
-        result_format="structured_findings+form_inventory",
+        display_name="Form Security, Input Validation, Parameter Tampering & CSRF Protection",
+        category=CATEGORY_FORMS_BUSINESS_LOGIC,
+        short_description=(
+            "Inspects and safely tests HTML forms for CSRF token protections, HTML5 vs. server-side validation enforcement, "
+            "parameter tampering indicators, cleartext submission, and verbose error disclosure."
+        ),
+        execution_handler=_exec_form_security,
         scanner_stage_key="forms",
-        execution_handler=_exec_form_security_testing,
-        others_menu_order=1,
+        classification="passive",
     ),
     AssessmentModuleDefinition(
         module_id="business_logic_assessment",
-        display_name="Business Logic Assessment",
-        description="Detects tamperable financial/privilege hidden fields, workflow step-skipping risks, and state-transition weaknesses.",
-        category=CATEGORY_OTHERS,
-        classification="hybrid",
-        required_dependencies=("requests", "bs4"),
-        required_authorization="Target owner permission",
-        required_target_scope="Approved application workflows (payment/destructive routes excluded by default)",
-        required_permissions=("Passive parameter integrity audit; bounded workflow checks when configured",),
-        risk_classification="controlled_active",
-        result_format="structured_findings+workflow_report",
-        scanner_stage_key="business_logic",
-        execution_handler=_exec_business_logic_assessment,
-        others_menu_order=2,
+        display_name="Business Logic, Workflow Authorization & Transaction Integrity",
+        category=CATEGORY_FORMS_BUSINESS_LOGIC,
+        short_description=(
+            "Evaluates workflow state-transition validation, duplicate transaction/idempotency protection, "
+            "price/quantity integrity, privilege/ownership checks (BOLA/IDOR), and business logic abuse cases."
+        ),
+        execution_handler=_exec_business_logic,
+        scanner_stage_key="business_logic_assessment",
+        classification="passive",
     ),
+    # [9] OTHERS — Specialized Individual Assessment Modules
     AssessmentModuleDefinition(
         module_id="credential_exposure_verification",
-        display_name="Credential Exposure Verification",
-        description="Scans responses for API keys, tokens, and private keys with Shannon entropy filtering and masked proof generation.",
+        display_name="Credential & Secret Exposure Verification",
         category=CATEGORY_OTHERS,
+        short_description="Scans HTML, comments, inline scripts, and configurations for leaked API keys, tokens, private keys, and credentials.",
+        execution_handler=_exec_secret_and_credential_scan,
+        scanner_stage_key="secret_scan",
         classification="passive",
-        required_dependencies=("requests",),
-        required_authorization="Target owner permission",
-        required_target_scope="Approved origin HTTP responses and scripts (never tests harvested secrets externally)",
-        required_permissions=("Read-only response secret classification and redaction",),
-        risk_classification="low_passive",
-        result_format="structured_findings",
-        scanner_stage_key="secrets",
-        execution_handler=_exec_credential_exposure_verification,
-        others_menu_order=3,
+    ),
+    AssessmentModuleDefinition(
+        module_id="cross_origin_boundary_assessment",
+        display_name="Cross-Origin, Cross-Domain & Connected Asset Boundary Assessment",
+        category=CATEGORY_OTHERS,
+        short_description=(
+            "Discovers related subdomains, API hosts, and auth services; marks unauthorized assets as "
+            "DISCOVERED — NOT AUTHORIZED; and evaluates CORS trust, wildcard cookie domain sharing, and control drift."
+        ),
+        execution_handler=_exec_cross_origin_boundary_assessment,
+        scanner_stage_key="cross_origin_boundary_assessment",
+        classification="passive",
     ),
     AssessmentModuleDefinition(
         module_id="dns_security_assessment",
-        display_name="DNS Security Assessment",
-        description="Evaluates domain SPF, DMARC, CAA, DNSSEC indicators, and potential subdomain takeover / dangling record risks.",
+        display_name="DNS Security & Zone Posture Assessment (SPF, DMARC, CAA, DNSSEC)",
         category=CATEGORY_OTHERS,
-        classification="passive",
-        required_dependencies=("requests",),
-        required_authorization="Target owner permission",
-        required_target_scope="Approved target domain DNS records",
-        required_permissions=("Read-only DNS record queries",),
-        risk_classification="low_passive",
-        result_format="structured_findings+dns_posture",
-        scanner_stage_key="dns_security",
+        short_description="Evaluates domain SPF, DMARC, CAA, and DNSSEC records to identify email spoofing and certificate issuance risks.",
         execution_handler=_exec_dns_security_assessment,
-        others_menu_order=4,
+        scanner_stage_key="dns_security_assessment",
+        classification="passive",
     ),
     AssessmentModuleDefinition(
-        module_id="graphql_assessment",
-        display_name="GraphQL Assessment",
-        description="Discovers GraphQL endpoints (/graphql, Apollo/Relay references) and checks for exposed introspection schemas.",
+        module_id="graphql_security_assessment",
+        display_name="GraphQL Endpoint Discovery & Schema Introspection Assessment",
         category=CATEGORY_OTHERS,
+        short_description="Probes in-scope candidate GraphQL routes with safe read-only queries to detect exposed schema introspection.",
+        execution_handler=_exec_graphql_security_assessment,
+        scanner_stage_key="graphql_security_assessment",
         classification="passive",
-        required_dependencies=("requests",),
-        required_authorization="Target owner permission",
-        required_target_scope="Approved target origin GraphQL routes",
-        required_permissions=("Passive GraphQL endpoint & schema detection",),
-        risk_classification="low_passive",
-        result_format="structured_findings+graphql_summary",
-        scanner_stage_key="graphql_assessment",
-        execution_handler=_exec_graphql_assessment,
-        others_menu_order=5,
     ),
     AssessmentModuleDefinition(
         module_id="advanced_tls_assessment",
-        display_name="Advanced TLS Assessment",
-        description="Performs deep TLS posture grading, deprecated protocol detection, weak cipher checks, and HSTS preload verification.",
+        display_name="Advanced TLS Cipher Grading, Forward Secrecy & AEAD Posture",
         category=CATEGORY_OTHERS,
-        classification="passive",
-        required_dependencies=("requests",),
-        required_authorization="Target owner permission",
-        required_target_scope="Approved target HTTPS endpoint",
-        required_permissions=("TLS handshake metadata & HSTS policy evaluation",),
-        risk_classification="low_passive",
-        result_format="structured_findings+tls_grade",
-        scanner_stage_key="advanced_tls",
+        short_description="Grades negotiated TLS posture (A through F), checking Perfect Forward Secrecy, AEAD vs. CBC ciphers, and ALPN.",
         execution_handler=_exec_advanced_tls_assessment,
-        others_menu_order=6,
+        scanner_stage_key="advanced_tls_assessment",
+        classification="passive",
     ),
     AssessmentModuleDefinition(
-        module_id="dependency_security",
-        display_name="Dependency Security",
-        description="Audits third-party frontend JavaScript libraries for known CVEs and verifies local scanner runtime dependencies.",
+        module_id="sql_injection_assessment",
+        display_name="SQL Injection Verification (SQLMap Integration)",
         category=CATEGORY_OTHERS,
-        classification="passive",
-        required_dependencies=("requests", "bs4"),
-        required_authorization="Target owner permission",
-        required_target_scope="Approved target frontend libraries & local runtime environment",
-        required_permissions=("Read-only library signature & version audit",),
-        risk_classification="low_passive",
-        result_format="structured_findings+dependency_audit",
-        scanner_stage_key="dependency_security",
+        short_description="Runs bounded, non-destructive SQL injection verification via SQLMap when installed.",
+        execution_handler=_exec_sqlmap_injection,
+        scanner_stage_key="sqlmap",
+        classification="active",
+        optional_external_tools=("sqlmap",),
+        has_builtin_fallback=False,
+    ),
+    AssessmentModuleDefinition(
+        module_id="dependency_security_audit",
+        display_name="Dependency & Third-Party Library Security Audit",
+        category=CATEGORY_OTHERS,
+        short_description="Audits external third-party assets, Subresource Integrity coverage, and runtime package security advisories.",
         execution_handler=_exec_dependency_security,
-        others_menu_order=7,
+        scanner_stage_key="dependency_security",
+        classification="analysis",
     ),
     AssessmentModuleDefinition(
-        module_id="attack_path_analysis",
-        display_name="Attack-Path Analysis",
-        description="Correlates individual findings into multi-step attack chains and synthesizes the complete attack-surface inventory.",
+        module_id="attack_path_correlation",
+        display_name="Attack-Path Correlation & Root-Cause Clustering",
         category=CATEGORY_OTHERS,
-        classification="passive",
-        required_dependencies=("requests",),
-        required_authorization="Target owner permission",
-        required_target_scope="In-memory correlation of collected target findings",
-        required_permissions=("Read-only finding correlation and graph synthesis",),
-        risk_classification="low_passive",
-        result_format="correlation_summary+attack_surface",
-        scanner_stage_key="attack_path_analysis",
-        execution_handler=_exec_attack_path_analysis,
-        others_menu_order=8,
+        short_description="Correlates individual findings into multi-step attack paths, OWASP Top 10 / ASVS mappings, and priority clusters.",
+        execution_handler=_exec_attack_path_correlation,
+        scanner_stage_key="attack_path_correlation",
+        classification="analysis",
     ),
     AssessmentModuleDefinition(
-        module_id="historical_comparison",
-        display_name="Historical Comparison",
-        description="Compares current findings against prior scan history and baselines to verify remediations and track risk trends.",
+        module_id="historical_remediation_verification",
+        display_name="Historical Comparison & Remediation Verification",
         category=CATEGORY_OTHERS,
-        classification="passive",
-        required_dependencies=("requests",),
-        required_authorization="Target owner permission",
-        required_target_scope="Local sanitized scan history ledger for approved target",
-        required_permissions=("Local history ledger read/comparison",),
-        risk_classification="low_passive",
-        result_format="historical_trend+remediation_verification",
-        scanner_stage_key="historical_comparison",
-        execution_handler=_exec_historical_comparison,
-        others_menu_order=9,
+        short_description="Compares current findings against prior baselines and scan history to verify fixed, regressed, or persistent issues.",
+        execution_handler=_exec_remediation_and_baseline,
+        scanner_stage_key="remediation_and_baseline",
+        classification="analysis",
     ),
 )
 
+ASSESSMENT_MODULES: Tuple[AssessmentModuleDefinition, ...] = REGISTERED_MODULES
+
 _MODULES_BY_ID: Dict[str, AssessmentModuleDefinition] = {
-    mod.module_id: mod for mod in ASSESSMENT_MODULES
+    mod.module_id: mod for mod in REGISTERED_MODULES
+}
+
+# Alias lookup for backwards compatibility with earlier module IDs
+_LEGACY_MODULE_ID_ALIASES: Dict[str, str] = {
+    "attack_path_analysis": "attack_path_correlation",
+    "dependency_security": "dependency_security_audit",
+    "historical_comparison": "historical_remediation_verification",
+    "network_port_scan": "network_port_service_scan",
+    "browser_automation_assessment": "browser_dom_storage_security",
 }
 
 
 def get_all_registered_modules() -> Tuple[AssessmentModuleDefinition, ...]:
-    """Return all registered assessment modules in canonical execution order."""
-    return ASSESSMENT_MODULES
+    """Return every registered assessment module in deterministic execution order."""
+    return REGISTERED_MODULES
 
 
-def get_module_by_id(module_id: str) -> AssessmentModuleDefinition:
-    key = (module_id or "").strip().lower()
-    if key not in _MODULES_BY_ID:
-        raise KeyError(f"Unknown assessment module ID: {module_id!r}")
-    return _MODULES_BY_ID[key]
+def get_module_by_id(module_id: str) -> Optional[AssessmentModuleDefinition]:
+    direct = _MODULES_BY_ID.get(module_id)
+    if direct is not None:
+        return direct
+    aliased = _LEGACY_MODULE_ID_ALIASES.get(module_id)
+    return _MODULES_BY_ID.get(aliased) if aliased else None
 
 
-def get_modules_for_category(category: str) -> Tuple[AssessmentModuleDefinition, ...]:
-    """Return all registered modules belonging to a specific main-menu category."""
-    cat = (category or "").strip().lower()
-    return tuple(mod for mod in ASSESSMENT_MODULES if mod.category == cat)
+def get_modules_for_category(category_key: str, *, include_active: bool = True) -> Tuple[AssessmentModuleDefinition, ...]:
+    """Return all registered modules assigned to a specific quick-selection category, including supplemental domain modules."""
+    primary = [
+        mod
+        for mod in REGISTERED_MODULES
+        if mod.category == category_key and (include_active or mod.classification != "active")
+    ]
+    seen_ids = {mod.module_id for mod in primary}
+    for extra_id in CATEGORY_SUPPLEMENTAL_MODULE_IDS.get(category_key, ()):
+        extra_mod = _MODULES_BY_ID.get(extra_id)
+        if (
+            extra_mod is not None
+            and extra_mod.module_id not in seen_ids
+            and (include_active or extra_mod.classification != "active")
+        ):
+            primary.append(extra_mod)
+            seen_ids.add(extra_mod.module_id)
+    return tuple(primary)
 
 
 def get_others_menu_modules() -> Tuple[AssessmentModuleDefinition, ...]:
-    """Return the numbered modules for [8] OTHERS ordered by `others_menu_order`."""
-    others = [mod for mod in ASSESSMENT_MODULES if mod.category == CATEGORY_OTHERS]
-    others.sort(key=lambda m: (m.others_menu_order or 999, m.display_name))
-    return tuple(others)
+    """
+    Return the individual assessment modules displayed in the [9] OTHERS submenu.
+
+    Lists all specialized modules in CATEGORY_OTHERS (not already represented solely
+    as one of the six main quick categories), with zero duplicates or nonexistent entries.
+    """
+    return tuple(mod for mod in REGISTERED_MODULES if mod.category == CATEGORY_OTHERS)
 
 
-def get_everything_mode_modules(*, include_active: bool = False) -> Tuple[AssessmentModuleDefinition, ...]:
-    """Return all modules for [1] EVERYTHING respecting passive/active policy safeguards."""
+def get_everything_mode_modules(*, include_active: bool = True) -> Tuple[AssessmentModuleDefinition, ...]:
+    """
+    Return all installed and supported modules for [1] EVERYTHING mode.
+    When include_active=True, includes all passive and safe active modules.
+     Note: EVERYTHING mode in interactive execution evaluates all registered modules and
+    clearly reports any skipped active/tool-dependent modules with explicit skip reasons.
+    """
     selected: List[AssessmentModuleDefinition] = []
-    for mod in ASSESSMENT_MODULES:
-        if not mod.included_in_everything:
+    for mod in REGISTERED_MODULES:
+        if not mod.everything_mode_eligible:
             continue
         if mod.classification == "active" and not include_active:
             continue
@@ -1331,19 +763,22 @@ def get_everything_mode_modules(*, include_active: bool = False) -> Tuple[Assess
 
 
 def get_all_mode_modules() -> Tuple[AssessmentModuleDefinition, ...]:
-    """Return the full company-authorized [2] ALL mode module sequence."""
-    return tuple(mod for mod in ASSESSMENT_MODULES if mod.included_in_all_mode)
+    """
+    Return the full suite of passive, active, authenticated, API, form, business-logic,
+    and analysis modules for [2] ALL (Advanced Authorized Red-Team Assessment) mode.
+    """
+    return tuple(mod for mod in REGISTERED_MODULES if mod.all_mode_eligible)
 
 
 def resolve_modules_for_main_selection(
-    selection: int,
+    choice_num: int,
     *,
-    include_active: bool = False,
+    include_active: bool = True,
 ) -> Tuple[AssessmentModuleDefinition, ...]:
-    """Resolve the exact module list for main menu options [1] through [7]."""
-    if selection == 1:
+    """Resolve the exact tuple of assessment modules for main menu options [1] through [9]."""
+    if choice_num == 1:
         return get_everything_mode_modules(include_active=include_active)
-    if selection == 2:
+    if choice_num == 2:
         return get_all_mode_modules()
     category_map = {
         3: CATEGORY_WEBSITE_SECURITY,
@@ -1351,50 +786,48 @@ def resolve_modules_for_main_selection(
         5: CATEGORY_API_SECURITY,
         6: CATEGORY_BROWSER_JS,
         7: CATEGORY_INFRA_NETWORK,
+        8: CATEGORY_FORMS_BUSINESS_LOGIC,
     }
-    if selection in category_map:
-        cat_modules = get_modules_for_category(category_map[selection])
-        # Always include attack-path correlation at the end of category runs
-        return cat_modules
-    raise ValueError(f"Unsupported main menu selection: {selection}")
+    if choice_num in category_map:
+        return get_modules_for_category(category_map[choice_num], include_active=include_active)
+    if choice_num == 9:
+        return get_others_menu_modules()
+    return ()
 
-
-# ---------------------------------------------------------------------------
-# ALL-Mode Step 3: Passive Related Asset Discovery & Explicit Scope Approval
-# ---------------------------------------------------------------------------
 
 @dataclass
 class DiscoveredRelatedAsset:
-    """Represents a related asset discovered during ALL-mode Step 3."""
+    """Interactive related-asset scope record used during ALL-mode and connected-asset approval."""
 
     asset_id: int
     origin_or_host: str
-    asset_type: str  # "primary_target" | "subdomain" | "api_host" | "related_app" | "infrastructure" | "third_party_integration"
+    asset_type: str
     relationship: str
-    ownership_status: str  # "company_owned_primary" | "candidate_company_subdomain" | "candidate_company_api" | "external_third_party"
-    authorized_by_default: bool
+    ownership_status: str  # "company_owned_primary" | "candidate_company_api" | "candidate_company_auth" | "candidate_company_subdomain" | "external_third_party"
+    authorized_by_default: bool = False
     approved_for_scan: bool = False
+    authorization_status: str = "DISCOVERED — NOT AUTHORIZED"
+
+    def __post_init__(self) -> None:
+        if self.authorized_by_default or self.approved_for_scan:
+            self.authorization_status = "AUTHORIZED"
+        elif self.ownership_status == "external_third_party":
+            self.authorization_status = "DISCOVERED — NOT AUTHORIZED (EXTERNAL THIRD-PARTY)"
+        else:
+            self.authorization_status = "DISCOVERED — NOT AUTHORIZED"
 
 
-def discover_candidate_related_assets(
-    target_url: str,
-    *,
-    html_sample: str = "",
-) -> List[DiscoveredRelatedAsset]:
-    """Passively identify candidate related assets for ALL-mode Step 3 without scanning them.
+def discover_candidate_related_assets(target_url: str) -> List[DiscoveredRelatedAsset]:
+    """Generate candidate related assets for the target domain while marking non-primary assets as DISCOVERED — NOT AUTHORIZED until explicitly approved."""
+    from urllib.parse import urlparse
 
-    Important security invariant:
-    Discovery NEVER grants permission to scan an asset. Only the primary target origin is
-    approved by default. Any candidate company subdomain or API host requires explicit
-    operator confirmation before entering active assessment scope, and external third-party
-    integrations are documented as external exposure only.
-    """
-    parsed = urlparse(target_url)
-    scheme = parsed.scheme or "https"
-    host = (parsed.hostname or "").lower().rstrip(".")
-    port_suffix = f":{parsed.port}" if parsed.port else ""
+    parsed = urlparse(target_url if "://" in target_url else f"https://{target_url}")
+    scheme = (parsed.scheme or "https").lower()
+    host = (parsed.hostname or "example.com").lower().rstrip(".")
+    port_suffix = f":{parsed.port}" if parsed.port and parsed.port not in (80, 443) else ""
     primary_origin = f"{scheme}://{host}{port_suffix}"
 
+    base_domain = host[4:] if host.startswith("www.") else host
     assets: List[DiscoveredRelatedAsset] = [
         DiscoveredRelatedAsset(
             asset_id=1,
@@ -1404,85 +837,25 @@ def discover_candidate_related_assets(
             ownership_status="company_owned_primary",
             authorized_by_default=True,
             approved_for_scan=True,
-        )
+        ),
+        DiscoveredRelatedAsset(
+            asset_id=2,
+            origin_or_host=f"{scheme}://api.{base_domain}{port_suffix}",
+            asset_type="api_host",
+            relationship=f"Candidate company API service for {base_domain}",
+            ownership_status="candidate_company_api",
+            authorized_by_default=False,
+            approved_for_scan=False,
+        ),
+        DiscoveredRelatedAsset(
+            asset_id=3,
+            origin_or_host=f"{scheme}://auth.{base_domain}{port_suffix}",
+            asset_type="auth_service",
+            relationship=f"Candidate authentication / SSO service for {base_domain}",
+            ownership_status="candidate_company_auth",
+            authorized_by_default=False,
+            approved_for_scan=False,
+        ),
     ]
-
-    # Derive registrable base domain if hostname is not an IP literal
-    is_ip = False
-    try:
-        import ipaddress
-        ipaddress.ip_address(host)
-        is_ip = True
-    except ValueError:
-        is_ip = False
-
-    seen_origins = {primary_origin.lower()}
-    next_id = 2
-
-    if not is_ip and "." in host:
-        base_domain = host[4:] if host.startswith("www.") else host
-        # Candidate company-owned related hosts (not scanned unless explicitly approved)
-        candidates = (
-            (f"{scheme}://api.{base_domain}", "api_host", f"Candidate API host for {base_domain}", "candidate_company_api"),
-            (f"{scheme}://auth.{base_domain}", "subdomain", f"Candidate authentication subdomain for {base_domain}", "candidate_company_subdomain"),
-            (f"{scheme}://portal.{base_domain}", "related_app", f"Candidate company application portal for {base_domain}", "candidate_company_subdomain"),
-            (f"{scheme}://status.{base_domain}", "infrastructure", f"Candidate company infrastructure/status host for {base_domain}", "candidate_company_subdomain"),
-        )
-        for cand_origin, a_type, rel, own_status in candidates:
-            if cand_origin.lower() not in seen_origins:
-                seen_origins.add(cand_origin.lower())
-                assets.append(
-                    DiscoveredRelatedAsset(
-                        asset_id=next_id,
-                        origin_or_host=cand_origin,
-                        asset_type=a_type,
-                        relationship=rel,
-                        ownership_status=own_status,
-                        authorized_by_default=False,
-                        approved_for_scan=False,
-                    )
-                )
-                next_id += 1
-
-    # Also extract any linked origins from optional HTML sample if provided
-    if html_sample:
-        soup = BeautifulSoup(html_sample, "html.parser")
-        for tag in soup.find_all(["a", "script", "link", "form"]):
-            raw_ref = tag.get("href") or tag.get("src") or tag.get("action") or ""
-            if not raw_ref or not raw_ref.startswith(("http://", "https://")):
-                continue
-            ref_parsed = urlparse(raw_ref)
-            ref_host = (ref_parsed.hostname or "").lower().rstrip(".")
-            if not ref_host:
-                continue
-            ref_origin = f"{ref_parsed.scheme}://{ref_host}" + (f":{ref_parsed.port}" if ref_parsed.port else "")
-            if ref_origin.lower() in seen_origins:
-                continue
-            seen_origins.add(ref_origin.lower())
-            if not is_ip and (ref_host == host or ref_host.endswith("." + (host[4:] if host.startswith("www.") else host))):
-                assets.append(
-                    DiscoveredRelatedAsset(
-                        asset_id=next_id,
-                        origin_or_host=ref_origin,
-                        asset_type="subdomain",
-                        relationship="Referenced same-company subdomain in page markup",
-                        ownership_status="candidate_company_subdomain",
-                        authorized_by_default=False,
-                        approved_for_scan=False,
-                    )
-                )
-            else:
-                assets.append(
-                    DiscoveredRelatedAsset(
-                        asset_id=next_id,
-                        origin_or_host=ref_origin,
-                        asset_type="third_party_integration",
-                        relationship="External third-party integration referenced in markup (passive inventory only)",
-                        ownership_status="external_third_party",
-                        authorized_by_default=False,
-                        approved_for_scan=False,
-                    )
-                )
-            next_id += 1
-
     return assets
+

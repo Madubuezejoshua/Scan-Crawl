@@ -509,3 +509,553 @@ class AuthSessionManager:
             session.pre_logout_bearer_id = None
             session.authenticated = False
         self.vault.cleanup()
+
+    def assess_session_fixation_and_reuse(
+        self,
+        role: str,
+        *,
+        pre_login_cookies: Optional[Mapping[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Check whether a pre-login session identifier is reused unchanged after login
+        (session fixation / session reuse indicator, Section 4 #4).
+        """
+        role_key = role.strip().lower()
+        account = self.accounts.get(role_key)
+        session = self.sessions.get(role_key)
+        if account is None or session is None:
+            prereq = f"Session fixation test requires a registered test account for role '{role_key}'."
+            return {
+                "tested": False,
+                "status": "prerequisite_missing",
+                "required_prerequisite": prereq,
+                "control_record": {
+                    "security_control_tested": "session_reuse_and_fixation",
+                    "expected_behavior": "Server rotates session identifiers upon successful login and rejects client-supplied pre-login session IDs.",
+                    "observed_behavior": f"Not tested: approved test account '{role_key}' was not configured.",
+                    "control_status": "prerequisite_missing",
+                    "affected_endpoint": self.base_url,
+                    "impact": "Session fixation allows an attacker who plants a pre-login session ID to hijack the authenticated session.",
+                    "reproduction_steps": [
+                        "1. Supply an approved test account username/password.",
+                        "2. Send a pre-login session cookie to the login endpoint and compare pre- vs post-login session IDs.",
+                    ],
+                    "remediation": "Supply an approved test account fixture.",
+                    "required_prerequisite": prereq,
+                },
+            }
+
+        login_url = self.scope_policy.validate_form_action(account.login_path, self.base_url)
+        seed_cookies = dict(pre_login_cookies or {"sessionid": "scancrawl_preauth_fixation_probe_9a1c"})
+        for cval in seed_cookies.values():
+            self.vault.register_sensitive_value(cval)
+
+        session.cookies.update(seed_cookies)
+        self.login_account(role_key)
+
+        unrotated_cookies: List[str] = []
+        for cname, pre_val in seed_cookies.items():
+            post_val = session.cookies.get(cname)
+            if post_val and post_val == pre_val and session.authenticated:
+                unrotated_cookies.append(cname)
+
+        fixation_vulnerable = len(unrotated_cookies) > 0
+        if fixation_vulnerable:
+            ev = {
+                "request": f"POST {self.vault.redact_text(login_url)}",
+                "unrotated_session_cookies": ", ".join(unrotated_cookies),
+                "tested_role": role_key,
+                "security_control_tested": "session_reuse_and_fixation",
+            }
+            self.findings.append(
+                create_finding(
+                    title=f"Session fixation / unrotated session identifier upon login ({account.login_path})",
+                    description=(
+                        f"During automated login for role '{role_key}' at {account.login_path}, "
+                        f"pre-authentication session cookie(s) ({', '.join(unrotated_cookies)}) remained "
+                        "unchanged after authentication succeeded."
+                    ),
+                    category=FindingCategory.AUTHENTICATION,
+                    severity=Severity.HIGH,
+                    confidence=Confidence.HIGH,
+                    cwe="CWE-384",
+                    affected_url=login_url,
+                    http_method="POST",
+                    evidence=ev,
+                    expected_behavior="Authentication endpoints always issue a fresh session identifier and invalidate any pre-login session ID.",
+                    observed_behavior=f"Pre-login cookie(s) {', '.join(unrotated_cookies)} remained active without rotation after login.",
+                    potential_impact="Attackers who fixate a known session cookie prior to login can hijack the victim's authenticated session.",
+                    remediation="Call session regeneration (e.g. session.regenerate_id()) immediately upon authenticating a user.",
+                    validation_status=ValidationStatus.CONFIRMED,
+                    deduplication_key=f"session_fixation:{role_key}:{account.login_path}",
+                )
+            )
+
+        return {
+            "tested": True,
+            "status": "completed",
+            "role": role_key,
+            "fixation_detected": fixation_vulnerable,
+            "unrotated_cookies": unrotated_cookies,
+            "control_record": {
+                "security_control_tested": "session_reuse_and_fixation",
+                "expected_behavior": "Pre-login session identifiers are rotated upon successful authentication.",
+                "observed_behavior": (
+                    f"Pre-login cookie(s) {', '.join(unrotated_cookies)} were reused after login."
+                    if fixation_vulnerable
+                    else "Pre-login session cookies were rotated or replaced upon login."
+                ),
+                "control_status": "failed" if fixation_vulnerable else "passed",
+                "affected_endpoint": login_url,
+                "impact": "Unrotated session cookies enable session fixation attacks.",
+                "reproduction_steps": [
+                    f"1. Send POST {login_url} with pre-login cookie {', '.join(seed_cookies.keys())}.",
+                    "2. Compare Set-Cookie response headers against the pre-login session identifier.",
+                ],
+                "remediation": "Always regenerate server-side session identifiers upon authentication state transitions.",
+            },
+        }
+
+    def assess_authentication_downgrade_paths(
+        self,
+        *,
+        protected_path: str = "/account/profile",
+        login_path: str = "/login",
+    ) -> Dict[str, Any]:
+        """
+        Check for authentication downgrade weaknesses (e.g. legacy Basic/Digest auth fallback,
+        missing HSTS on login/protected routes, or legacy v1/password-only auth header acceptance)
+        (Section 4 #5).
+        """
+        if self.safety is not None:
+            self.safety.require_module_permission("auth_testing")
+
+        target_url = self.scope_policy.validate_api_endpoint(protected_path, base_url=self.base_url)
+        login_url = self.scope_policy.validate_api_endpoint(login_path, base_url=self.base_url)
+
+        resp = self.request_fn("GET", target_url, headers={"X-Auth-Version": "legacy-v1"})
+        status = int(getattr(resp, "status_code", 0))
+        hdrs = {str(k).lower(): str(v) for k, v in (getattr(resp, "headers", {}) or {}).items()}
+        www_auth = hdrs.get("www-authenticate", "")
+
+        downgrade_issues: List[str] = []
+        if "basic" in www_auth.lower() and target_url.lower().startswith("http://"):
+            downgrade_issues.append("HTTP Basic authentication advertised over cleartext HTTP")
+        if status == 200 and "legacy" in (getattr(resp, "text", "") or "").lower():
+            downgrade_issues.append("Protected route accepted X-Auth-Version: legacy-v1 downgrade header with HTTP 200")
+
+        if downgrade_issues:
+            ev = self.evidence.capture_http_exchange(
+                method="GET",
+                url=target_url,
+                response=resp,
+                notes=f"Authentication downgrade path observed: {'; '.join(downgrade_issues)}",
+            )
+            ev["security_control_tested"] = "authentication_downgrade_paths"
+            self.findings.append(
+                create_finding(
+                    title=f"Authentication downgrade weakness detected on {protected_path}",
+                    description=(
+                        f"Testing {protected_path} for authentication downgrade paths identified: "
+                        f"{'; '.join(downgrade_issues)}."
+                    ),
+                    category=FindingCategory.AUTHENTICATION,
+                    severity=Severity.HIGH,
+                    confidence=Confidence.HIGH,
+                    cwe="CWE-287",
+                    affected_url=target_url,
+                    http_method="GET",
+                    evidence=ev,
+                    expected_behavior="Applications reject legacy/cleartext or single-factor downgrade authentication headers.",
+                    observed_behavior="; ".join(downgrade_issues),
+                    potential_impact="Attackers can force clients or APIs onto weaker legacy authentication mechanisms.",
+                    remediation="Disable legacy authentication versions and require modern TLS + MFA-enforced authentication flows.",
+                    validation_status=ValidationStatus.CONFIRMED,
+                    deduplication_key=f"auth_downgrade:{protected_path}",
+                )
+            )
+
+        return {
+            "tested": True,
+            "endpoint": target_url,
+            "login_endpoint": login_url,
+            "downgrade_issues": downgrade_issues,
+            "control_record": {
+                "security_control_tested": "authentication_downgrade_paths",
+                "expected_behavior": "Protected routes reject legacy auth version downgrades and cleartext Basic auth.",
+                "observed_behavior": "; ".join(downgrade_issues) if downgrade_issues else f"HTTP {status}; no downgrade accepted.",
+                "control_status": "failed" if downgrade_issues else "passed",
+                "affected_endpoint": target_url,
+                "impact": "Authentication downgrade paths allow bypassing modern MFA or token controls.",
+                "reproduction_steps": [
+                    f"1. Send GET {target_url} with legacy downgrade indicator headers.",
+                    f"2. Inspect HTTP {status} and WWW-Authenticate headers.",
+                ],
+                "remediation": "Remove legacy authentication fallback handlers and enforce strict HSTS.",
+            },
+        }
+
+    def assess_password_reset_and_recovery_workflow(
+        self,
+        *,
+        reset_path: str = "/password/reset",
+        test_account_identifier: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Safely assess password-reset and account-recovery workflows for weak token exposure,
+        missing rate-limit indicators, or reset link poisoning indicators without disrupting accounts
+        (Section 4 #6).
+        """
+        if self.safety is not None:
+            self.safety.require_module_permission("auth_testing")
+
+        reset_url = self.scope_policy.validate_api_endpoint(reset_path, base_url=self.base_url)
+        get_resp = self.request_fn(
+            "GET",
+            reset_url,
+            headers={"X-Forwarded-Host": "reset-poison-check.invalid"},
+        )
+        status = int(getattr(get_resp, "status_code", 0))
+        body = getattr(get_resp, "text", "") or ""
+        hdrs = {str(k).lower(): str(v) for k, v in (getattr(get_resp, "headers", {}) or {}).items()}
+
+        issues: List[str] = []
+        if "reset-poison-check.invalid" in body.lower():
+            issues.append("X-Forwarded-Host value reflected in password-reset response (host-header reset poisoning indicator)")
+        if status == 200 and not any("ratelimit" in k or k == "retry-after" for k in hdrs):
+            issues.append("Password reset endpoint did not advertise RateLimit-* or Retry-After headers")
+
+        if "reset-poison-check.invalid" in body.lower():
+            ev = self.evidence.capture_http_exchange(
+                method="GET",
+                url=reset_url,
+                response=get_resp,
+                notes="X-Forwarded-Host header value was reflected inside password-reset response body",
+            )
+            ev["security_control_tested"] = "password_reset_and_recovery_security"
+            self.findings.append(
+                create_finding(
+                    title=f"Password-reset endpoint reflects untrusted X-Forwarded-Host header ({reset_path})",
+                    description=(
+                        f"The password-reset endpoint {reset_path} reflected the supplied "
+                        "X-Forwarded-Host value ('reset-poison-check.invalid') in its response body, "
+                        "indicating potential password-reset link poisoning."
+                    ),
+                    category=FindingCategory.AUTHENTICATION,
+                    severity=Severity.HIGH,
+                    confidence=Confidence.HIGH,
+                    cwe="CWE-640",
+                    affected_url=reset_url,
+                    http_method="GET",
+                    evidence=ev,
+                    expected_behavior="Password-reset links and forms use a fixed, server-configured canonical domain and ignore X-Forwarded-Host.",
+                    observed_behavior="Untrusted X-Forwarded-Host header was reflected in the password-reset response.",
+                    potential_impact="Attackers could poison password-reset emails so victims click a link pointing to an attacker-controlled host.",
+                    remediation="Generate password-reset URLs from a hardcoded canonical base URL configuration and validate Host headers.",
+                    validation_status=ValidationStatus.CONFIRMED,
+                    deduplication_key=f"pwd_reset_host_poison:{reset_path}",
+                )
+            )
+
+        return {
+            "tested": True,
+            "endpoint": reset_url,
+            "status_code": status,
+            "test_account_supplied": bool(test_account_identifier),
+            "issues": issues,
+            "control_record": {
+                "security_control_tested": "password_reset_and_account_recovery",
+                "expected_behavior": "Password-reset endpoints ignore untrusted X-Forwarded-Host headers, enforce rate limits, and use high-entropy expiring tokens.",
+                "observed_behavior": "; ".join(issues) if issues else f"HTTP {status}; no host reflection detected.",
+                "control_status": "failed" if "reset-poison-check.invalid" in body.lower() else "passed",
+                "affected_endpoint": reset_url,
+                "impact": "Weak password-reset workflows allow account takeover via host-header poisoning or token guessing.",
+                "reproduction_steps": [
+                    f"1. Send GET {reset_url} with header X-Forwarded-Host: reset-poison-check.invalid.",
+                    "2. Check response body for reflection of the untrusted host and check RateLimit headers.",
+                ],
+                "remediation": "Use a canonical origin for reset emails, single-use high-entropy reset tokens (<=15 min TTL), and strict rate limiting.",
+            },
+        }
+
+    def assess_session_invalidation_after_password_change(
+        self,
+        role: str,
+        *,
+        password_change_path: str = "/account/password",
+        protected_verify_path: str = "/account/profile",
+        trigger_change_payload: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Verify whether a pre-existing session token is invalidated after a password change
+        (Section 4 #10).
+        """
+        role_key = role.strip().lower()
+        session = self.sessions.get(role_key)
+        change_url = self.scope_policy.validate_api_endpoint(password_change_path, base_url=self.base_url)
+        verify_url = self.scope_policy.validate_api_endpoint(protected_verify_path, base_url=self.base_url)
+
+        if session is None or not session.authenticated or trigger_change_payload is None:
+            prereq = (
+                f"Session invalidation after password change for role '{role_key}' requires an authenticated "
+                "test account session and an approved password-change test fixture."
+            )
+            return {
+                "tested": False,
+                "status": "prerequisite_missing",
+                "required_prerequisite": prereq,
+                "control_record": {
+                    "security_control_tested": "session_invalidation_after_password_change",
+                    "expected_behavior": "Changing an account password immediately invalidates all pre-existing sessions.",
+                    "observed_behavior": "Not tested: authenticated session or approved password-change fixture was not supplied.",
+                    "control_status": "prerequisite_missing",
+                    "affected_endpoint": verify_url,
+                    "impact": "If old sessions remain active after a password reset/change, an attacker's hijacked session survives remediation.",
+                    "reproduction_steps": [
+                        f"1. Authenticate two sessions for role '{role_key}'.",
+                        f"2. Submit password change at {change_url}.",
+                        f"3. Replay the prior session token against {verify_url} and verify HTTP 401/403.",
+                    ],
+                    "remediation": "Supply an approved test account password-change fixture.",
+                    "required_prerequisite": prereq,
+                },
+            }
+
+        pre_headers = self.build_auth_headers(role_key)
+        self.request_fn("POST", change_url, json=dict(trigger_change_payload), headers=pre_headers)
+        verify_resp = self.request_fn("GET", verify_url, headers=pre_headers)
+        verify_status = int(getattr(verify_resp, "status_code", 0))
+        still_active = verify_status == 200
+
+        if still_active:
+            ev = self.evidence.capture_http_exchange(
+                method="GET",
+                url=verify_url,
+                response=verify_resp,
+                notes=f"Pre-change session for role '{role_key}' remained valid (HTTP 200) after password change",
+            )
+            ev["security_control_tested"] = "session_invalidation_after_password_change"
+            self.findings.append(
+                create_finding(
+                    title=f"Pre-existing session remains active after password change ({protected_verify_path})",
+                    description=(
+                        f"After executing a password change at {password_change_path} for role '{role_key}', "
+                        f"replaying the prior session token against {protected_verify_path} still returned HTTP 200."
+                    ),
+                    category=FindingCategory.AUTHENTICATION,
+                    severity=Severity.HIGH,
+                    confidence=Confidence.HIGH,
+                    cwe="CWE-613",
+                    affected_url=verify_url,
+                    http_method="GET",
+                    evidence=ev,
+                    expected_behavior="Password changes immediately revoke all prior sessions and refresh tokens for the account.",
+                    observed_behavior=f"Prior session token returned HTTP 200 at {protected_verify_path} after password update.",
+                    potential_impact="Compromised sessions remain usable even after the account owner changes their password.",
+                    remediation="Invalidate all active server-side sessions and rotate the user's token security stamp on password change.",
+                    validation_status=ValidationStatus.CONFIRMED,
+                    deduplication_key=f"pwd_change_session_persist:{role_key}:{protected_verify_path}",
+                )
+            )
+
+        return {
+            "tested": True,
+            "status": "completed",
+            "verify_status": verify_status,
+            "session_invalidated": not still_active,
+            "control_record": {
+                "security_control_tested": "session_invalidation_after_password_change",
+                "expected_behavior": "Pre-existing session tokens are rejected (HTTP 401/403) after a password change.",
+                "observed_behavior": f"Pre-change session replay against {verify_url} returned HTTP {verify_status}.",
+                "control_status": "failed" if still_active else "passed",
+                "affected_endpoint": verify_url,
+                "impact": "Stolen sessions persist after password changes if not revoked.",
+                "reproduction_steps": [
+                    f"1. Capture session token for '{role_key}'.",
+                    f"2. Change password via POST {change_url}.",
+                    f"3. Replay captured session token at GET {verify_url} (observed HTTP {verify_status}).",
+                ],
+                "remediation": "Revoke all active session records and refresh tokens upon password change.",
+            },
+        }
+
+    def assess_authentication_bypass_indicators(
+        self,
+        protected_path: str = "/admin",
+        *,
+        expected_protected_marker: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Test a protected route for unauthenticated proxy/rewrite header authentication
+        bypass indicators (X-Forwarded-For: 127.0.0.1, X-Original-URL, X-Rewrite-URL)
+        (Section 4 #12).
+        """
+        if self.safety is not None:
+            self.safety.require_module_permission("auth_testing")
+
+        target_url = self.scope_policy.validate_api_endpoint(protected_path, base_url=self.base_url)
+        baseline_resp = self.request_fn("GET", target_url)
+        baseline_status = int(getattr(baseline_resp, "status_code", 0))
+
+        bypass_headers = {
+            "X-Forwarded-For": "127.0.0.1",
+            "X-Real-IP": "127.0.0.1",
+            "X-Original-URL": protected_path,
+            "X-Rewrite-URL": protected_path,
+        }
+        probe_resp = self.request_fn("GET", target_url, headers=bypass_headers)
+        probe_status = int(getattr(probe_resp, "status_code", 0))
+        probe_body = (getattr(probe_resp, "text", "") or "").strip()
+
+        marker_ok = (
+            expected_protected_marker in probe_body
+            if expected_protected_marker
+            else (probe_status == 200)
+        )
+        bypass_detected = baseline_status in (401, 403, 302) and probe_status == 200 and marker_ok
+
+        if bypass_detected:
+            ev = self.evidence.capture_http_exchange(
+                method="GET",
+                url=target_url,
+                response=probe_resp,
+                request_headers=bypass_headers,
+                notes=f"Protected route {protected_path} (baseline HTTP {baseline_status}) returned HTTP 200 with proxy/rewrite headers",
+            )
+            ev["security_control_tested"] = "authentication_bypass_indicators"
+            ev["baseline_status"] = str(baseline_status)
+            self.findings.append(
+                create_finding(
+                    title=f"Authentication bypass via proxy/rewrite headers on {protected_path}",
+                    description=(
+                        f"Protected route {protected_path} rejected unauthenticated baseline requests with "
+                        f"HTTP {baseline_status}, but returned HTTP 200 when unauthenticated proxy headers "
+                        "(X-Forwarded-For: 127.0.0.1 / X-Original-URL) were supplied."
+                    ),
+                    category=FindingCategory.AUTHENTICATION,
+                    severity=Severity.CRITICAL,
+                    confidence=Confidence.HIGH,
+                    cwe="CWE-290",
+                    affected_url=target_url,
+                    http_method="GET",
+                    evidence=ev,
+                    expected_behavior="Authentication middleware ignores client-supplied X-Forwarded-For and X-Original-URL headers from untrusted sources.",
+                    observed_behavior=f"Baseline GET returned HTTP {baseline_status}, while header-spoofed GET returned HTTP 200.",
+                    potential_impact="Unauthenticated attackers can bypass access controls by spoofing internal IP or rewrite headers.",
+                    remediation="Strip untrusted X-Forwarded-For, X-Real-IP, X-Original-URL, and X-Rewrite-URL headers at the ingress proxy and require cryptographic authentication.",
+                    validation_status=ValidationStatus.CONFIRMED,
+                    deduplication_key=f"auth_header_bypass:{protected_path}",
+                )
+            )
+
+        return {
+            "tested": True,
+            "endpoint": target_url,
+            "baseline_status": baseline_status,
+            "probe_status": probe_status,
+            "bypass_detected": bypass_detected,
+            "control_record": {
+                "security_control_tested": "authentication_bypass_indicators",
+                "expected_behavior": "Protected routes reject unauthenticated requests regardless of X-Forwarded-For or X-Original-URL headers.",
+                "observed_behavior": f"Baseline status={baseline_status}, proxy-header probe status={probe_status}.",
+                "control_status": "failed" if bypass_detected else "passed",
+                "affected_endpoint": target_url,
+                "impact": "Header-based authentication bypass allows unauthenticated access to privileged routes.",
+                "reproduction_steps": [
+                    f"1. Send unauthenticated GET {target_url} (observe HTTP {baseline_status}).",
+                    f"2. Send GET {target_url} with X-Forwarded-For: 127.0.0.1 and X-Original-URL: {protected_path} (observe HTTP {probe_status}).",
+                ],
+                "remediation": "Do not trust IP or URL rewrite headers for authentication decisions.",
+            },
+        }
+
+    def assess_web_vs_api_auth_consistency(
+        self,
+        *,
+        web_protected_path: str,
+        api_equivalent_path: str,
+        role: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Detect inconsistent authentication or role enforcement between a web UI route
+        and its backing API endpoint (Section 4 #13).
+        """
+        if self.safety is not None:
+            self.safety.require_module_permission("auth_testing")
+
+        web_url = self.scope_policy.validate_api_endpoint(web_protected_path, base_url=self.base_url)
+        api_url = self.scope_policy.validate_api_endpoint(api_equivalent_path, base_url=self.base_url)
+        headers = self.build_auth_headers(role) if (role and role.strip().lower() in self.sessions) else {}
+
+        web_resp = self.request_fn("GET", web_url, headers=headers)
+        api_resp = self.request_fn("GET", api_url, headers=headers)
+        web_status = int(getattr(web_resp, "status_code", 0))
+        api_status = int(getattr(api_resp, "status_code", 0))
+        api_text = (getattr(api_resp, "text", "") or "").lstrip()
+        looks_like_html_soft404 = api_text[:64].lower().startswith(("<!doctype html", "<html"))
+
+        web_blocked = web_status in (301, 302, 303, 307, 401, 403)
+        api_allowed = api_status == 200 and not looks_like_html_soft404
+        inconsistent = web_blocked and api_allowed
+
+        if inconsistent:
+            tested_actor = role.strip().lower() if role else "unauthenticated"
+            ev = self.evidence.capture_http_exchange(
+                method="GET",
+                url=api_url,
+                response=api_resp,
+                notes=(
+                    f"Web route {web_protected_path} blocked '{tested_actor}' (HTTP {web_status}), "
+                    f"but backing API route {api_equivalent_path} returned HTTP 200"
+                ),
+            )
+            ev["web_route"] = web_url
+            ev["web_status"] = str(web_status)
+            ev["api_route"] = api_url
+            ev["api_status"] = str(api_status)
+            ev["tested_identity"] = tested_actor
+            self.findings.append(
+                create_finding(
+                    title=f"Inconsistent authentication enforcement between web route {web_protected_path} and API {api_equivalent_path}",
+                    description=(
+                        f"Web route {web_protected_path} denied access to '{tested_actor}' with HTTP {web_status}, "
+                        f"whereas the corresponding API endpoint {api_equivalent_path} returned HTTP 200."
+                    ),
+                    category=FindingCategory.AUTHENTICATION,
+                    severity=Severity.HIGH,
+                    confidence=Confidence.HIGH,
+                    cwe="CWE-306",
+                    affected_url=api_url,
+                    http_method="GET",
+                    evidence=ev,
+                    expected_behavior="Both web UI routes and their underlying REST/GraphQL API endpoints enforce identical authentication and role checks.",
+                    observed_behavior=f"GET {web_protected_path} -> HTTP {web_status}; GET {api_equivalent_path} -> HTTP {api_status}.",
+                    potential_impact="Attackers can bypass UI-level login gates by calling the unprotected backend API directly.",
+                    remediation="Apply centralized authentication and authorization middleware to both web controllers and API routes.",
+                    validation_status=ValidationStatus.CONFIRMED,
+                    deduplication_key=f"web_api_auth_inconsistency:{tested_actor}:{web_protected_path}:{api_equivalent_path}",
+                )
+            )
+
+        return {
+            "tested": True,
+            "web_url": web_url,
+            "web_status": web_status,
+            "api_url": api_url,
+            "api_status": api_status,
+            "inconsistency_detected": inconsistent,
+            "control_record": {
+                "security_control_tested": "web_vs_api_authentication_consistency",
+                "expected_behavior": "Web UI route and backing API endpoint enforce consistent authentication/authorization.",
+                "observed_behavior": f"Web {web_protected_path} returned HTTP {web_status}; API {api_equivalent_path} returned HTTP {api_status}.",
+                "control_status": "failed" if inconsistent else "passed",
+                "affected_endpoint": api_url,
+                "impact": "Unprotected API endpoints expose data hidden behind authenticated web pages.",
+                "reproduction_steps": [
+                    f"1. Request web route GET {web_url} (observed HTTP {web_status}).",
+                    f"2. Request API endpoint GET {api_url} with identical credentials (observed HTTP {api_status}).",
+                ],
+                "remediation": "Enforce identical authentication guards on API controllers and web page routers.",
+            },
+        }
+
