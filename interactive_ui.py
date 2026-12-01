@@ -904,7 +904,7 @@ class InteractiveScanCrawlApp:
             )
 
     def render_main_assessment_menu(self, target_url: str) -> None:
-        """Render the exact 8-choice assessment selection menu from Prompt 3."""
+        """Render the exact 9-choice assessment selection menu."""
         display_target = urlparse(target_url)._replace(query="", fragment="").geturl()
         self._write("")
         self._write(self._style(self._rule("="), _CYAN))
@@ -916,27 +916,28 @@ class InteractiveScanCrawlApp:
         self._write(self._style("SELECT YOUR SECURITY ASSESSMENT:", _BOLD))
         self._write("")
 
-        # Visually distinguish [1] EVERYTHING and [2] ALL from the 6 categories
+        # Visually distinguish [1] EVERYTHING and [2] ALL from the 6 quick-selection categories and [9] OTHERS
         self._write(
             f"{self._style('[1] EVERYTHING', _BOLD, _GREEN)}  "
             f"{self._style('— Unified Full-Spectrum Assessment (All Standard Modules)', _DIM)}"
         )
         self._write(
-            f"{self._style('[2] ALL', _BOLD, _MAGENTA)}         "
-            f"{self._style('— Protected Company-Authorized Red-Team Mode [LOCKED]', _YELLOW)}"
+            f"{self._style('[2] ALL — ADVANCED AUTHORIZED RED-TEAM ASSESSMENT', _BOLD, _MAGENTA)}  "
+            f"{self._style('[LOCKED]', _YELLOW)}"
         )
         self._write(self._style(self._rule("-"), _DIM))
-        for num, label, _cat_key, _desc in MAIN_MENU_CHOICES[2:]:
+        for item in MAIN_MENU_CHOICES[2:]:
+            num, label = item[0], item[1]
             self._write(f"[{num}] {label}")
         self._write("")
 
     def _run_all_mode_gate_sequence(
         self,
         target_url: str,
-    ) -> Tuple[bool, List[str]]:
-        """Execute the 4-step ALL-mode security gate (Password -> Authorization -> Scope -> Execute).
+    ) -> Tuple[bool, List[str], List[Dict[str, Any]]]:
+        """Execute the 4-step ALL-mode security gate (Password -> Authorization -> Scope -> Intensity Acceptance & Execute).
 
-        Returns (approved, approved_additional_origins).
+        Returns (approved, approved_additional_origins, unauthorized_discovered_assets).
         """
         display_target = urlparse(target_url)._replace(query="", fragment="").geturl()
         self._write("")
@@ -951,7 +952,10 @@ class InteractiveScanCrawlApp:
             "It requires: (1) Argon2id password authentication, (2) explicit company"
         )
         self._write(
-            "authorization confirmation, and (3) explicit per-asset scope approval."
+            "authorization confirmation, (3) explicit per-asset scope approval, and"
+        )
+        self._write(
+            "(4) explicit acceptance of assessment intensity and potentially disruptive checks."
         )
         self._write("")
 
@@ -967,7 +971,7 @@ class InteractiveScanCrawlApp:
                     _RED,
                 )
             )
-            return False, []
+            return False, [], []
 
         if not self.password_manager.is_configured():
             self._write(
@@ -983,25 +987,25 @@ class InteractiveScanCrawlApp:
                 setup_choice = self._read_input("Configure ALL-mode password now? [y/N]: ")
             except (KeyboardInterrupt, EOFError):
                 self._write("")
-                return False, []
+                return False, [], []
             if (setup_choice or "").strip().lower() not in ("y", "yes"):
                 self._write(self._style("[!] ALL mode cancelled (password not configured).", _YELLOW))
-                return False, []
+                return False, [], []
             try:
                 new_pw = self._read_password("Set new ALL-mode password (min 10 chars, upper/lower/digit): ")
                 confirm_pw = self._read_password("Confirm new ALL-mode password: ")
             except (KeyboardInterrupt, EOFError):
                 self._write("")
-                return False, []
+                return False, [], []
             if new_pw != confirm_pw:
                 self._write(self._style("[!] Passwords did not match. ALL mode cancelled.", _RED))
-                return False, []
+                return False, [], []
             try:
                 self.password_manager.configure_password(new_pw, persist=True)
                 self._write(self._style("[+] Argon2id password configured securely.", _GREEN))
             except ValueError as err:
                 self._write(self._style(f"[!] {err}", _RED))
-                return False, []
+                return False, [], []
 
         verified = False
         while not verified:
@@ -1013,12 +1017,12 @@ class InteractiveScanCrawlApp:
                         _RED,
                     )
                 )
-                return False, []
+                return False, [], []
             try:
                 candidate = self._read_password("Enter ALL-mode password: ")
             except (KeyboardInterrupt, EOFError):
                 self._write("")
-                return False, []
+                return False, [], []
             ok, msg = self.password_manager.verify_attempt(candidate)
             if ok:
                 self._write(self._style(f"[+] {msg}", _GREEN))
@@ -1026,7 +1030,7 @@ class InteractiveScanCrawlApp:
                 break
             self._write(self._style(f"[!] {msg}", _RED))
             if self.password_manager.is_locked_out():
-                return False, []
+                return False, [], []
 
         # ------------------------------------------------------------------
         # STEP 2 — COMPANY AUTHORIZATION
@@ -1046,7 +1050,7 @@ class InteractiveScanCrawlApp:
             auth_choice = self._read_input("Enter selection [1-2]: ")
         except (KeyboardInterrupt, EOFError):
             self._write("")
-            return False, []
+            return False, [], []
         if (auth_choice or "").strip() != "1":
             self._write(
                 self._style(
@@ -1054,7 +1058,7 @@ class InteractiveScanCrawlApp:
                     _YELLOW,
                 )
             )
-            return False, []
+            return False, [], []
         self._write(self._style("[+] Company authorization explicitly confirmed.", _GREEN))
 
         # ------------------------------------------------------------------
@@ -1071,11 +1075,11 @@ class InteractiveScanCrawlApp:
         approvable_ids: List[int] = []
         for asset in discovered_assets:
             if asset.authorized_by_default:
-                badge = self._style("[APPROVED PRIMARY TARGET]", _GREEN, _BOLD)
+                badge = self._style("[AUTHORIZED — APPROVED PRIMARY TARGET]", _GREEN, _BOLD)
             elif asset.ownership_status == "external_third_party":
-                badge = self._style("[EXTERNAL THIRD-PARTY — PASSIVE INVENTORY ONLY]", _YELLOW)
+                badge = self._style("[DISCOVERED — NOT AUTHORIZED (EXTERNAL THIRD-PARTY)]", _YELLOW)
             else:
-                badge = self._style("[REQUIRES EXPLICIT APPROVAL]", _CYAN)
+                badge = self._style("[DISCOVERED — NOT AUTHORIZED (REQUIRES EXPLICIT APPROVAL)]", _CYAN)
                 approvable_ids.append(asset.asset_id)
             self._write(
                 f"  [{asset.asset_id}] {asset.origin_or_host} ({asset.asset_type}) — {badge}"
@@ -1096,7 +1100,7 @@ class InteractiveScanCrawlApp:
                 scope_input = self._read_input("Approve additional asset IDs (default: none): ")
             except (KeyboardInterrupt, EOFError):
                 self._write("")
-                return False, []
+                return False, [], []
             cleaned_scope = (scope_input or "").strip()
             if cleaned_scope and cleaned_scope.lower() not in ("none", "n", "no", "1"):
                 tokens = [t.strip() for t in re.split(r"[,\s]+", cleaned_scope) if t.strip()]
@@ -1109,12 +1113,13 @@ class InteractiveScanCrawlApp:
                                     self._write(
                                         self._style(
                                             f"  [!] Rejected external third-party asset [{aid}] {asset.origin_or_host}: "
-                                            "unrelated third-party systems cannot be added to active scan scope.",
+                                            "marked DISCOVERED — NOT AUTHORIZED (unrelated third-party systems cannot be added to active scan scope).",
                                             _RED,
                                         )
                                     )
                                 elif not asset.authorized_by_default:
                                     asset.approved_for_scan = True
+                                    asset.authorization_status = "AUTHORIZED — OPERATOR APPROVED"
                                     approved_additional_origins.append(asset.origin_or_host)
                                     self._write(
                                         self._style(
@@ -1125,27 +1130,66 @@ class InteractiveScanCrawlApp:
             else:
                 self._write(
                     self._style(
-                        "  [+] Scope restricted strictly to primary target origin.",
+                        "  [+] Scope restricted strictly to primary target origin. Unapproved discovered assets remain DISCOVERED — NOT AUTHORIZED.",
                         _GREEN,
                     )
                 )
 
+        unauthorized_records: List[Dict[str, Any]] = []
+        for asset in discovered_assets:
+            if not asset.authorized_by_default and not asset.approved_for_scan:
+                unauthorized_records.append(
+                    {
+                        "origin_url": asset.origin_or_host,
+                        "asset_type": asset.asset_type,
+                        "relationship": asset.relationship,
+                        "ownership_status": asset.ownership_status,
+                        "authorization_status": "DISCOVERED — NOT AUTHORIZED",
+                        "authorized_for_active_testing": False,
+                    }
+                )
+
         # ------------------------------------------------------------------
-        # STEP 4 — ADVANCED ASSESSMENT
+        # STEP 4 — ASSESSMENT INTENSITY & POTENTIALLY DISRUPTIVE CHECKS
         # ------------------------------------------------------------------
         self._write("")
         self._write(self._style("STEP 4 — ADVANCED ASSESSMENT", _BOLD, _CYAN))
+        self._write("Assessment Intensity & Potentially Disruptive Checks Disclosure:")
+        self._write("  - Active TCP port & service discovery (Nmap / scoped socket fallback)")
+        self._write("  - Curated administrative, backup & path exposure probing")
+        self._write("  - Controlled form parameter validation, OTP rate-limit probes (<=5 requests), and API BOLA/BFLA checks")
+        self._write("  - Bounded SQLMap injection verification (when sqlmap is installed)")
+        self._write("  - Emergency Stop: Press Ctrl+C at any time to abort immediately and preserve partial reports.")
+        self._write("")
+        self._write("[1] YES — I ACCEPT ASSESSMENT INTENSITY AND PROCEED")
+        self._write("[2] NO — CANCEL")
+        self._write("")
+        try:
+            intensity_choice = self._read_input("Confirm assessment intensity [1-2] (default: 1): ")
+        except (KeyboardInterrupt, EOFError):
+            self._write("")
+            return False, [], []
+        cleaned_intensity = (intensity_choice or "").strip().lower()
+        if cleaned_intensity in ("2", "n", "no", "cancel"):
+            self._write(
+                self._style(
+                    "\n[!] Assessment intensity not accepted. Cancelling ALL mode.",
+                    _YELLOW,
+                )
+            )
+            return False, [], []
+
         self._write(
             "Launching permitted ALL-mode modules within approved target scope and safety controls..."
         )
-        return True, approved_additional_origins
+        return True, approved_additional_origins, unauthorized_records
 
     def render_others_menu(self) -> Tuple[AssessmentModuleDefinition, ...]:
-        """Render the [8] OTHERS numbered menu built dynamically from the module registry."""
+        """Render the [9] OTHERS numbered menu built dynamically from the module registry."""
         others_modules = get_others_menu_modules()
         self._write("")
         self._write(self._style(self._rule("="), _CYAN))
-        self._write(self._style(self._center("ADDITIONAL ASSESSMENTS"), _BOLD, _CYAN))
+        self._write(self._style(self._center("ADDITIONAL ASSESSMENTS (OTHERS)"), _BOLD, _CYAN))
         self._write(self._style(self._rule("="), _CYAN))
         self._write("")
         for idx, mod in enumerate(others_modules, start=1):
@@ -1192,7 +1236,7 @@ class InteractiveScanCrawlApp:
         return ans in ("", "y", "yes", "1")
 
     def prompt_and_execute_assessment_menu(self, target_url: str) -> Optional[Dict[str, Any]]:
-        """Display the 8-option assessment selection menu and execute the operator's choice.
+        """Display the 9-option assessment selection menu and execute the operator's choice.
 
         Returns the scan session result dictionary, or None if the operator exits.
         """
@@ -1211,10 +1255,10 @@ class InteractiveScanCrawlApp:
             if cleaned in ("exit", "quit", "q"):
                 return None
 
-            if not cleaned.isdigit() or not (1 <= int(cleaned) <= 8):
+            if not cleaned.isdigit() or not (1 <= int(cleaned) <= 9):
                 self._write(
                     self._style(
-                        "\n[!] Invalid selection. Please enter a number from 1 to 8 (or 'exit').",
+                        "\n[!] Invalid selection. Please enter a number from 1 to 9 (or 'exit').",
                         _YELLOW,
                     )
                 )
@@ -1224,11 +1268,10 @@ class InteractiveScanCrawlApp:
 
             # [1] EVERYTHING MODE
             if choice_num == 1:
-                include_active = bool(self.settings.get("active", False))
-                modules = get_everything_mode_modules(include_active=include_active)
+                modules = get_everything_mode_modules(include_active=True)
                 self._write(
                     self._style(
-                        f"\n[+] Launching [1] EVERYTHING Mode ({len(modules)} assessment modules)...",
+                        f"\n[+] Launching [1] EVERYTHING Mode ({len(modules)} registered assessment modules)...",
                         _GREEN,
                     )
                 )
@@ -1236,28 +1279,47 @@ class InteractiveScanCrawlApp:
                     target_url,
                     selected_modules=modules,
                     mode_label="EVERYTHING",
-                    use_default_full_scan=True,
+                    selected_categories=[
+                        "Website Security",
+                        "Authentication & MFA Security",
+                        "API Security",
+                        "Browser & JavaScript Security",
+                        "Infrastructure & Network Security",
+                        "Forms & Business Logic Security",
+                        "OTHERS — Individual Assessment Modules",
+                    ],
+                    use_default_full_scan=False,
                 )
 
-            # [2] ALL MODE (Password -> Company Authorization -> Scope -> Advanced Assessment)
+            # [2] ALL MODE (Password -> Company Authorization -> Scope -> Intensity Acceptance & Advanced Assessment)
             if choice_num == 2:
-                approved, extra_origins = self._run_all_mode_gate_sequence(target_url)
+                approved, extra_origins, unauthorized_assets = self._run_all_mode_gate_sequence(target_url)
                 if not approved:
                     continue
                 modules = get_all_mode_modules()
                 return self.execute_scan_session(
                     target_url,
                     selected_modules=modules,
-                    mode_label="ALL (Company-Authorized Red-Team)",
+                    mode_label="ALL — ADVANCED AUTHORIZED RED-TEAM ASSESSMENT",
+                    selected_categories=[
+                        "Website Security",
+                        "Authentication & MFA Security",
+                        "API Security",
+                        "Browser & JavaScript Security",
+                        "Infrastructure & Network Security",
+                        "Forms & Business Logic Security",
+                        "OTHERS — Individual Assessment Modules",
+                    ],
                     active_override=True,
                     approved_additional_origins=extra_origins,
+                    discovered_unauthorized_assets=unauthorized_assets,
                 )
 
-            # [3] - [7] QUICK-SELECTION CATEGORIES
-            if 3 <= choice_num <= 7:
-                include_active = bool(self.settings.get("active", False)) or (choice_num == 7 and bool(self.settings.get("active", False)))
-                modules = resolve_modules_for_main_selection(choice_num, include_active=include_active)
-                cat_title = dict((num, label) for num, label, _, _ in MAIN_MENU_CHOICES).get(choice_num, "Category")
+            # [3] - [8] SIX QUICK-SELECTION CATEGORIES
+            if 3 <= choice_num <= 8:
+                include_active = bool(self.settings.get("active", False))
+                modules = resolve_modules_for_main_selection(choice_num, include_active=True)
+                cat_title = dict((item[0], item[1]) for item in MAIN_MENU_CHOICES).get(choice_num, "Category")
                 self._write(
                     self._style(
                         f"\n[+] Launching [{choice_num}] {cat_title} ({len(modules)} modules)...",
@@ -1268,17 +1330,19 @@ class InteractiveScanCrawlApp:
                     target_url,
                     selected_modules=modules,
                     mode_label=cat_title,
+                    selected_categories=[cat_title],
+                    active_override=include_active,
                 )
 
-            # [8] OTHERS MENU
-            if choice_num == 8:
+            # [9] OTHERS — INDIVIDUAL ASSESSMENT MODULES
+            if choice_num == 9:
                 others_result = self._interactive_others_loop(target_url)
                 if others_result == "back_to_main":
                     continue
                 return others_result
 
     def _interactive_others_loop(self, target_url: str) -> Any:
-        """Run the [8] OTHERS numbered menu supporting single/multi selection and session continuation."""
+        """Run the [9] OTHERS numbered menu supporting single/multi selection and session continuation."""
         last_result: Optional[Dict[str, Any]] = None
         while True:
             others_modules = self.render_others_menu()
@@ -1316,6 +1380,7 @@ class InteractiveScanCrawlApp:
                 target_url,
                 selected_modules=chosen,
                 mode_label=mode_label,
+                selected_categories=["OTHERS — INDIVIDUAL ASSESSMENT MODULES"],
             )
             self.render_completion_screen(last_result)
 
@@ -1491,8 +1556,10 @@ class InteractiveScanCrawlApp:
         *,
         selected_modules: Optional[Sequence[AssessmentModuleDefinition]] = None,
         mode_label: str = "EVERYTHING",
+        selected_categories: Optional[Sequence[str]] = None,
         active_override: Optional[bool] = None,
         approved_additional_origins: Optional[Sequence[str]] = None,
+        discovered_unauthorized_assets: Optional[Sequence[Dict[str, Any]]] = None,
         use_default_full_scan: bool = False,
     ) -> Dict[str, Any]:
         """Run one isolated scan with real progress tracking and non-overwriting reports."""
@@ -1522,6 +1589,10 @@ class InteractiveScanCrawlApp:
                 "elapsed_seconds": 0.0,
                 "requests_completed": 0,
                 "pages_discovered": 0,
+                "tests_executed": [],
+                "tests_skipped": {},
+                "test_prerequisites_not_supplied": [],
+                "discovered_unauthorized_assets": list(discovered_unauthorized_assets or ()),
             }
 
         scanner = None
@@ -1547,12 +1618,23 @@ class InteractiveScanCrawlApp:
                 report_dir,
                 active_override=active_override,
             )
+            if hasattr(scanner, "selected_scan_mode"):
+                scanner.selected_scan_mode = mode_label
+            if selected_categories and hasattr(scanner, "selected_categories"):
+                scanner.selected_categories = list(selected_categories)
             if approved_additional_origins and hasattr(scanner, "scope_policy"):
                 for extra_origin in approved_additional_origins:
                     try:
                         scanner.scope_policy.add_approved_origin(extra_origin)
+                        if hasattr(scanner, "connected_asset_manager") and scanner.connected_asset_manager is not None:
+                            scanner.connected_asset_manager.authorize_asset(extra_origin)
                     except Exception:
                         pass
+            if discovered_unauthorized_assets and hasattr(scanner, "connected_asset_manager") and scanner.connected_asset_manager is not None:
+                for unauth in discovered_unauthorized_assets:
+                    orig = unauth.get("origin_url")
+                    if orig:
+                        scanner.connected_asset_manager.register_discovered_url(orig, source_context="all_mode_discovery")
 
             if (
                 selected_modules is not None
@@ -1591,6 +1673,10 @@ class InteractiveScanCrawlApp:
         pages_discovered = 0
         aborted_reason: Optional[str] = None
         scanner_status = "failed"
+        tests_executed: List[str] = []
+        tests_skipped: Dict[str, str] = {}
+        test_prerequisites_not_supplied: List[Dict[str, Any]] = []
+        unauthorized_assets_list: List[Dict[str, Any]] = list(discovered_unauthorized_assets or ())
 
         if scanner is not None:
             raw_paths = getattr(scanner, "generated_report_paths", None) or {}
@@ -1617,6 +1703,13 @@ class InteractiveScanCrawlApp:
             aborted_reason = getattr(scanner, "_aborted_reason", None)
             scanner_status = str(getattr(scanner, "scan_status", "") or "")
             display_target = getattr(scanner, "report_target", display_target) or display_target
+            tests_executed = list(getattr(scanner, "tests_executed", ()) or ())
+            tests_skipped = dict(getattr(scanner, "tests_skipped", {}) or {})
+            test_prerequisites_not_supplied = list(getattr(scanner, "test_prerequisites_not_supplied", ()) or ())
+            if hasattr(scanner, "connected_asset_manager") and scanner.connected_asset_manager is not None:
+                unauthorized_assets_list = [
+                    a.to_dict() for a in scanner.connected_asset_manager.unauthorized_discovered_assets()
+                ] or unauthorized_assets_list
 
         error_title: Optional[str] = None
         error_message: Optional[str] = None
@@ -1676,6 +1769,10 @@ class InteractiveScanCrawlApp:
             "requests_completed": requests_completed,
             "pages_discovered": pages_discovered,
             "approved_additional_origins": list(approved_additional_origins or ()),
+            "discovered_unauthorized_assets": unauthorized_assets_list,
+            "tests_executed": tests_executed,
+            "tests_skipped": tests_skipped,
+            "test_prerequisites_not_supplied": test_prerequisites_not_supplied,
         }
 
     def render_completion_screen(self, result: Mapping[str, Any]) -> None:
@@ -1692,6 +1789,8 @@ class InteractiveScanCrawlApp:
         generated_reports: Mapping[str, str] = result.get("generated_reports") or {}
         report_failures: Mapping[str, str] = result.get("report_failures") or {}
         report_dir = result.get("report_dir")
+        tests_skipped: Mapping[str, str] = result.get("tests_skipped") or {}
+        missing_prereqs: Sequence[Mapping[str, Any]] = result.get("test_prerequisites_not_supplied") or ()
 
         if status == "completed":
             heading = "SCAN COMPLETED"
@@ -1741,6 +1840,22 @@ class InteractiveScanCrawlApp:
             f"  Verification:  Confirmed={verif_counts.get('confirmed', 0)} | "
             f"Unverified/Observed={verif_counts.get('unverified', 0)}"
         )
+
+        if tests_skipped:
+            self._write("")
+            self._write(self._style(f"Skipped Modules ({len(tests_skipped)}):", _YELLOW))
+            for mod_key, skip_reason in tests_skipped.items():
+                self._write(f"  - {mod_key}: {skip_reason}")
+
+        if missing_prereqs:
+            self._write("")
+            self._write(
+                self._style(
+                    f"Checks With Unsupplied Prerequisites ({len(missing_prereqs)}): "
+                    "Supply authenticated sessions/tokens to evaluate protected state transitions.",
+                    _DIM,
+                )
+            )
 
         findings_list = result.get("findings") or []
         if findings_list:

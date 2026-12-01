@@ -167,7 +167,7 @@ class Prompt3AssessmentInterfaceTests(unittest.TestCase):
         RecordingMockScanner.instances.clear()
 
     def test_01_centralized_module_registry_completeness(self):
-        """Verify all modules define required fields and generate Main Menu & OTHERS Menu."""
+        """Verify all modules define required fields and generate the 9-option Main Menu & [9] OTHERS Menu."""
         all_mods = get_all_registered_modules()
         self.assertGreaterEqual(len(all_mods), 25)
         seen_ids = set()
@@ -176,7 +176,7 @@ class Prompt3AssessmentInterfaceTests(unittest.TestCase):
             seen_ids.add(mod.module_id)
             self.assertTrue(mod.display_name)
             self.assertTrue(mod.description)
-            self.assertIn(mod.classification, ("passive", "active", "hybrid"))
+            self.assertIn(mod.classification, ("passive", "active", "analysis", "hybrid"))
             self.assertTrue(mod.required_authorization)
             self.assertTrue(mod.required_target_scope)
             self.assertTrue(mod.required_permissions)
@@ -190,32 +190,33 @@ class Prompt3AssessmentInterfaceTests(unittest.TestCase):
             self.assertIn("availability_status", meta)
             self.assertEqual(get_module_by_id(mod.module_id).module_id, mod.module_id)
 
-        # Verify 8 main menu choices
-        self.assertEqual(len(MAIN_MENU_CHOICES), 8)
+        # Verify 9 main menu choices (Section 2)
+        self.assertEqual(len(MAIN_MENU_CHOICES), 9)
         self.assertEqual(MAIN_MENU_CHOICES[0][1], "EVERYTHING")
-        self.assertEqual(MAIN_MENU_CHOICES[1][1], "ALL")
+        self.assertEqual(MAIN_MENU_CHOICES[1][1], "ALL — ADVANCED AUTHORIZED RED-TEAM ASSESSMENT")
         self.assertEqual(MAIN_MENU_CHOICES[2][1], "Website Security")
-        self.assertEqual(MAIN_MENU_CHOICES[3][1], "Authentication & MFA")
+        self.assertEqual(MAIN_MENU_CHOICES[3][1], "Authentication & MFA Security")
         self.assertEqual(MAIN_MENU_CHOICES[4][1], "API Security")
-        self.assertEqual(MAIN_MENU_CHOICES[5][1], "Browser & JavaScript")
-        self.assertEqual(MAIN_MENU_CHOICES[6][1], "Infrastructure & Network")
-        self.assertEqual(MAIN_MENU_CHOICES[7][1], "OTHERS")
+        self.assertEqual(MAIN_MENU_CHOICES[5][1], "Browser & JavaScript Security")
+        self.assertEqual(MAIN_MENU_CHOICES[6][1], "Infrastructure & Network Security")
+        self.assertEqual(MAIN_MENU_CHOICES[7][1], "Forms & Business Logic Security")
+        self.assertEqual(MAIN_MENU_CHOICES[8][1], "OTHERS — INDIVIDUAL ASSESSMENT MODULES")
 
-        # Verify OTHERS menu has the 9 specialized assessments
+        # Verify [9] OTHERS menu has the 9 specialized individual assessments
         others = get_others_menu_modules()
         self.assertEqual(len(others), 9)
-        expected_others_names = [
-            "Form Security Testing",
-            "Business Logic Assessment",
-            "Credential Exposure Verification",
-            "DNS Security Assessment",
-            "GraphQL Assessment",
-            "Advanced TLS Assessment",
-            "Dependency Security",
-            "Attack-Path Analysis",
-            "Historical Comparison",
+        expected_others_ids = [
+            "credential_exposure_verification",
+            "cross_origin_boundary_assessment",
+            "dns_security_assessment",
+            "graphql_security_assessment",
+            "advanced_tls_assessment",
+            "sql_injection_assessment",
+            "dependency_security_audit",
+            "attack_path_correlation",
+            "historical_remediation_verification",
         ]
-        self.assertEqual([m.display_name for m in others], expected_others_names)
+        self.assertEqual([m.module_id for m in others], expected_others_ids)
 
     def test_02_argon2id_password_hashing_rate_limiting_and_lockout(self):
         """Test RFC 9106 Argon2id hashing, verification, complexity policy, and lockout after 3 failures."""
@@ -274,10 +275,10 @@ class Prompt3AssessmentInterfaceTests(unittest.TestCase):
             ok, msg = mgr.verify_attempt("CompanyRedTeam99!")
             self.assertTrue(ok)
 
-    def test_03_every_main_menu_option_1_through_7_and_invalid_input(self):
-        """Test [1] EVERYTHING and quick-selection categories [3] through [7] plus invalid menu inputs."""
+    def test_03_every_main_menu_option_1_and_3_through_8_and_invalid_input(self):
+        """Test [1] EVERYTHING and all 6 quick-selection categories [3] through [8] plus invalid menu inputs."""
         with tempfile.TemporaryDirectory() as tmp:
-            for menu_choice in (1, 3, 4, 5, 6, 7):
+            for menu_choice in (1, 3, 4, 5, 6, 7, 8):
                 RecordingMockScanner.instances.clear()
                 out = io.StringIO()
                 # Enter URL -> confirm 'y' -> try invalid menu '99' -> select menu_choice -> exit '3'
@@ -303,27 +304,32 @@ class Prompt3AssessmentInterfaceTests(unittest.TestCase):
                 rendered = out.getvalue()
                 self.assertIn("SELECT YOUR SECURITY ASSESSMENT:", rendered)
                 self.assertIn("[1] EVERYTHING", rendered)
-                self.assertIn("[2] ALL", rendered)
+                self.assertIn("[2] ALL — ADVANCED AUTHORIZED RED-TEAM ASSESSMENT", rendered)
                 self.assertIn("[3] Website Security", rendered)
-                self.assertIn("[4] Authentication & MFA", rendered)
+                self.assertIn("[4] Authentication & MFA Security", rendered)
                 self.assertIn("[5] API Security", rendered)
-                self.assertIn("[6] Browser & JavaScript", rendered)
-                self.assertIn("[7] Infrastructure & Network", rendered)
-                self.assertIn("[8] OTHERS", rendered)
-                self.assertIn("Invalid selection. Please enter a number from 1 to 8", rendered)
+                self.assertIn("[6] Browser & JavaScript Security", rendered)
+                self.assertIn("[7] Infrastructure & Network Security", rendered)
+                self.assertIn("[8] Forms & Business Logic Security", rendered)
+                self.assertIn("[9] OTHERS — INDIVIDUAL ASSESSMENT MODULES", rendered)
+                self.assertIn("Invalid selection. Please enter a number from 1 to 9", rendered)
                 self.assertIn("Verification:  Confirmed=1 | Unverified/Observed=1", rendered)
 
                 if menu_choice == 1:
-                    self.assertTrue(scanner_inst.full_scan_called)
+                    expected_mods = get_everything_mode_modules(include_active=True)
+                    self.assertEqual(
+                        scanner_inst.executed_module_ids,
+                        [m.module_id for m in expected_mods],
+                    )
                 else:
-                    expected_mods = resolve_modules_for_main_selection(menu_choice, include_active=False)
+                    expected_mods = resolve_modules_for_main_selection(menu_choice, include_active=True)
                     self.assertEqual(
                         scanner_inst.executed_module_ids,
                         [m.module_id for m in expected_mods],
                     )
 
-    def test_04_all_mode_full_workflow_password_auth_scope_and_execution(self):
-        """Test [2] ALL mode: password success/failure, company auth rejection/acceptance, scope approval & third-party rejection."""
+    def test_04_all_mode_full_workflow_password_auth_scope_intensity_and_execution(self):
+        """Test [2] ALL mode: password success/failure, company auth rejection/acceptance, scope approval & third-party rejection, intensity acceptance."""
         with tempfile.TemporaryDirectory() as tmp:
             auth_file = os.path.join(tmp, ".scan_crawl_all_auth.json")
             mgr = AllModePasswordManager(
@@ -365,7 +371,7 @@ class Prompt3AssessmentInterfaceTests(unittest.TestCase):
             # Sequence:
             # 1. Enter URL https://company-example.com -> confirm 'y'
             # 2. Choose [2] ALL -> enter wrong password -> enter right password -> Step 2 choose [2] NO (cancels ALL mode back to menu)
-            # 3. Choose [2] ALL again -> enter right password -> Step 2 choose [1] YES -> Step 3 try to approve "2,3" (asset 2 approved, external asset 3 rejected!) -> runs Step 4
+            # 3. Choose [2] ALL again -> enter right password -> Step 2 choose [1] YES -> Step 3 try to approve "2,3" (asset 2 approved, external asset 3 rejected!) -> Step 4 accept intensity [1] -> runs Step 4
             # 4. Post-scan choose [3] Exit
             inputs = iter([
                 "https://company-example.com",
@@ -375,6 +381,7 @@ class Prompt3AssessmentInterfaceTests(unittest.TestCase):
                 "2",      # Select [2] ALL (attempt 2: full approval)
                 "1",      # Step 2: [1] YES — I CONFIRM AUTHORIZATION
                 "2,3",    # Step 3: Approve company API [2] and attempt external [3]
+                "1",      # Step 4: [1] YES — I ACCEPT ASSESSMENT INTENSITY AND PROCEED
                 "3",      # Post-scan: [3] Exit
             ])
             passwords = iter([
@@ -409,9 +416,11 @@ class Prompt3AssessmentInterfaceTests(unittest.TestCase):
             self.assertIn("Company authorization was not confirmed. Cancelling ALL mode.", rendered)
             self.assertIn("Company authorization explicitly confirmed.", rendered)
             self.assertIn("STEP 3 — TARGET AND ASSET SCOPE", rendered)
+            self.assertIn("DISCOVERED — NOT AUTHORIZED", rendered)
             self.assertIn("Approved company asset [2] https://api.company-example.com", rendered)
             self.assertIn("Rejected external third-party asset [3] https://analytics-thirdparty.example.net", rendered)
             self.assertIn("STEP 4 — ADVANCED ASSESSMENT", rendered)
+            self.assertIn("[1] YES — I ACCEPT ASSESSMENT INTENSITY AND PROCEED", rendered)
 
             # Verify scanner executed all ALL-mode modules with active=True
             self.assertEqual(len(RecordingMockScanner.instances), 1)
@@ -423,24 +432,24 @@ class Prompt3AssessmentInterfaceTests(unittest.TestCase):
             )
 
     def test_05_others_menu_single_and_multiple_module_selection_and_navigation(self):
-        """Test [8] OTHERS menu: single selection, multi-selection (e.g. 1,4,8), invalid input, and back/main/exit."""
+        """Test [9] OTHERS menu: single selection, multi-selection (e.g. 1,3,8), invalid input, and back/main/exit."""
         with tempfile.TemporaryDirectory() as tmp:
             out = io.StringIO()
             # Flow:
-            # 1. URL -> 'y' -> Main menu [8] OTHERS
-            # 2. Try invalid input '99' -> select single module '4' (DNS Security Assessment) -> confirm 'y'
+            # 1. URL -> 'y' -> Main menu [9] OTHERS
+            # 2. Try invalid input '99' -> select single module '3' (DNS Security Assessment) -> confirm 'y'
             # 3. After run, choose '1' (Return to OTHERS menu)
-            # 4. Select multiple modules '1, 2, 8' (Form Security, Business Logic, Attack-Path) -> confirm 'y'
+            # 4. Select multiple modules '1, 2, 8' (Credential Exposure, Cross-Origin Boundary, Attack-Path Correlation) -> confirm 'y'
             # 5. After run, choose '3' (Finish & View Post-Scan Options) -> Post-scan [3] Exit
             inputs = iter([
                 "https://company-example.com",
                 "y",
-                "8",        # Main menu: [8] OTHERS
+                "9",        # Main menu: [9] OTHERS
                 "99",       # Invalid OTHERS selection
-                "4",        # Single selection: [4] DNS Security Assessment
+                "3",        # Single selection: [3] DNS Security & Zone Posture Assessment
                 "y",        # Confirm execution
                 "1",        # Return to OTHERS menu
-                "1,2,8",    # Multi-selection: [1] Form, [2] Business Logic, [8] Attack-Path
+                "1,2,8",    # Multi-selection: [1] Credential Exposure, [2] Cross-Origin Boundary, [8] Attack-Path Correlation
                 "y",        # Confirm execution
                 "3",        # Finish OTHERS menu
                 "3",        # Post-scan: [3] Exit
@@ -456,16 +465,16 @@ class Prompt3AssessmentInterfaceTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             rendered = out.getvalue()
 
-            self.assertIn("ADDITIONAL ASSESSMENTS", rendered)
-            self.assertIn("[1] Form Security Testing", rendered)
-            self.assertIn("[2] Business Logic Assessment", rendered)
-            self.assertIn("[3] Credential Exposure Verification", rendered)
-            self.assertIn("[4] DNS Security Assessment", rendered)
-            self.assertIn("[5] GraphQL Assessment", rendered)
-            self.assertIn("[6] Advanced TLS Assessment", rendered)
-            self.assertIn("[7] Dependency Security", rendered)
-            self.assertIn("[8] Attack-Path Analysis", rendered)
-            self.assertIn("[9] Historical Comparison", rendered)
+            self.assertIn("ADDITIONAL ASSESSMENTS (OTHERS)", rendered)
+            self.assertIn("[1] Credential & Secret Exposure Verification", rendered)
+            self.assertIn("[2] Cross-Origin, Cross-Domain & Connected Asset Boundary Assessment", rendered)
+            self.assertIn("[3] DNS Security & Zone Posture Assessment (SPF, DMARC, CAA, DNSSEC)", rendered)
+            self.assertIn("[4] GraphQL Endpoint Discovery & Schema Introspection Assessment", rendered)
+            self.assertIn("[5] Advanced TLS Cipher Grading, Forward Secrecy & AEAD Posture", rendered)
+            self.assertIn("[6] SQL Injection Verification (SQLMap Integration)", rendered)
+            self.assertIn("[7] Dependency & Third-Party Library Security Audit", rendered)
+            self.assertIn("[8] Attack-Path Correlation & Root-Cause Clustering", rendered)
+            self.assertIn("[9] Historical Comparison & Remediation Verification", rendered)
             self.assertIn("[ SELECTED MODULE DETAILS ]", rendered)
             self.assertIn("Required Permissions:", rendered)
 
@@ -476,11 +485,15 @@ class Prompt3AssessmentInterfaceTests(unittest.TestCase):
             )
             self.assertEqual(
                 RecordingMockScanner.instances[1].executed_module_ids,
-                ["form_security_testing", "business_logic_assessment", "attack_path_analysis"],
+                [
+                    "credential_exposure_verification",
+                    "cross_origin_boundary_assessment",
+                    "attack_path_correlation",
+                ],
             )
 
-    def test_06_real_scanner_execution_with_selected_modules_and_missing_dependencies(self):
-        """Run the real VulnScanner against a local HTTP fixture using OTHERS and Category selections."""
+    def test_06_real_scanner_execution_with_forms_business_logic_category_and_others(self):
+        """Run the real VulnScanner against a local HTTP fixture using [8] Forms & Business Logic Security."""
         class FixtureHandler(BaseHTTPRequestHandler):
             def do_GET(self):
                 body = (
@@ -514,14 +527,11 @@ class Prompt3AssessmentInterfaceTests(unittest.TestCase):
             out = io.StringIO()
             with tempfile.TemporaryDirectory() as tmp:
                 target_url = f"http://example.test:{server.server_port}/"
-                # Choose [8] OTHERS -> select [1,2,7,8,9] (Forms, Business Logic, Dependency, Attack-Path, Historical) -> confirm -> finish -> exit
+                # Choose [8] Forms & Business Logic Security -> runs form_security_testing, business_logic_assessment, bounded_web_crawler -> exit [3]
                 inputs = iter([
                     target_url,
                     "y",
                     "8",
-                    "1,2,7,8,9",
-                    "y",
-                    "3",
                     "3",
                 ])
                 app = interactive_ui.InteractiveScanCrawlApp(
@@ -598,10 +608,11 @@ class Prompt3AssessmentInterfaceTests(unittest.TestCase):
                 narrow_rendered = narrow_out.getvalue()
                 self.assertNotIn("\033[", narrow_rendered)
                 self.assertIn("[1] EVERYTHING", narrow_rendered)
-                self.assertIn("[2] ALL", narrow_rendered)
-                self.assertIn("[8] OTHERS", narrow_rendered)
-                self.assertIn("[1] Form Security Testing", narrow_rendered)
-                self.assertIn("[9] Historical Comparison", narrow_rendered)
+                self.assertIn("[2] ALL — ADVANCED AUTHORIZED RED-TEAM ASSESSMENT", narrow_rendered)
+                self.assertIn("[8] Forms & Business Logic Security", narrow_rendered)
+                self.assertIn("[9] OTHERS — INDIVIDUAL ASSESSMENT MODULES", narrow_rendered)
+                self.assertIn("[1] Credential & Secret Exposure Verification", narrow_rendered)
+                self.assertIn("[9] Historical Comparison & Remediation Verification", narrow_rendered)
             finally:
                 if old_no_color is None:
                     os.environ.pop("NO_COLOR", None)
@@ -644,6 +655,330 @@ class Prompt3AssessmentInterfaceTests(unittest.TestCase):
             self.assertIn("[!] Scan Interrupted: The scan was interrupted by the user. Partial findings were preserved where available.", rendered)
             self.assertIn("PARTIAL REPORTS GENERATED", rendered)
 
+    def test_08_section4_mfa_and_auth_weakness_assessments(self):
+        """Test Section 4 MFA, OTP rate limiting, remember-device, session invalidation, fixation, downgrade, password reset, and auth bypass checks."""
+        from types import SimpleNamespace
+        from network_containment import ActiveSafetyController
+        from mfa_assessment import MFAAssessmentEngine, MFAWorkflowConfig
+        from auth_assessment import ApprovedTestAccount, AuthSessionManager
+
+        scope = ScopePolicy("https://company-example.com", authorized=True, active=True, allow_controlled_write_methods=True)
+        safety = ActiveSafetyController(
+            scope_policy=scope,
+            active_approved=True,
+            enabled_modules={"mfa_testing", "auth_testing"},
+        )
+
+        # 1. MFA enforcement across routes + OTP rate limiting + remember-device + MFA change session invalidation
+        def mfa_request_fn(method, url, **kwargs):
+            if "/admin/billing" in url:
+                return SimpleNamespace(status_code=200, text='{"billing": "accessible_without_mfa"}', headers={})
+            if "/mfa/verify" in url:
+                return SimpleNamespace(
+                    status_code=200,
+                    text='{"error": "invalid code"}',
+                    headers={"Set-Cookie": "remember_device=abc123; Max-Age=31536000; Path=/"},
+                )
+            if "/account/dashboard" in url:
+                return SimpleNamespace(status_code=200, text='{"user": "still_active"}', headers={})
+            return SimpleNamespace(status_code=200, text="OK", headers={})
+
+        mfa_engine = MFAAssessmentEngine(
+            scope_policy=scope,
+            base_url="https://company-example.com",
+            request_fn=mfa_request_fn,
+            safety_controller=safety,
+        )
+        cfg = MFAWorkflowConfig(
+            account_label="customer_mfa",
+            mfa_verify_path="/mfa/verify",
+            protected_post_mfa_path="/account/dashboard",
+            pre_mfa_cookies={"pre_mfa_session": "1"},
+        )
+        route_res = mfa_engine.assess_mfa_enforcement_across_routes(
+            cfg,
+            ["/admin/billing"],
+        )
+        self.assertTrue(route_res["tested"])
+        self.assertEqual(route_res["bypasses_found"], 1)
+        self.assertEqual(route_res["control_records"][0]["control_status"], "failed")
+
+        # Missing prerequisite branch when no pre_mfa_cookies or pre_mfa_headers supplied
+        cfg_missing = MFAWorkflowConfig(
+            account_label="no_session_account",
+            mfa_verify_path="/mfa/verify",
+            protected_post_mfa_path="/account/dashboard",
+        )
+        missing_res = mfa_engine.assess_mfa_enforcement_across_routes(
+            cfg_missing,
+            ["/admin/billing"],
+        )
+        self.assertFalse(missing_res["tested"])
+        self.assertEqual(missing_res["status"], "prerequisite_missing")
+        self.assertEqual(missing_res["control_records"][0]["control_status"], "prerequisite_missing")
+
+        rate_res = mfa_engine.assess_otp_rate_limiting(
+            cfg,
+            probe_count=4,
+        )
+        self.assertFalse(rate_res["throttled_or_locked"])
+        self.assertEqual(rate_res["control_record"]["control_status"], "failed")
+
+        mfa_resp = SimpleNamespace(
+            status_code=200,
+            headers={"Set-Cookie": "remember_device=abc123; Max-Age=31536000; Path=/"},
+            text="OK",
+        )
+        rem_res = mfa_engine.assess_remember_device_security(
+            mfa_resp,
+            endpoint_path="/mfa/verify",
+        )
+        self.assertEqual(rem_res["control_record"]["control_status"], "failed")
+        self.assertGreaterEqual(len(rem_res["weaknesses"]), 1)
+
+        inv_res = mfa_engine.assess_session_invalidation_after_mfa_change(
+            pre_change_headers={"Cookie": "old_session=1"},
+            protected_verify_path="/account/dashboard",
+        )
+        self.assertTrue(inv_res["tested"])
+        self.assertFalse(inv_res["session_invalidated"])
+        self.assertEqual(inv_res["control_record"]["control_status"], "failed")
+
+        # 2. Auth session fixation, downgrade, password reset host-header, password-change session invalidation, proxy bypass, web-vs-api consistency
+        def auth_request_fn(method, url, **kwargs):
+            headers = kwargs.get("headers") or {}
+            if "/login" in url:
+                return SimpleNamespace(
+                    status_code=200,
+                    text='{"authenticated": true}',
+                    headers={"Set-Cookie": "sessionid=FIXED_PREAUTH_TOKEN_123; Path=/; HttpOnly; Secure"},
+                )
+            if "/account/profile" in url:
+                return SimpleNamespace(
+                    status_code=200,
+                    text='{"legacy_auth": "enabled", "user": "alice"}',
+                    headers={"WWW-Authenticate": 'Basic realm="Legacy"'},
+                )
+            if "/password/reset" in url:
+                return SimpleNamespace(
+                    status_code=200,
+                    text="Reset link sent: https://reset-poison-check.invalid/reset?token=12345",
+                    headers={},
+                )
+            if "/admin/users" in url:
+                if any(k in headers for k in ("X-Forwarded-For", "X-Original-URL", "X-Rewrite-URL")):
+                    return SimpleNamespace(status_code=200, text='{"users": ["admin"]}', headers={})
+                return SimpleNamespace(status_code=403, text="Forbidden", headers={})
+            if "/web/orders" in url:
+                return SimpleNamespace(status_code=401, text="Unauthorized", headers={})
+            if "/api/v1/orders" in url:
+                return SimpleNamespace(status_code=200, text='{"orders": [{"id": 1}]}', headers={})
+            return SimpleNamespace(status_code=200, text='{"ok": true}', headers={})
+
+        auth_mgr = AuthSessionManager(
+            scope_policy=scope,
+            base_url="https://company-example.com",
+            request_fn=auth_request_fn,
+            safety_controller=safety,
+        )
+        auth_mgr.register_account(
+            ApprovedTestAccount(
+                role="customer",
+                username="alice",
+                password="ApprovedPassword123!",
+                login_path="/login",
+            )
+        )
+        fix_res = auth_mgr.assess_session_fixation_and_reuse(
+            "customer",
+            pre_login_cookies={"sessionid": "FIXED_PREAUTH_TOKEN_123"},
+        )
+        self.assertTrue(fix_res["fixation_detected"])
+        self.assertEqual(fix_res["control_record"]["control_status"], "failed")
+
+        down_res = auth_mgr.assess_authentication_downgrade_paths(
+            protected_path="/account/profile",
+            login_path="/login",
+        )
+        self.assertEqual(down_res["control_record"]["control_status"], "failed")
+
+        rst_res = auth_mgr.assess_password_reset_and_recovery_workflow(
+            reset_path="/password/reset",
+            test_account_identifier="alice@company-example.com",
+        )
+        self.assertEqual(rst_res["control_record"]["control_status"], "failed")
+
+        pw_inv = auth_mgr.assess_session_invalidation_after_password_change(
+            "customer",
+            password_change_path="/account/password",
+            protected_verify_path="/account/profile",
+            trigger_change_payload={"new_password": "UpdatedApprovedPassword123!"},
+        )
+        self.assertFalse(pw_inv["session_invalidated"])
+        self.assertEqual(pw_inv["control_record"]["control_status"], "failed")
+
+        byp_res = auth_mgr.assess_authentication_bypass_indicators("/admin/users")
+        self.assertTrue(byp_res["bypass_detected"])
+        self.assertEqual(byp_res["control_record"]["control_status"], "failed")
+
+        cons_res = auth_mgr.assess_web_vs_api_auth_consistency(
+            web_protected_path="/web/orders",
+            api_equivalent_path="/api/v1/orders",
+        )
+        self.assertTrue(cons_res["inconsistency_detected"])
+        self.assertEqual(cons_res["control_record"]["control_status"], "failed")
+
+    def test_09_section5_6_7_asset_boundary_proof_classification_and_crypto(self):
+        """Test Section 5 ConnectedAssetBoundaryManager, Section 6 proof classifications, and Section 7 Argon2id + AES-256-GCM."""
+        from types import SimpleNamespace
+        from asset_discovery import (
+            ASSET_STATUS_AUTHORIZED_BY_OPERATOR,
+            ASSET_STATUS_DISCOVERED_NOT_AUTHORIZED,
+            ASSET_STATUS_EXTERNAL_THIRD_PARTY,
+            ConnectedAssetBoundaryManager,
+            assess_cross_origin_and_asset_boundaries,
+        )
+        from findings import (
+            Confidence,
+            FindingCategory,
+            Severity,
+            ValidationStatus,
+            classify_proof_of_weakness,
+            create_finding,
+        )
+        from all_mode_auth import _argon2id_raw_python
+        from argon2.low_level import Type, hash_secret_raw
+        from evidence import CredentialVault
+
+        # Section 5: 7-step connected asset boundary workflow & DISCOVERED — NOT AUTHORIZED
+        scope = ScopePolicy("https://app.company-example.com", authorized=True)
+        mgr = ConnectedAssetBoundaryManager(
+            scope_policy=scope,
+            target_url="https://app.company-example.com",
+        )
+        rec_ext = mgr.register_discovered_url("https://unapproved.partner.example/sdk.js", source_context="script_src")
+        self.assertEqual(rec_ext.authorization_status, ASSET_STATUS_EXTERNAL_THIRD_PARTY)
+        self.assertFalse(rec_ext.authorized_for_active_testing)
+
+        rec_sub = mgr.register_discovered_url("https://api.company-example.com/v1/status", source_context="fetch")
+        self.assertEqual(rec_sub.authorization_status, ASSET_STATUS_DISCOVERED_NOT_AUTHORIZED)
+        self.assertFalse(rec_sub.authorized_for_active_testing)
+
+        rec_appr = mgr.authorize_asset("https://api.company-example.com")
+        self.assertEqual(rec_appr.authorization_status, ASSET_STATUS_AUTHORIZED_BY_OPERATOR)
+        self.assertTrue(rec_appr.authorized_for_active_testing)
+
+        primary_resp = SimpleNamespace(
+            status_code=200,
+            headers={
+                "Access-Control-Allow-Origin": "https://untrusted-sub.app.company-example.com",
+                "Access-Control-Allow-Credentials": "true",
+                "Set-Cookie": "sso_token=xyz; Domain=.company-example.com; Secure; HttpOnly",
+                "Strict-Transport-Security": "max-age=31536000",
+                "Content-Security-Policy": "default-src 'self'",
+            },
+            text="",
+        )
+        summary, findings = assess_cross_origin_and_asset_boundaries(
+            primary_url="https://app.company-example.com",
+            scope_policy=scope,
+            request_fn=lambda _m, u, headers=None: (
+                primary_resp
+                if "app.company-example.com" in u
+                else SimpleNamespace(status_code=200, headers={"Access-Control-Allow-Origin": "*"}, text="")
+            ),
+            asset_manager=mgr,
+            primary_response=primary_resp,
+        )
+        self.assertEqual(len(summary["discovered_unauthorized_assets"]), 1)
+        self.assertGreaterEqual(len(findings), 3)
+
+        # Section 6: 6-tier proof-of-weakness classification
+        f_conf = create_finding(
+            title="Confirmed Issue",
+            description="Desc",
+            category=FindingCategory.AUTHENTICATION,
+            severity=Severity.HIGH,
+            confidence=Confidence.HIGH,
+            cwe="CWE-287",
+            affected_url="https://app.company-example.com",
+            http_method="GET",
+            evidence={"status": "200"},
+            expected_behavior="403",
+            observed_behavior="200",
+            potential_impact="Impact",
+            remediation="Fix",
+            validation_status=ValidationStatus.CONFIRMED,
+        )
+        self.assertEqual(classify_proof_of_weakness(f_conf), "Confirmed vulnerability")
+
+        f_repro = create_finding(
+            title="Reproducible Weakness",
+            description="Desc",
+            category=FindingCategory.CONFIGURATION,
+            severity=Severity.MEDIUM,
+            confidence=Confidence.HIGH,
+            cwe="CWE-693",
+            affected_url="https://app.company-example.com",
+            http_method="GET",
+            evidence={"header": "missing"},
+            expected_behavior="present",
+            observed_behavior="missing",
+            potential_impact="Impact",
+            remediation="Fix",
+            validation_status=ValidationStatus.REPRODUCIBLE_WEAKNESS,
+        )
+        self.assertEqual(classify_proof_of_weakness(f_repro), "Reproducible weakness")
+
+        f_inconc = create_finding(
+            title="Inconclusive",
+            description="Desc",
+            category=FindingCategory.API,
+            severity=Severity.LOW,
+            confidence=Confidence.LOW,
+            cwe="CWE-200",
+            affected_url="https://app.company-example.com",
+            http_method="GET",
+            evidence={"note": "inconclusive response"},
+            expected_behavior="E",
+            observed_behavior="O",
+            potential_impact="I",
+            remediation="R",
+            validation_status=ValidationStatus.INCONCLUSIVE,
+        )
+        self.assertEqual(classify_proof_of_weakness(f_inconc), "Inconclusive test")
+
+        f_nottest = create_finding(
+            title="Not Tested",
+            description="Desc",
+            category=FindingCategory.AUTHENTICATION,
+            severity=Severity.INFORMATIONAL,
+            confidence=Confidence.LOW,
+            cwe="CWE-287",
+            affected_url="https://app.company-example.com",
+            http_method="GET",
+            evidence={"reason": "prerequisite missing"},
+            expected_behavior="E",
+            observed_behavior="O",
+            potential_impact="I",
+            remediation="R",
+            validation_status=ValidationStatus.NOT_TESTED,
+        )
+        self.assertEqual(classify_proof_of_weakness(f_nottest), "Not tested")
+
+        # Section 7: Bit-for-bit RFC 9106 Argon2id match against argon2-cffi and AES-256-GCM CredentialVault
+        pw = b"ScanCrawlTestSecret!2026"
+        salt = b"0123456789abcdef"
+        tag_py = _argon2id_raw_python(pw, salt, time_cost=2, memory_kib=64, parallelism=1, tag_len=32)
+        tag_cffi = hash_secret_raw(pw, salt, time_cost=2, memory_cost=64, parallelism=1, hash_len=32, type=Type.ID)
+        self.assertEqual(tag_py, tag_cffi)
+
+        vault = CredentialVault()
+        token = vault.store_secret("api_token", "super-secret-value-999")
+        self.assertTrue(token.startswith("gcm$"))
+        self.assertEqual(vault.retrieve_secret("api_token"), "super-secret-value-999")
+
 
 if __name__ == "__main__":
     unittest.main()
+

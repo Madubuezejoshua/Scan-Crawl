@@ -194,6 +194,21 @@ def _argon2id_raw_python(
                 data_independent = (pass_num == 0) and (slice_num < 2)
                 addr_block: Tuple[int, ...] = zero_block
                 counter = 0
+                if data_independent:
+                    counter = 1
+                    input_block = (
+                        pass_num,
+                        lane,
+                        slice_num,
+                        m_prime,
+                        time_cost,
+                        argon2_type,
+                        counter,
+                    ) + (0,) * 121
+                    addr_block = _compress_g(
+                        zero_block,
+                        _compress_g(zero_block, input_block),
+                    )
 
                 for idx in range(segment_length):
                     if pass_num == 0 and slice_num == 0 and idx < 2:
@@ -203,7 +218,7 @@ def _argon2id_raw_python(
                     prev_col = (curr_col - 1) % q
 
                     if data_independent:
-                        if idx % 128 == 0:
+                        if idx > 0 and idx % 128 == 0:
                             counter += 1
                             input_block = (
                                 pass_num,
@@ -260,6 +275,55 @@ def _argon2id_raw_python(
     return _blake2b_long(_block_to_bytes(final_block), tag_len)
 
 
+def get_argon2id_backend() -> str:
+    """Return the active Argon2id cryptographic backend ('argon2-cffi' or 'rfc9106-stdlib')."""
+    try:
+        import argon2.low_level  # type: ignore  # noqa: F401
+
+        return "argon2-cffi"
+    except Exception:
+        return "rfc9106-stdlib"
+
+
+def _compute_argon2id_tag(
+    password: bytes,
+    salt: bytes,
+    *,
+    time_cost: int,
+    memory_kib: int,
+    parallelism: int,
+    tag_len: int,
+    force_pure_python: bool = False,
+) -> bytes:
+    """Compute an RFC 9106 Argon2id tag using argon2-cffi (libargon2 C reference) when available."""
+    if not force_pure_python:
+        try:
+            from argon2.low_level import Type, hash_secret_raw  # type: ignore
+
+            return bytes(
+                hash_secret_raw(
+                    secret=password,
+                    salt=salt,
+                    time_cost=int(time_cost),
+                    memory_cost=int(memory_kib),
+                    parallelism=int(parallelism),
+                    hash_len=int(tag_len),
+                    type=Type.ID,
+                    version=19,
+                )
+            )
+        except Exception:
+            pass
+    return _argon2id_raw_python(
+        password,
+        salt,
+        time_cost=time_cost,
+        memory_kib=memory_kib,
+        parallelism=parallelism,
+        tag_len=tag_len,
+    )
+
+
 def hash_all_mode_password(
     password: str,
     *,
@@ -268,29 +332,35 @@ def hash_all_mode_password(
     memory_kib: int = 512,
     parallelism: int = 1,
     tag_len: int = 32,
+    force_pure_python: bool = False,
 ) -> str:
-    """Hash a password using Argon2id and return a standard PHC format string."""
+    """Hash a password using Argon2id (preferring argon2-cffi) and return a standard PHC format string."""
     if not isinstance(password, str) or not password:
         raise ValueError("Password must be a non-empty string.")
     raw_salt = salt if salt is not None else secrets.token_bytes(16)
     if len(raw_salt) < 8:
         raise ValueError("Salt must be at least 8 bytes.")
 
-    # Use argon2-cffi if installed and default salt is used; otherwise use deterministic RFC 9106 engine
-    tag = _argon2id_raw_python(
+    tag = _compute_argon2id_tag(
         password.encode("utf-8"),
         raw_salt,
         time_cost=time_cost,
         memory_kib=memory_kib,
         parallelism=parallelism,
         tag_len=tag_len,
+        force_pure_python=force_pure_python,
     )
     b64_salt = _b64_encode_nopad(raw_salt)
     b64_tag = _b64_encode_nopad(tag)
     return f"$argon2id$v=19$m={memory_kib},t={time_cost},p={parallelism}${b64_salt}${b64_tag}"
 
 
-def verify_all_mode_password(password: str, encoded_hash: str) -> bool:
+def verify_all_mode_password(
+    password: str,
+    encoded_hash: str,
+    *,
+    force_pure_python: bool = False,
+) -> bool:
     """Constant-time verification of an Argon2id PHC string against a password."""
     if not isinstance(password, str) or not isinstance(encoded_hash, str):
         return False
@@ -312,13 +382,14 @@ def verify_all_mode_password(password: str, encoded_hash: str) -> bool:
         expected_tag = _b64_decode_nopad(parts[5])
         if len(raw_salt) < 8 or len(expected_tag) < 16:
             return False
-        computed_tag = _argon2id_raw_python(
+        computed_tag = _compute_argon2id_tag(
             password.encode("utf-8"),
             raw_salt,
             time_cost=time_cost,
             memory_kib=memory_kib,
             parallelism=parallelism,
             tag_len=len(expected_tag),
+            force_pure_python=force_pure_python,
         )
         return hmac.compare_digest(computed_tag, expected_tag)
     except Exception:

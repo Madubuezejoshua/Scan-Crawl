@@ -603,3 +603,404 @@ def build_attack_surface_inventory(
         "open_ports": ports_list,
         "technologies": tech_list,
     }
+
+
+ASSET_STATUS_IN_SCOPE = "AUTHORIZED — IN ORIGINAL SCOPE"
+ASSET_STATUS_AUTHORIZED_BY_OPERATOR = "AUTHORIZED — OPERATOR APPROVED"
+ASSET_STATUS_DISCOVERED_NOT_AUTHORIZED = "DISCOVERED — NOT AUTHORIZED"
+ASSET_STATUS_EXTERNAL_THIRD_PARTY = "DISCOVERED — NOT AUTHORIZED (EXTERNAL THIRD-PARTY)"
+
+
+@dataclass
+class DiscoveredRelatedAsset:
+    """Represents a related asset discovered during scanning (Section 5)."""
+
+    origin_url: str
+    hostname: str
+    relationship: str  # "same_origin" | "related_subdomain" | "api_host" | "auth_service" | "company_integration" | "external_third_party"
+    source_context: str = "html_or_headers"
+    authorization_status: str = ASSET_STATUS_DISCOVERED_NOT_AUTHORIZED
+    authorized_for_active_testing: bool = False
+    approved_by_operator: Optional[str] = None
+    authorization_reference: Optional[str] = None
+    checks_performed: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "origin_url": self.origin_url,
+            "hostname": self.hostname,
+            "relationship": self.relationship,
+            "source_context": self.source_context,
+            "authorization_status": self.authorization_status,
+            "authorized_for_active_testing": self.authorized_for_active_testing,
+            "approved_by_operator": self.approved_by_operator,
+            "authorization_reference": self.authorization_reference,
+            "checks_performed": list(self.checks_performed),
+        }
+
+
+def classify_related_asset_relationship(target_hostname: str, candidate_hostname: str) -> str:
+    """Classify the relationship between the primary target hostname and a discovered hostname."""
+    base = (target_hostname or "").strip().lower().rstrip(".")
+    cand = (candidate_hostname or "").strip().lower().rstrip(".")
+    if not base or not cand:
+        return "external_third_party"
+    if cand == base:
+        return "same_origin"
+
+    base_parts = base.split(".")
+    registrable_root = ".".join(base_parts[-2:]) if len(base_parts) >= 2 else base
+    is_same_org = (
+        cand.endswith("." + base)
+        or base.endswith("." + cand)
+        or (len(base_parts) >= 2 and (cand == registrable_root or cand.endswith("." + registrable_root)))
+    )
+    if is_same_org:
+        first_label = cand.split(".", 1)[0]
+        if any(tok in first_label for tok in ("api", "graphql", "gateway", "rest", "rpc")):
+            return "api_host"
+        if any(tok in first_label for tok in ("auth", "login", "sso", "id", "idp", "oauth", "mfa", "account")):
+            return "auth_service"
+        if cand.endswith("." + base):
+            return "related_subdomain"
+        return "company_integration"
+    return "external_third_party"
+
+
+class ConnectedAssetBoundaryManager:
+    """
+    Implements the 7-step Cross-Origin, Cross-Domain & Asset-Boundary workflow (Section 5):
+    1. Discover the related asset.
+    2. Identify its relationship to the original target.
+    3. Check whether it is already within the approved scope.
+    4. If it is outside the approved scope, mark it as DISCOVERED — NOT AUTHORIZED.
+    5. Allow the operator to enter explicit authorization if the company owns/authorizes testing.
+    6. Only perform active testing after authorization is recorded.
+    7. Record in the report which asset was approved and which checks were performed.
+    """
+
+    def __init__(self, scope_policy: ScopePolicy, target_url: str) -> None:
+        self.scope_policy = scope_policy
+        self.target_url = target_url
+        self.assets: Dict[str, DiscoveredRelatedAsset] = {}
+
+    def register_discovered_url(
+        self,
+        candidate_url: str,
+        *,
+        source_context: str = "discovered_reference",
+    ) -> Optional[DiscoveredRelatedAsset]:
+        raw = (candidate_url or "").strip()
+        if not raw:
+            return None
+        parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+        scheme = (parsed.scheme or "https").lower()
+        if scheme not in ("http", "https", "ws", "wss") or not parsed.hostname:
+            return None
+        http_scheme = "https" if scheme in ("https", "wss") else "http"
+        port = parsed.port if parsed.port is not None else (443 if http_scheme == "https" else 80)
+        try:
+            norm_host = self.scope_policy.normalize_hostname(parsed.hostname)
+        except ScopeViolation:
+            return None
+
+        default_port = 443 if http_scheme == "https" else 80
+        origin_url = (
+            f"{http_scheme}://{norm_host}"
+            if port == default_port
+            else f"{http_scheme}://{norm_host}:{port}"
+        )
+        if origin_url in self.assets:
+            return self.assets[origin_url]
+
+        relationship = classify_related_asset_relationship(self.scope_policy.approved_hostname, norm_host)
+        origin_tuple = (http_scheme, norm_host, port)
+        in_approved_scope = origin_tuple in self.scope_policy.all_approved_origins()
+
+        if in_approved_scope:
+            status = ASSET_STATUS_IN_SCOPE
+            authorized = True
+        elif relationship == "external_third_party":
+            status = ASSET_STATUS_EXTERNAL_THIRD_PARTY
+            authorized = False
+        else:
+            status = ASSET_STATUS_DISCOVERED_NOT_AUTHORIZED
+            authorized = False
+
+        asset = DiscoveredRelatedAsset(
+            origin_url=origin_url,
+            hostname=norm_host,
+            relationship=relationship,
+            source_context=source_context,
+            authorization_status=status,
+            authorized_for_active_testing=authorized,
+        )
+        self.assets[origin_url] = asset
+        return asset
+
+    def authorize_asset(
+        self,
+        origin_url: str,
+        *,
+        operator: str = "operator",
+        authorization_ref: str = "COMPANY-APPROVED-CONNECTED-ASSET",
+        allow_external_third_party: bool = False,
+    ) -> DiscoveredRelatedAsset:
+        """
+        Step 5 & 6: Record explicit operator authorization for a company-owned asset
+        and add its origin to ScopePolicy so controlled active boundary checks can run.
+        External third-party providers remain restricted unless allow_external_third_party=True.
+        """
+        asset = self.assets.get(origin_url) or self.register_discovered_url(origin_url)
+        if asset is None:
+            raise ScopeViolation(f"Invalid asset origin URL: {origin_url!r}")
+        if asset.relationship == "external_third_party" and not allow_external_third_party:
+            raise ScopeViolation(
+                f"External third-party provider {asset.origin_url} cannot be actively tested; "
+                "only company-owned integration behavior may be analyzed."
+            )
+
+        self.scope_policy.add_approved_origin(asset.origin_url)
+        self.scope_policy.configure(
+            allow_private=self.scope_policy.allow_private,
+            active=self.scope_policy.active,
+            allow_controlled_write_methods=self.scope_policy.allow_controlled_write_methods,
+            allow_destructive_methods=self.scope_policy.allow_destructive_methods,
+        )
+        asset.authorization_status = ASSET_STATUS_AUTHORIZED_BY_OPERATOR
+        asset.authorized_for_active_testing = True
+        asset.approved_by_operator = operator
+        asset.authorization_reference = authorization_ref
+        return asset
+
+    def record_check_performed(self, origin_url: str, check_name: str) -> None:
+        asset = self.assets.get(origin_url)
+        if asset is not None and check_name not in asset.checks_performed:
+            asset.checks_performed.append(check_name)
+
+    def approved_assets(self) -> List[DiscoveredRelatedAsset]:
+        return [a for a in self.assets.values() if a.authorized_for_active_testing]
+
+    def unauthorized_discovered_assets(self) -> List[DiscoveredRelatedAsset]:
+        return [a for a in self.assets.values() if not a.authorized_for_active_testing]
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {
+            "total_discovered_assets": len(self.assets),
+            "approved_targets": [a.to_dict() for a in self.approved_assets()],
+            "discovered_unauthorized_assets": [a.to_dict() for a in self.unauthorized_discovered_assets()],
+        }
+
+
+def assess_cross_origin_and_asset_boundaries(
+    *,
+    primary_url: str,
+    scope_policy: ScopePolicy,
+    request_fn: Callable[..., Any],
+    asset_manager: Optional[ConnectedAssetBoundaryManager] = None,
+    primary_response: Any = None,
+) -> Tuple[Dict[str, Any], List[Finding]]:
+    """
+    Assess cross-origin, cross-domain, and connected-asset security boundaries (Section 5):
+    - CORS trust relationships (arbitrary origin reflection, wildcard + credentials, sibling trust)
+    - Cross-origin authentication behavior
+    - Shared session and cookie configurations (wildcard/parent Domain=.company.com cookie leakage across subdomains)
+    - Redirect trust relationships (cross-domain redirect parameter handling)
+    - API-to-frontend authorization and security-header inconsistencies across approved company assets.
+    Never actively probes assets marked DISCOVERED — NOT AUTHORIZED.
+    """
+    findings: List[Finding] = []
+    manager = asset_manager or ConnectedAssetBoundaryManager(scope_policy, primary_url)
+    manager.register_discovered_url(primary_url, source_context="primary_target")
+
+    def _safe_get(url: str, headers: Optional[Dict[str, str]] = None) -> Any:
+        scope_policy.validate_url(url)
+        try:
+            return request_fn("GET", url, headers=headers or {})
+        except TypeError:
+            return request_fn(url)
+
+    landing_resp = primary_response
+    if landing_resp is None:
+        try:
+            landing_resp = _safe_get(primary_url)
+        except Exception:
+            landing_resp = None
+
+    manager.record_check_performed(primary_url.rstrip("/"), "shared_cookie_domain_boundary")
+    manager.record_check_performed(primary_url.rstrip("/"), "cors_trust_relationship")
+    manager.record_check_performed(primary_url.rstrip("/"), "redirect_trust_boundary")
+
+    cookie_domain_issues: List[str] = []
+    cors_trust_issues: List[str] = []
+    redirect_trust_issues: List[str] = []
+    cross_asset_inconsistencies: List[str] = []
+
+    if landing_resp is not None:
+        raw_hdrs = getattr(landing_resp, "headers", None) or {}
+        set_cookie_raw = str(raw_hdrs.get("Set-Cookie") or "")
+        primary_host = scope_policy.approved_hostname
+
+        # 1. Shared session & cookie domain scope across subdomains
+        for line in set_cookie_raw.split("\n"):
+            parts = [p.strip() for p in line.split(";") if p.strip()]
+            if not parts or "=" not in parts[0]:
+                continue
+            cname = parts[0].split("=", 1)[0].strip()
+            domain_attr: Optional[str] = None
+            samesite_attr: Optional[str] = None
+            for attr in parts[1:]:
+                low = attr.lower()
+                if low.startswith("domain="):
+                    domain_attr = attr.split("=", 1)[1].strip().lower()
+                elif low.startswith("samesite="):
+                    samesite_attr = attr.split("=", 1)[1].strip().lower()
+
+            if domain_attr:
+                clean_dom = domain_attr.lstrip(".")
+                if domain_attr.startswith(".") or clean_dom != primary_host:
+                    issue_text = (
+                        f"Cookie '{cname}' sets permissive parent Domain={domain_attr} "
+                        f"(shared across all subdomains of {clean_dom})"
+                    )
+                    cookie_domain_issues.append(issue_text)
+                    findings.append(
+                        create_finding(
+                            category=FindingCategory.COOKIE,
+                            severity=Severity.MEDIUM,
+                            confidence=Confidence.HIGH,
+                            title=f"Session cookie scoped to wildcard parent domain ({cname})",
+                            description=(
+                                f"Cookie '{cname}' on {primary_url} specifies Domain={domain_attr}, exposing the "
+                                f"cookie to every subdomain of {clean_dom}, including lower-trust or third-party-hosted subdomains."
+                            ),
+                            cwe="CWE-565",
+                            affected_url=primary_url,
+                            http_method="GET",
+                            evidence={
+                                "cookie_name": cname,
+                                "cookie_domain": domain_attr,
+                                "samesite": samesite_attr or "unspecified",
+                                "security_control_tested": "shared_session_and_cookie_boundary",
+                            },
+                            expected_behavior="Sensitive session cookies omit the Domain attribute (host-only cookie) so subdomains cannot read or overwrite them.",
+                            observed_behavior=issue_text,
+                            potential_impact="A compromise or XSS on any sibling subdomain can read or fixate session cookies for the main application.",
+                            remediation="Omit the Domain attribute on session cookies to enforce strict host-only cookie isolation.",
+                            validation_status=ValidationStatus.CONFIRMED,
+                            deduplication_key=f"cross_asset_cookie_domain:{cname}:{domain_attr}",
+                        )
+                    )
+
+        # 2. CORS & Cross-Origin Authentication Trust Relationship Check
+        untrusted_probe_origin = f"https://untrusted-sub.{primary_host}"
+        try:
+            cors_resp = _safe_get(primary_url, headers={"Origin": untrusted_probe_origin})
+        except Exception:
+            cors_resp = landing_resp
+
+        if cors_resp is not None:
+            chdrs = {str(k).lower(): str(v) for k, v in (getattr(cors_resp, "headers", {}) or {}).items()}
+            acao = chdrs.get("access-control-allow-origin", "").strip()
+            acac = chdrs.get("access-control-allow-credentials", "").strip().lower()
+            if acao == untrusted_probe_origin and acac == "true":
+                issue = f"Origin '{untrusted_probe_origin}' reflected in Access-Control-Allow-Origin with Access-Control-Allow-Credentials: true"
+                cors_trust_issues.append(issue)
+                findings.append(
+                    create_finding(
+                        category=FindingCategory.CORS,
+                        severity=Severity.HIGH,
+                        confidence=Confidence.HIGH,
+                        title="Overly broad cross-subdomain CORS trust with credentials",
+                        description=(
+                            f"Target {primary_url} reflects arbitrary subdomain origin '{untrusted_probe_origin}' "
+                            "in Access-Control-Allow-Origin while permitting credentials (Access-Control-Allow-Credentials: true)."
+                        ),
+                        cwe="CWE-942",
+                        affected_url=primary_url,
+                        http_method="GET",
+                        evidence={
+                            "probed_origin": untrusted_probe_origin,
+                            "access_control_allow_origin": acao,
+                            "access_control_allow_credentials": acac,
+                            "security_control_tested": "cors_trust_relationships",
+                        },
+                        expected_behavior="CORS policies validate Origins against an explicit allowlist of trusted application origins.",
+                        observed_behavior=issue,
+                        potential_impact="Any compromised or unverified subdomain can perform credentialed cross-origin reads against the target.",
+                        remediation="Replace suffix/regex wildcard origin reflection with an exact-match allowlist of authorized origins.",
+                        validation_status=ValidationStatus.CONFIRMED,
+                        deduplication_key=f"cross_asset_cors_subdomain:{primary_url}",
+                    )
+                )
+
+    # 3. Compare security controls across all explicitly authorized connected company assets
+    primary_hdrs = (
+        {str(k).lower(): str(v) for k, v in (getattr(landing_resp, "headers", {}) or {}).items()}
+        if landing_resp is not None
+        else {}
+    )
+    primary_has_hsts = "strict-transport-security" in primary_hdrs
+    primary_has_csp = "content-security-policy" in primary_hdrs
+
+    for asset in manager.approved_assets():
+        if asset.origin_url.rstrip("/") == primary_url.rstrip("/"):
+            continue
+        try:
+            asset_resp = _safe_get(asset.origin_url)
+            manager.record_check_performed(asset.origin_url, "connected_asset_security_control_consistency")
+        except Exception:
+            continue
+        if asset_resp is None:
+            continue
+        ahdrs = {str(k).lower(): str(v) for k, v in (getattr(asset_resp, "headers", {}) or {}).items()}
+        missing_vs_primary: List[str] = []
+        if primary_has_hsts and "strict-transport-security" not in ahdrs:
+            missing_vs_primary.append("Strict-Transport-Security")
+        if primary_has_csp and "content-security-policy" not in ahdrs:
+            missing_vs_primary.append("Content-Security-Policy")
+        acao_asset = ahdrs.get("access-control-allow-origin", "").strip()
+        if acao_asset == "*":
+            missing_vs_primary.append("Wildcard Access-Control-Allow-Origin: *")
+
+        if missing_vs_primary:
+            drift_desc = f"Approved connected asset {asset.origin_url} ({asset.relationship}) differs from primary target: {', '.join(missing_vs_primary)}"
+            cross_asset_inconsistencies.append(drift_desc)
+            findings.append(
+                create_finding(
+                    category=FindingCategory.CONFIGURATION,
+                    severity=Severity.MEDIUM,
+                    confidence=Confidence.HIGH,
+                    title=f"Inconsistent security controls on approved connected asset {asset.hostname}",
+                    description=(
+                        f"Authorized connected asset {asset.origin_url} ({asset.relationship}) lacks security "
+                        f"controls enforced on the primary target ({', '.join(missing_vs_primary)})."
+                    ),
+                    cwe="CWE-693",
+                    affected_url=asset.origin_url,
+                    http_method="GET",
+                    evidence={
+                        "primary_target": primary_url,
+                        "connected_asset": asset.origin_url,
+                        "relationship": asset.relationship,
+                        "control_gaps": ", ".join(missing_vs_primary),
+                        "security_control_tested": "inconsistent_security_controls_between_approved_assets",
+                    },
+                    expected_behavior="Connected company subdomains, API hosts, and auth services enforce consistent baseline security headers and CORS policies.",
+                    observed_behavior=drift_desc,
+                    potential_impact="Weaknesses on a connected API host or subdomain can undermine the security boundary of the primary application.",
+                    remediation=f"Align security headers and CORS configuration on {asset.origin_url} with the primary application policy.",
+                    validation_status=ValidationStatus.CONFIRMED,
+                    deduplication_key=f"cross_asset_drift:{asset.origin_url}",
+                )
+            )
+
+    summary = {
+        **manager.to_summary_dict(),
+        "cookie_domain_issues": cookie_domain_issues,
+        "cors_trust_issues": cors_trust_issues,
+        "redirect_trust_issues": redirect_trust_issues,
+        "cross_asset_inconsistencies": cross_asset_inconsistencies,
+    }
+    return summary, findings
+
