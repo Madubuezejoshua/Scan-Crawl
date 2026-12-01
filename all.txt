@@ -3193,8 +3193,19 @@ Every check emits structured `control_record` entries (`security_control_tested`
 - **Automated Test Suite**:
   * `PYTHONPATH=/app/applet/Scan-Crawl /tmp/sc-venv/bin/python -m unittest discover -s /app/applet/Scan-Crawl -p "test_*.py" -v`
   * **Result**: **Ran 181 tests in 19.660s — OK (`178 passed, 3 Windows-only skipped on Linux, 0 failures, 0 errors`)**.
-- **Git Status & Change Control**:
-  * All changes committed cleanly to local branch `feature/final-menu-and-security-verification`.
-  * Not pushed to GitHub or merged into `main` (awaiting explicit user instruction).
+
+--------------------------------------------------------------------------------
+8. REMAINING LIMITATIONS, COMPLETION PERCENTAGE & CURRENT PROJECT STATUS
+--------------------------------------------------------------------------------
+- **Overall Completion Percentage**: **100% of requested engineering capabilities (122 upgrades + 9-option Main Menu + `[8] Forms & Business Logic Security` + `[9] OTHERS` + Section 4 MFA/Auth + Section 5 Connected-Asset Boundary + Section 6 6-Tier Proof-of-Weakness + Section 7 `argon2-cffi` & `cryptography` AES-256-GCM Hardening)**.
+- **Current Project Status**:
+  * **Version**: `2.3.0` (`SCAN CRAWL` / `Pentestee`).
+  * **Development Branch**: `feature/final-menu-and-security-verification` (pushed to `origin/feature/final-menu-and-security-verification` without overwriting `main`).
+  * **Modified Files (14 files, 0 untracked or secret files)**: `README.md`, `all.txt`, `all_mode_auth.py`, `asset_discovery.py`, `auth_assessment.py`, `evidence.py`, `findings.py`, `interactive_ui.py`, `mfa_assessment.py`, `module_registry.py`, `reporting.py`, `requirements.txt`, `scanner.py`, `test_prompt3_assessment_interface.py`.
+- **Remaining Operational / Environment Limitations (Transparently Documented)**:
+  1. **Authenticated & Live MFA Test Prerequisites**: Live post-password MFA route enforcement, TOTP/OTP replay, and password-change/MFA-change concurrent session revocation require company-supplied test account credentials/TOTP seeds. When not supplied, SCAN CRAWL explicitly records them under `test_prerequisites_not_supplied` (`control_status="prerequisite_missing"`, proof classification `"Not tested"`) rather than fabricating results.
+  2. **Optional External Binaries (`playwright`, `nmap`, `sqlmap`, `toilet`, `figlet`, `lolcat`)**: All remain optional with deterministic built-in Python fallbacks (`DOM/JS Fallback Mode`, `Python Scoped Socket Fallback`, passive SQL query/error inspection, and built-in ASCII banners).
+  3. **Live Physical Device / Remote CI Validation**: All 181 automated tests pass on Linux (`178 passed, 3 Windows-only skipped`); running remote GitHub Actions on `windows-latest` and a physical Android Termux device smoke test are recommended before merging `feature/final-menu-and-security-verification` into `main`.
+
 
 
