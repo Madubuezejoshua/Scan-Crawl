@@ -3430,3 +3430,89 @@ PART IX — FINAL COMPLETION, WINDOWS & UBUNTU VERIFICATION, AND RELEASE RECORD 
    - **Engineering Implementation Completion**: **100%** (all 27 modules, 9-option menu, Phase 2.1–2.5 features, 5 report formats, and 182 automated tests implemented).
    - **Verified Release Readiness**: **96%** (100% of locally runnable Windows and Ubuntu checks pass with 0 failures/errors; remaining 4% requires external physical Android Termux device validation, Kali host smoke check, live target credentials/TOTP, and optional external binaries).
    - **Release Target**: `https://github.com/Madubuezejoshua/Scan-Crawl.git` (`main`).
+
+================================================================================
+PART X — FINAL RELEASE SIGN-OFF AND EXTERNAL VALIDATION STATUS
+================================================================================
+Date: 2026-12-01
+Author: Hydrogen (Chief Release Engineer & Final QA Authority)
+
+1. **Actual GitHub Repository & Branch**:
+   - Repository: `https://github.com/Madubuezejoshua/Scan-Crawl.git` (`Madubuezejoshua/Scan-Crawl`)
+   - Target Branch: `main` (`origin/main`)
+
+2. **Verified Code Commit & Hash Parity (Pre-Sign-Off Code State)**:
+   - Verified Local `HEAD`: `ba465f9e782edb0421e5573da8e75cb2820b1511`
+   - Verified Remote `origin/refs/heads/main`: `ba465f9e782edb0421e5573da8e75cb2820b1511`
+   - Match Status: **MATCH** (`git rev-parse HEAD` == `git ls-remote origin refs/heads/main`).
+
+3. **GitHub Actions CI/CD Verification**:
+   - Workflow Run ID: `46663003234` (Workflow: `CI`, Head SHA: `ba465f9e78`, Created: `2026-12-01T14:03:11Z`)
+   - Overall Status / Conclusion: **`completed` / `success`**
+   - Job Matrix (`10 / 10` jobs passed):
+     * `ubuntu-latest` Python `3.10`, `3.11`, `3.12`, `3.13`, `3.14`: `5 / 5` `completed / success`
+     * `windows-latest` Python `3.10`, `3.11`, `3.12`, `3.13`, `3.14`: `5 / 5` `completed / success`
+
+4. **Final Windows Verification Results (`.venv`, Python `3.13.16`)**:
+   - `.\.venv\Scripts\python.exe -m compileall -q -x "[\\/]\.venv[\\/]|scan-crawl-dec-1-2026-1-49-37-pm" .` -> exit `0` (`OK`).
+   - `.\.venv\Scripts\python.exe -m unittest discover -s . -p "test_*.py"` -> **`Ran 182 tests in 185.534s — OK (skipped=6)`** (`176` passed, `6` POSIX-only skipped on Windows, `0` failures, `0` errors).
+   - Windows CMD (`cmd.exe /c install.bat`, `scan-crawl.bat --check-env`, `scan-crawl.bat --help`) and PowerShell (`install.ps1`, `scan-crawl.ps1` in directories with spaces via `CrossPlatformLiveShellTests`) verified passing.
+
+5. **Final Ubuntu Verification Results (WSL 2 `Ubuntu 24.04.5 LTS`, `.venv`, Python `3.12.3`)**:
+   - `./install.sh` + `./scan-crawl.sh --check-env` -> `Core Scanner Ready: YES`.
+   - `.venv/bin/python -m compileall -q -x '/\.venv/' .` -> exit `0` (`OK`).
+   - `.venv/bin/python -m unittest discover -s . -p 'test_*.py'` -> **`Ran 182 tests in 133.136s — OK (skipped=3)`** (`179` passed, `3` Windows-only skipped on Linux, `0` failures, `0` errors).
+
+6. **Android Termux Validation & Physical-Device Status**:
+   - **Verified Checks**: `bash -n install-termux.sh`, `install-termux.sh --help`, non-root user-space `.venv` installation inside a directory with spaces (`/tmp/Scan Crawl Termux Space`), `./scan-crawl.sh --check-env` (`Core Scanner Ready: YES`), `./scan-crawl.sh --help`, interactive menu startup (`[ SYSTEM STATUS ]`, `ENTER TARGET URL`), and `test_cross_platform.py` Termux `$PREFIX` / `TERMUX_VERSION` / 44-col banner tests.
+   - **Physical-Device Status**: **EXTERNALLY PENDING** (`adb` not installed on host, no physical Android phone attached).
+
+7. **Kali Linux Validation & Physical-Host Status**:
+   - **Verified Checks**: `bash -n install.sh scan-crawl.sh`, full Ubuntu 24.04 PEP 668 `.venv` install and 182-test run (179 passed, 3 Windows-only skipped), and `test_cross_platform.py` simulated Kali `/etc/os-release` detection.
+   - **Physical-Host Status**: **EXTERNALLY PENDING** (no live Kali Linux host/VM attached; verified on Ubuntu 24.04 + simulated Kali detection).
+
+8. **Optional External-Tool Integration Status**:
+   - `nmap`: Installed on Ubuntu 24.04 (`/usr/bin/nmap`, `Nmap version 7.94SVN`); absent on Windows host (graceful Python TCP socket fallback verified on Windows).
+   - `playwright` / Chromium: Not installed (`is_playwright_available() == False`); graceful deterministic DOM/SPA fallback verified.
+   - `sqlmap`: Not installed on Windows or Ubuntu; graceful skip with platform-aware install hints verified.
+   - `toilet`, `figlet`, `lolcat`: Not installed on Windows or Ubuntu; built-in Python ASCII wide + stacked banner fallback verified (subprocess pipeline mocked in `test_start.py`).
+
+9. **Authentication & MFA External Prerequisites**:
+   - Local HTTP/HTTPS test harnesses verify authenticated crawling, session expiry re-login, differential unauth-vs-auth comparison, TOTP generation, and MFA step-skip/replay detection (`test_05`, `test_10`).
+   - Missing credentials and missing TOTP seeds are explicitly reported as `prerequisite_missing` (`"Not tested"`), never fabricated as passes.
+   - **External Prerequisites for Live Engagement**: Company-issued test account(s) (low-priv + high-priv roles), authorized login URL/form/API spec, and Base32 TOTP seed or interactive operator OTP input.
+
+10. **Final Security-Review Findings**:
+    - `git grep` secret scan across all tracked `.py`, `.sh`, `.bat`, `.ps1`, and `.yml` files confirmed zero real credentials, API keys, or private keys (only synthetic test fixtures in `test_*.py`).
+    - Verified `argon2-cffi==25.1.0` and `cryptography==50.0.2` (`AESGCM`) active in `.venv`.
+    - Single-origin `ScopePolicy`, DNS/IP pinning, TLS `CERT_REQUIRED` + `check_hostname`, proxy disabling, bounded subprocesses, and protected ALL-mode 4-step gate remain intact.
+
+11. **Remaining Known Limitations**:
+    - Physical Android Termux device, live Kali Linux host, live company credentials/TOTP seeds, and optional external binaries (`playwright`, `sqlmap`, `toilet`/`figlet`/`lolcat`, Windows `nmap`) are outside local automated test execution.
+
+12. **Exact Manual Validation Procedures for Outstanding External Checks**:
+    - **Android Termux (on Android phone)**:
+      ```bash
+      pkg update && pkg upgrade -y
+      pkg install -y git python
+      git clone https://github.com/Madubuezejoshua/Scan-Crawl.git
+      cd Scan-Crawl
+      bash install-termux.sh
+      ./scan-crawl.sh --check-env
+      .venv/bin/python -m unittest discover -s . -p "test_*.py"
+      ```
+    - **Kali Linux (on Kali host/VM)**:
+      ```bash
+      git clone https://github.com/Madubuezejoshua/Scan-Crawl.git
+      cd Scan-Crawl
+      ./install.sh
+      ./scan-crawl.sh --check-env
+      .venv/bin/python -m unittest discover -s . -p "test_*.py"
+      ```
+    - **Optional External Tools (Ubuntu/Kali)**:
+      `sudo apt-get install -y nmap sqlmap toilet figlet lolcat` and `pip install playwright && playwright install chromium`.
+
+13. **Final Assessment**:
+    - **Engineering Implementation**: **100%** (all 27 modules, 9-option menu, Phase 2.1–2.5 capabilities, 5 report formats, and 182 automated tests implemented).
+    - **Verified Release Readiness**: **96%** (all locally runnable Windows, Ubuntu, and 10/10 GitHub Actions CI checks pass with `0` failures and `0` errors; remaining `4%` consists of the external physical device, Kali host, live credential/TOTP, and optional binary validations above).
+    - **Release Sign-Off**: **TECHNICALLY READY FOR RELEASE** (pending only external device/target prerequisites listed in Sections 6–9).
