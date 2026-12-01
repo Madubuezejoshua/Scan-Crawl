@@ -48,6 +48,11 @@ def default_coverage_summary() -> Dict[str, Any]:
         "api_specs_discovered_count": 0,
         "api_specs_discovered": [],
         "api_routes_discovered_count": 0,
+        "api_routes_tested_count": 0,
+        "spa_routes_discovered_count": 0,
+        "spa_routes_discovered": [],
+        "application_type": "unknown",
+        "inspection_mode": "static_and_http_get",
         "crawl_limits_reached": [],
         "skipped_external_urls_count": 0,
     }
@@ -125,6 +130,7 @@ def build_scan_summary(
     tests_executed: Optional[Sequence[Any]] = None,
     tests_skipped: Optional[Sequence[Dict[str, Any]]] = None,
     tests_failed: Optional[Sequence[Dict[str, Any]]] = None,
+    module_outcomes: Optional[Sequence[Dict[str, Any]]] = None,
     test_prerequisites_not_supplied: Optional[Sequence[Dict[str, Any]]] = None,
     security_control_ledger: Optional[Sequence[Dict[str, Any]]] = None,
     cross_origin_boundaries: Optional[Dict[str, Any]] = None,
@@ -244,6 +250,7 @@ def build_scan_summary(
         "tests_executed": computed_tests_executed,
         "tests_skipped": computed_tests_skipped,
         "tests_failed": computed_tests_failed,
+        "module_outcomes": list(module_outcomes or []),
         "test_prerequisites_not_supplied": list(test_prerequisites_not_supplied or []),
         "checks": checks_map,
         "coverage": merged_coverage,
@@ -358,7 +365,11 @@ def format_txt_footer(
             f"inline_scripts={cov['inline_scripts_analyzed_count']}, "
             f"source_maps={cov['source_maps_analyzed_count']}, "
             f"api_specs={cov['api_specs_discovered_count']}, "
-            f"api_routes_untested={cov['api_routes_discovered_count']}"
+            f"api_routes_untested={cov['api_routes_discovered_count']}, "
+            f"api_routes_tested={cov.get('api_routes_tested_count', 0)}, "
+            f"spa_routes_discovered={cov.get('spa_routes_discovered_count', 0)}, "
+            f"application_type={cov.get('application_type', 'unknown')}, "
+            f"inspection_mode={cov.get('inspection_mode', 'static_and_http_get')}"
         ),
     ]
     if summary.get("tests_failed"):
@@ -765,7 +776,11 @@ def build_markdown_report(
             f"| Inline scripts analyzed | {cov['inline_scripts_analyzed_count']} |",
             f"| Source maps analyzed | {cov['source_maps_analyzed_count']} |",
             f"| API specifications discovered & parsed | {cov['api_specs_discovered_count']} |",
-            f"| API routes extracted from specs (not invoked) | {cov['api_routes_discovered_count']} |",
+            f"| API routes discovered (not invoked) | {cov['api_routes_discovered_count']} |",
+            f"| API routes actively tested | {cov.get('api_routes_tested_count', 0)} |",
+            f"| SPA client-side routes discovered (static JS/DOM) | {cov.get('spa_routes_discovered_count', 0)} |",
+            f"| Detected application architecture | {cov.get('application_type', 'unknown')} |",
+            f"| Inspection mode | {cov.get('inspection_mode', 'static_and_http_get')} |",
             f"| External links skipped out of scope | {cov['skipped_external_urls_count']} |",
             f"| Modules completed | {len(summary.get('tests_executed') or ())} |",
             f"| Modules skipped | {len(summary.get('tests_skipped') or ())} |",
@@ -775,6 +790,22 @@ def build_markdown_report(
 
     if cov.get("crawl_limits_reached"):
         lines.extend(["", "**Crawl & Analysis Limits Reached:** " + ", ".join(cov["crawl_limits_reached"])])
+
+    outcomes = summary.get("module_outcomes") or []
+    if outcomes:
+        lines.extend(
+            [
+                "",
+                "## Module Execution Outcomes",
+                "",
+                "| Module | Outcome | Findings | Detail |",
+                "| --- | --- | ---: | --- |",
+            ]
+        )
+        for item in outcomes:
+            lines.append(
+                f"| `{item.get('module_id', '')}` | {item.get('outcome', '')} | {item.get('findings_count', 0)} | {str(item.get('detail', '')).replace('|', '/')} |"
+            )
 
     lifecycle = summary.get("lifecycle")
     if lifecycle:

@@ -1350,6 +1350,162 @@ class Prompt3AssessmentInterfaceTests(unittest.TestCase):
                 self.assertNotIn("simulated_failing_module", fail_scanner.tests_executed_list)
                 self.assertEqual(len(fail_scanner.tests_failed_list), 1)
                 self.assertEqual(fail_scanner.tests_failed_list[0]["module_id"], "simulated_failing_module")
+                self.assertEqual(
+                    fail_scanner.last_summary["module_outcomes"][0]["outcome"],
+                    "Failed with an actionable error",
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_12_spa_route_discovery_and_all_mode_profile_and_outcomes(self):
+        """Verify JS SPA route discovery, ALL-mode profile='all' propagation, robots.txt Sitemap, and 6-tier module outcomes."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from interactive_ui import InteractiveScanCrawlApp
+        from scanner import VulnScanner
+
+        class SPAHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                routes = {
+                    "/": (
+                        200,
+                        "text/html",
+                        '<html><head><script type="module" src="/assets/app.js"></script></head>'
+                        '<body><div id="root"></div></body></html>',
+                    ),
+                    "/assets/app.js": (
+                        200,
+                        "application/javascript",
+                        'const routes = [{ path: "/dashboard" }, { path: "/settings" }];\n'
+                        'function go() { navigate("/checkout"); }\n'
+                        'fetch("/api/v1/orders");\n',
+                    ),
+                    "/robots.txt": (
+                        200,
+                        "text/plain",
+                        f"User-agent: *\nDisallow: /admin\nSitemap: http://example.test:{port}/extra-sitemap.xml\n",
+                    ),
+                    "/extra-sitemap.xml": (
+                        200,
+                        "application/xml",
+                        "<urlset><url><loc>http://example.test:{port}/help</loc></url></urlset>".replace("{port}", str(port)),
+                    ),
+                    "/help": (
+                        200,
+                        "text/html",
+                        "<html><body>Help Center</body></html>",
+                    ),
+                    "/dup1": (
+                        200,
+                        "text/html",
+                        "<html><body>Help Center</body></html>",
+                    ),
+                }
+                if self.path in routes:
+                    code, ctype, body = routes[self.path]
+                else:
+                    code, ctype, body = 404, "text/html", "<html><body>Not Found</body></html>"
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.end_headers()
+                self.wfile.write(body.encode("utf-8"))
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SPAHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                # 1. Verify ALL-mode profile propagation in InteractiveScanCrawlApp
+                app = InteractiveScanCrawlApp(
+                    base_reports_dir=tmpdir,
+                    settings={"no_banner": True},
+                )
+                built = app._build_scanner(
+                    f"http://example.test:{port}/",
+                    tmpdir,
+                    active_override=True,
+                    profile_override="all",
+                )
+                self.assertEqual(built.profile, "all")
+                self.assertEqual(built.max_requests, 90)
+                self.assertEqual(built.crawl_max_depth, 4)
+                self.assertEqual(built.crawl_max_pages, 20)
+                built.close()
+
+                # 2. Verify SPA classification when crawl is restricted to landing page (max_depth=0)
+                with patch.object(
+                    VulnScanner, "resolve_target", return_value={"127.0.0.1"}
+                ), patch.object(ScopePolicy, "_validate_single_ip", return_value=None):
+                    spa_scanner = VulnScanner(
+                        f"http://example.test:{port}/",
+                        authorized=True,
+                        allow_private=True,
+                        active=False,
+                        profile="all",
+                        output_dir=tmpdir,
+                        report_formats=("json", "md"),
+                        crawl_max_depth=0,
+                        crawl_max_pages=1,
+                        quiet_console=True,
+                    )
+                    spa_scanner.selected_scan_mode = "ALL — ADVANCED AUTHORIZED RED-TEAM ASSESSMENT"
+                    spa_scanner.execute_selected_modules(get_all_mode_modules())
+
+                cov = (spa_scanner.last_summary or {}).get("coverage") or {}
+                self.assertEqual(spa_scanner.last_summary["profile"], "all")
+                self.assertEqual(cov.get("application_type"), "single_page_application")
+                self.assertGreaterEqual(cov.get("spa_routes_discovered_count", 0), 3)
+                self.assertIn("/dashboard", cov.get("spa_routes_discovered", []))
+                self.assertIn("/settings", cov.get("spa_routes_discovered", []))
+                self.assertIn("/checkout", cov.get("spa_routes_discovered", []))
+                self.assertEqual(cov.get("inspection_mode"), "static_and_http_get")
+
+                outcomes = spa_scanner.last_summary.get("module_outcomes") or []
+                allowed_outcomes = {
+                    "Completed with observations",
+                    "Completed with no findings",
+                    "Not applicable",
+                    "Skipped because prerequisites are missing",
+                    "Failed with an actionable error",
+                    "Partially completed",
+                }
+                self.assertTrue(len(outcomes) >= 20)
+                self.assertTrue(all(o["outcome"] in allowed_outcomes for o in outcomes))
+                auth_outcome = next((o for o in outcomes if o["module_id"] == "auth_session_management"), None)
+                self.assertIsNotNone(auth_outcome)
+                self.assertEqual(auth_outcome["outcome"], "Skipped because prerequisites are missing")
+
+                with open(spa_scanner.markdown_report_file, encoding="utf-8") as mf:
+                    md_text = mf.read()
+                self.assertIn("- **Scan Profile:** `all`", md_text)
+                self.assertIn("## Module Execution Outcomes", md_text)
+                self.assertIn("single_page_application", md_text)
+
+                # 3. Verify robots.txt Sitemap: seeding discovers /help
+                with patch.object(
+                    VulnScanner, "resolve_target", return_value={"127.0.0.1"}
+                ), patch.object(ScopePolicy, "_validate_single_ip", return_value=None):
+                    sm_scanner = VulnScanner(
+                        f"http://example.test:{port}/",
+                        authorized=True,
+                        allow_private=True,
+                        active=False,
+                        output_dir=tmpdir,
+                        report_formats=("json",),
+                        crawl_max_depth=2,
+                        crawl_max_pages=5,
+                        quiet_console=True,
+                    )
+                    sm_scanner.execute_full_scan()
+                sm_cov = (sm_scanner.last_summary or {}).get("coverage") or {}
+                self.assertGreaterEqual(sm_cov.get("pages_inspected_count", 0), 2)
+                self.assertTrue(any("/help" in p for p in sm_cov.get("pages_inspected", [])))
         finally:
             server.shutdown()
             server.server_close()

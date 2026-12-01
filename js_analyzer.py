@@ -161,6 +161,7 @@ class JSAnalysisResult:
     inline_scripts_analyzed: int = 0
     source_maps_analyzed: List[SourceMapObservation] = field(default_factory=list)
     api_routes_found: List[str] = field(default_factory=list)
+    spa_routes_found: List[str] = field(default_factory=list)
     api_doc_hints: List[str] = field(default_factory=list)
     secret_matches: List[SecretMatchObservation] = field(default_factory=list)
     internal_endpoints: List[Tuple[str, str]] = field(default_factory=list)
@@ -192,6 +193,20 @@ def _normalize_extracted_route(raw_route: str) -> str:
     return normalized[:140]
 
 
+_SPA_NAV_ROUTE_PATTERNS = (
+    re.compile(r"""\bpath\s*:\s*["'](/[a-zA-Z0-9_\-/:*{}]+)["']"""),
+    re.compile(r"""<Route[^>]+path\s*=\s*["'](/[a-zA-Z0-9_\-/:*{}]+)["']""", re.IGNORECASE),
+    re.compile(
+        r"""(?:navigate|router\.push|router\.replace|history\.pushState|history\.replaceState)\([^)]*["'](/[a-zA-Z0-9_\-/?=&]+)["']"""
+    ),
+    re.compile(r"""\bto\s*[:=]\s*["'](/[a-zA-Z0-9_\-/]+)["']"""),
+)
+_SPA_STATIC_EXT_RE = re.compile(
+    r"\.(?:js|mjs|css|map|png|jpg|jpeg|gif|svg|ico|woff2?|ttf|eot|pdf|zip)$",
+    re.IGNORECASE,
+)
+
+
 def _inspect_js_text(
     *,
     text: str,
@@ -218,6 +233,22 @@ def _inspect_js_text(
                 if any(tok in lowered for tok in ("openapi", "swagger", "api-docs")):
                     result.api_doc_hints.append(route)
             if len(result.api_routes_found) >= 100:
+                break
+
+    seen_spa = set(result.spa_routes_found)
+    for spa_re in _SPA_NAV_ROUTE_PATTERNS:
+        for match in spa_re.finditer(text):
+            spa_route = _normalize_extracted_route(match.group(1))
+            if (
+                not spa_route
+                or spa_route in seen_spa
+                or spa_route in seen_routes
+                or _SPA_STATIC_EXT_RE.search(spa_route.split("?", 1)[0])
+            ):
+                continue
+            seen_spa.add(spa_route)
+            result.spa_routes_found.append(spa_route)
+            if len(result.spa_routes_found) >= 100:
                 break
 
     for pattern_name, signal_tier, pattern in JS_SECRET_PATTERNS:

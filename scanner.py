@@ -583,6 +583,7 @@ class VulnScanner:
         self.tests_executed_list: List[str] = []
         self.tests_skipped_list: List[Dict[str, Any]] = []
         self.tests_failed_list: List[Dict[str, Any]] = []
+        self.module_outcomes_list: List[Dict[str, Any]] = []
         self.test_prerequisites_not_supplied: List[Dict[str, Any]] = []
         self.security_control_ledger: List[Dict[str, Any]] = []
         self.cross_origin_boundary_summary: Optional[Dict[str, Any]] = None
@@ -2832,6 +2833,21 @@ class VulnScanner:
                                 "SCAN",
                             )
                         evidence["robots_disallow_rules"] = ", ".join(disallowed[:20]) or "none"
+                        sitemap_refs = re.findall(r"(?im)^Sitemap:\s*(\S+)", body)
+                        for sm_ref in sitemap_refs[:2]:
+                            norm_sm, sm_ext = normalize_crawl_url(self.url, sm_ref.strip(), self.scope_policy)
+                            if not sm_ext and norm_sm and not norm_sm.endswith("/sitemap.xml"):
+                                try:
+                                    sm_resp = self.request("GET", norm_sm)
+                                    if sm_resp.status_code == 200 and "<!entity" not in (sm_resp.text or "").lower():
+                                        for loc in re.findall(r"<loc>\s*([^<\s][^<]{0,500})\s*</loc>", sm_resp.text or "", re.IGNORECASE)[: MAX_ALLOWED_CRAWL_PAGES * 2]:
+                                            norm_loc, loc_ext = normalize_crawl_url(self.url, loc.strip(), self.scope_policy)
+                                            if not loc_ext and norm_loc and norm_loc not in self._sitemap_seed_urls:
+                                                self._sitemap_seed_urls.append(norm_loc)
+                                except FATAL_SCAN_ERRORS:
+                                    raise
+                                except Exception:
+                                    pass
                     elif path == "sitemap.xml" and not is_html_soft_404:
                         lower_body = body.lower()
                         if "<!entity" not in lower_body and "<!doctype" not in lower_body:
@@ -4585,6 +4601,43 @@ class VulnScanner:
             cov["source_maps_analyzed_count"] = len(self._js_result.source_maps_analyzed)
             limits_reached.extend(self._js_result.truncated_reasons)
 
+        spa_routes: List[str] = []
+        seen_spa: Set[str] = set()
+        if self._js_result is not None:
+            for r in getattr(self._js_result, "spa_routes_found", ()):
+                if r not in seen_spa:
+                    seen_spa.add(r)
+                    spa_routes.append(r)
+        if isinstance(self.browser_dom_summary, dict):
+            for r in self.browser_dom_summary.get("spa_routes_discovered", ()):
+                if r not in seen_spa:
+                    seen_spa.add(r)
+                    spa_routes.append(r)
+        cov["spa_routes_discovered_count"] = len(spa_routes)
+        cov["spa_routes_discovered"] = spa_routes[:30]
+
+        has_spa_markers = bool(spa_routes)
+        if not has_spa_markers and self._cached_landing_response is not None:
+            landing_low = (getattr(self._cached_landing_response, "text", "") or "")[:4096].lower()
+            if any(m in landing_low for m in ('id="root"', "id='root'", 'id="app"', "id='app'", 'type="module"')):
+                has_spa_markers = True
+        if cov["pages_inspected_count"] > 1:
+            cov["application_type"] = "multi_page"
+        elif has_spa_markers:
+            cov["application_type"] = "single_page_application"
+        else:
+            cov["application_type"] = "single_page"
+
+        cov["api_routes_tested_count"] = int(
+            getattr(self, "_api_routes_tested_count", 0)
+        )
+        cov["inspection_mode"] = (
+            "static_http_and_browser"
+            if isinstance(self.browser_dom_summary, dict)
+            and self.browser_dom_summary.get("browser_runtime_used")
+            else "static_and_http_get"
+        )
+
         if self._api_result is not None:
             spec_urls = [self._page_label(s.spec_url) for s in self._api_result.specs_discovered]
             cov["api_specs_discovered_count"] = len(spec_urls)
@@ -4850,9 +4903,12 @@ class VulnScanner:
     def run_browser_and_dom_security_checks(self) -> None:
         """Execute dynamic JS / DOM sink and client-side storage security checks on inspected pages (Phase 2.2)."""
         try:
+            from browser_assessment import is_playwright_available
             from dynamic_js_analyzer import run_dynamic_js_analysis
 
             pages = self._inspected_pages()
+            spa_routes: List[str] = []
+            seen_spa: Set[str] = set()
             for page_url, resp in pages[:10]:
                 html_text = (getattr(resp, "text", "") or "").strip()
                 if not html_text:
@@ -4865,6 +4921,15 @@ class VulnScanner:
                 )
                 for fnd in getattr(dyn_res, "findings", ()):
                     self._append_structured_finding(fnd)
+                for r in getattr(dyn_res, "spa_routes_found", ()):
+                    if r not in seen_spa:
+                        seen_spa.add(r)
+                        spa_routes.append(r)
+            self.browser_dom_summary = {
+                "pages_inspected": min(len(pages), 10),
+                "spa_routes_discovered": spa_routes[:30],
+                "browser_runtime_used": is_playwright_available() and bool(getattr(self, "enable_browser", False)),
+            }
             self.check_statuses["browser_dom_security"] = "completed"
         except FATAL_SCAN_ERRORS:
             self.check_statuses["browser_dom_security"] = "aborted"
@@ -5038,6 +5103,7 @@ class VulnScanner:
         self.tests_executed_list = []
         self.tests_skipped_list = []
         self.tests_failed_list = []
+        self.module_outcomes_list = []
 
         _EXECUTION_PHASE_PRIORITY = {
             "discovery_metadata_files": 10,
@@ -5168,11 +5234,25 @@ class VulnScanner:
                             "reason": reason,
                         }
                     )
+                    self.module_outcomes_list.append(
+                        {
+                            "module_id": mod.module_id,
+                            "module": mod.display_name,
+                            "outcome": "Skipped because prerequisites are missing",
+                            "detail": reason,
+                            "findings_count": 0,
+                        }
+                    )
                     self._emit_progress()
                     continue
                 self._set_stage_status(mod.module_id, "running")
                 self._emit_progress()
+                findings_before = len(self.structured_findings)
+                prereqs_before = len(self.test_prerequisites_not_supplied)
+                errors_before = len(self.errors)
                 mod.execution_handler(self)
+                findings_added = len(self.structured_findings) - findings_before
+                prereqs_added = len(self.test_prerequisites_not_supplied) - prereqs_before
                 recorded_status = str(self.check_statuses.get(mod.scanner_stage_key, "")).lower()
                 if recorded_status in ("error", "aborted"):
                     self._set_stage_status(mod.module_id, "failed")
@@ -5184,7 +5264,17 @@ class VulnScanner:
                             "status": recorded_status,
                         }
                     )
-                elif recorded_status.startswith("skipped") or recorded_status in ("disabled", "unavailable"):
+                    err_detail = self.errors[errors_before] if len(self.errors) > errors_before else f"Stage status: {recorded_status}"
+                    self.module_outcomes_list.append(
+                        {
+                            "module_id": mod.module_id,
+                            "module": mod.display_name,
+                            "outcome": "Failed with an actionable error",
+                            "detail": self.redact_sensitive_text(err_detail),
+                            "findings_count": findings_added,
+                        }
+                    )
+                elif recorded_status.startswith("skipped") or recorded_status in ("disabled", "unavailable", "prerequisite_missing"):
                     self._set_stage_status(mod.module_id, "skipped")
                     self.tests_skipped_list.append(
                         {
@@ -5194,9 +5284,53 @@ class VulnScanner:
                             "reason": f"Scanner stage status: {recorded_status}",
                         }
                     )
+                    is_na = any(tok in recorded_status for tok in ("non-html", "ip literal", "not applicable", "not_applicable"))
+                    self.module_outcomes_list.append(
+                        {
+                            "module_id": mod.module_id,
+                            "module": mod.display_name,
+                            "outcome": "Not applicable" if is_na else "Skipped because prerequisites are missing",
+                            "detail": recorded_status,
+                            "findings_count": findings_added,
+                        }
+                    )
+                elif prereqs_added > 0:
+                    self._set_stage_status(mod.module_id, "completed")
+                    self.tests_executed_list.append(mod.module_id)
+                    prereq_msg = self.test_prerequisites_not_supplied[-1].get("required_prerequisite", "Prerequisites missing")
+                    self.module_outcomes_list.append(
+                        {
+                            "module_id": mod.module_id,
+                            "module": mod.display_name,
+                            "outcome": "Skipped because prerequisites are missing",
+                            "detail": prereq_msg,
+                            "findings_count": findings_added,
+                        }
+                    )
+                elif any(tok in recorded_status for tok in ("truncated", "partial", "passive_only")):
+                    self._set_stage_status(mod.module_id, "completed")
+                    self.tests_executed_list.append(mod.module_id)
+                    self.module_outcomes_list.append(
+                        {
+                            "module_id": mod.module_id,
+                            "module": mod.display_name,
+                            "outcome": "Partially completed",
+                            "detail": f"Stage status: {recorded_status}",
+                            "findings_count": findings_added,
+                        }
+                    )
                 else:
                     self._set_stage_status(mod.module_id, "completed")
                     self.tests_executed_list.append(mod.module_id)
+                    self.module_outcomes_list.append(
+                        {
+                            "module_id": mod.module_id,
+                            "module": mod.display_name,
+                            "outcome": "Completed with observations" if findings_added > 0 else "Completed with no findings",
+                            "detail": f"{findings_added} finding(s) recorded" if findings_added > 0 else "No issues detected",
+                            "findings_count": findings_added,
+                        }
+                    )
                 self._emit_progress()
         except KeyboardInterrupt as interrupt_exc:
             interrupted_error = interrupt_exc
@@ -5302,6 +5436,7 @@ class VulnScanner:
         self.tests_executed_list = []
         self.tests_skipped_list = []
         self.tests_failed_list = []
+        self.module_outcomes_list = []
         self._init_progress_stages()
         self.scan_status = "scanning"
 
@@ -5594,6 +5729,7 @@ class VulnScanner:
             tests_executed=self.tests_executed_list or None,
             tests_skipped=self.tests_skipped_list or None,
             tests_failed=self.tests_failed_list or None,
+            module_outcomes=self.module_outcomes_list or None,
             test_prerequisites_not_supplied=self.test_prerequisites_not_supplied,
             security_control_ledger=self.security_control_ledger or None,
             cross_origin_boundaries=self.cross_origin_boundary_summary,

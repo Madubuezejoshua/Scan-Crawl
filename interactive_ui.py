@@ -1311,6 +1311,7 @@ class InteractiveScanCrawlApp:
                         "OTHERS — Individual Assessment Modules",
                     ],
                     active_override=True,
+                    profile_override="all",
                     approved_additional_origins=extra_origins,
                     discovered_unauthorized_assets=unauthorized_assets,
                 )
@@ -1511,6 +1512,7 @@ class InteractiveScanCrawlApp:
         report_dir: str,
         *,
         active_override: Optional[bool] = None,
+        profile_override: Optional[str] = None,
     ) -> Any:
         factory = self.scanner_factory
         if factory is None:
@@ -1523,26 +1525,32 @@ class InteractiveScanCrawlApp:
             if active_override is not None
             else bool(self.settings.get("active", False))
         )
+        effective_profile = profile_override or str(self.settings.get("profile", "standard"))
+        default_requests = 90 if effective_profile == "all" else 40
+        default_depth = 4 if effective_profile == "all" else 2
+        default_pages = 20 if effective_profile == "all" else 8
+        default_js = 15 if effective_profile == "all" else 8
+        default_api = 12 if effective_profile == "all" else 6
         kwargs: Dict[str, Any] = {
             "authorized": True,
             "allow_private": bool(self.settings.get("allow_private", False)),
             "active": effective_active,
             "output_dir": report_dir,
             "report_formats": formats,
-            "max_requests": int(self.settings.get("max_requests", 40)),
+            "max_requests": int(self.settings.get("max_requests", default_requests)) if "max_requests" in self.settings and effective_profile != "all" else max(default_requests, int(self.settings.get("max_requests", default_requests))),
             "max_scan_seconds": int(self.settings.get("timeout", 600)),
             "authorization_ref": self.settings.get("authorization_ref"),
             "assessor": self.settings.get("assessor"),
             "enable_crawl": bool(self.settings.get("enable_crawl", True)),
-            "crawl_max_depth": int(self.settings.get("max_depth", 2)),
-            "crawl_max_pages": int(self.settings.get("max_pages", 8)),
+            "crawl_max_depth": int(self.settings.get("max_depth", default_depth)) if effective_profile != "all" else max(default_depth, int(self.settings.get("max_depth", default_depth))),
+            "crawl_max_pages": int(self.settings.get("max_pages", default_pages)) if effective_profile != "all" else max(default_pages, int(self.settings.get("max_pages", default_pages))),
             "enable_js_analysis": bool(self.settings.get("enable_js_analysis", True)),
-            "max_js_files": int(self.settings.get("max_js_files", 8)),
+            "max_js_files": int(self.settings.get("max_js_files", default_js)) if effective_profile != "all" else max(default_js, int(self.settings.get("max_js_files", default_js))),
             "enable_api_discovery": bool(self.settings.get("enable_api_discovery", True)),
-            "max_api_specs": int(self.settings.get("max_api_specs", 6)),
+            "max_api_specs": int(self.settings.get("max_api_specs", default_api)) if effective_profile != "all" else max(default_api, int(self.settings.get("max_api_specs", default_api))),
             "baseline_path": normalize_local_path(self.settings.get("baseline")),
             "save_baseline_path": normalize_local_path(self.settings.get("save_baseline")),
-            "profile": str(self.settings.get("profile", "standard")),
+            "profile": effective_profile,
             "triage_file": normalize_local_path(self.settings.get("triage_file")),
             "history_dir": normalize_local_path(self.settings.get("history_dir")),
             "progress_callback": self.render_live_progress,
@@ -1558,6 +1566,7 @@ class InteractiveScanCrawlApp:
         mode_label: str = "EVERYTHING",
         selected_categories: Optional[Sequence[str]] = None,
         active_override: Optional[bool] = None,
+        profile_override: Optional[str] = None,
         approved_additional_origins: Optional[Sequence[str]] = None,
         discovered_unauthorized_assets: Optional[Sequence[Dict[str, Any]]] = None,
         use_default_full_scan: bool = False,
@@ -1617,6 +1626,7 @@ class InteractiveScanCrawlApp:
                 target_url,
                 report_dir,
                 active_override=active_override,
+                profile_override=profile_override,
             )
             if hasattr(scanner, "selected_scan_mode"):
                 scanner.selected_scan_mode = mode_label
