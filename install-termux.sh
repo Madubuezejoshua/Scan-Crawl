@@ -100,19 +100,41 @@ if [ "$WITH_BANNER_TOOLS" -eq 1 ]; then
     fi
 fi
 
+if [ "$IS_TERMUX" -eq 1 ] && command -v pkg >/dev/null 2>&1; then
+    echo "Installing prebuilt Termux cryptography package (avoids Rust/maturin source builds)..."
+    pkg install -y python-cryptography || echo "Note: python-cryptography pkg unavailable; CredentialVault will use pure-Python CTR-HMAC-SHA256 fallback if needed."
+    if [ -z "${ANDROID_API_LEVEL:-}" ] && command -v getprop >/dev/null 2>&1; then
+        ANDROID_API_LEVEL="$(getprop ro.build.version.sdk 2>/dev/null || true)"
+        export ANDROID_API_LEVEL
+    fi
+fi
+
+VENV_FLAGS=()
+if [ "$IS_TERMUX" -eq 1 ]; then
+    VENV_FLAGS+=(--system-site-packages)
+fi
+
 if [ ! -x "${VENV_DIR}/bin/python" ] || ! "${VENV_DIR}/bin/python" -m pip --version >/dev/null 2>&1; then
     rm -rf "$VENV_DIR"
     echo "Creating isolated Python virtual environment in ${VENV_DIR}..."
-    if ! "$PYTHON_BIN" -m venv "$VENV_DIR"; then
+    if ! "$PYTHON_BIN" -m venv "${VENV_FLAGS[@]}" "$VENV_DIR"; then
         rm -rf "$VENV_DIR"
         echo "Error: Failed to create virtual environment in ${VENV_DIR}." >&2
         exit 1
     fi
 fi
 
-echo "Installing lightweight pure-Python packages from requirements.txt into ${VENV_DIR}..."
+echo "Installing core pure-Python packages (requests, beautifulsoup4) into ${VENV_DIR}..."
 "${VENV_DIR}/bin/python" -m pip install --disable-pip-version-check --upgrade pip || echo "Warning: Could not upgrade pip; continuing with installed pip version."
-"${VENV_DIR}/bin/python" -m pip install --disable-pip-version-check -r "$REQ_FILE"
+"${VENV_DIR}/bin/python" -m pip install --disable-pip-version-check "requests>=2.32.2" "beautifulsoup4>=4.12.0"
+
+echo "Checking optional native crypto wheels (argon2-cffi, cryptography)..."
+if [ "$IS_TERMUX" -eq 1 ]; then
+    "${VENV_DIR}/bin/python" -m pip install --disable-pip-version-check --only-binary :all: "argon2-cffi>=23.1.0" "cryptography>=42.0.0" 2>/dev/null || \
+        echo "Note: Using Termux prebuilt cryptography (if installed) and built-in pure-Python RFC 9106 Argon2id / CTR-HMAC-SHA256 fallbacks."
+else
+    "${VENV_DIR}/bin/python" -m pip install --disable-pip-version-check -r "$REQ_FILE"
+fi
 
 echo ""
 echo "Termux installation complete!"
