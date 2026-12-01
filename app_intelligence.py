@@ -88,16 +88,20 @@ class AppIntelligenceReport:
     rate_limit_headers_observed: List[str] = field(default_factory=list)
     uncached_sensitive_responses: List[str] = field(default_factory=list)
 
+    @property
+    def third_party_inventory(self) -> Dict[str, Any]:
+        return {
+            "external_origin_count": len(self.third_party_origins),
+            "origins": list(self.third_party_origins),
+            "sri_external_assets": self.sri_total_external_assets,
+            "sri_protected_assets": self.sri_protected_assets,
+            "sri_coverage_percent": self.sri_coverage_percent,
+        }
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "technologies": list(self.technologies),
-            "third_party_inventory": {
-                "external_origin_count": len(self.third_party_origins),
-                "origins": list(self.third_party_origins),
-                "sri_external_assets": self.sri_total_external_assets,
-                "sri_protected_assets": self.sri_protected_assets,
-                "sri_coverage_percent": self.sri_coverage_percent,
-            },
+            "third_party_inventory": self.third_party_inventory,
             "header_inconsistencies": [
                 {
                     "header": item.header_name,

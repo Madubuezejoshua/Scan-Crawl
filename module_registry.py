@@ -183,6 +183,18 @@ class AssessmentModuleDefinition:
 # --- Execution Handlers bound to VulnScanner methods and real assessment modules ---
 
 
+def _finalize_module_status(
+    scanner: Any,
+    stage_key: str,
+    default_status: str = "completed",
+) -> None:
+    """Set `stage_key` to `default_status` only if not already error/aborted/skipped/disabled."""
+    existing = str(scanner.check_statuses.get(stage_key, "")).strip().lower()
+    if existing in ("error", "aborted", "disabled", "unavailable") or existing.startswith("skipped"):
+        return
+    scanner.check_statuses[stage_key] = default_status
+
+
 def _exec_headers_and_cookies(scanner: Any) -> None:
     scanner.analyze_headers()
 
@@ -214,21 +226,21 @@ def _exec_auth_session_assessment(scanner: Any) -> None:
         scanner.run_auth_and_mfa_checks(section="auth")
     if hasattr(scanner, "run_authenticated_crawl_comparison"):
         scanner.run_authenticated_crawl_comparison()
-    scanner.check_statuses["auth_session_assessment"] = "completed"
+    _finalize_module_status(scanner, "auth_session_assessment")
 
 
 def _exec_mfa_security_assessment(scanner: Any) -> None:
     scanner.analyze_forms()
     if hasattr(scanner, "run_auth_and_mfa_checks"):
         scanner.run_auth_and_mfa_checks(section="mfa")
-    scanner.check_statuses["mfa_security_assessment"] = "completed"
+    _finalize_module_status(scanner, "mfa_security_assessment")
 
 
 def _exec_rbac_access_control(scanner: Any) -> None:
     scanner.analyze_headers()
     if hasattr(scanner, "run_auth_and_mfa_checks"):
         scanner.run_auth_and_mfa_checks(section="rbac")
-    scanner.check_statuses["rbac_access_control"] = "completed"
+    _finalize_module_status(scanner, "rbac_access_control")
 
 
 def _exec_api_discovery(scanner: Any) -> None:
@@ -241,7 +253,11 @@ def _exec_api_active_testing(scanner: Any) -> None:
         scanner.discover_apis()
     if hasattr(scanner, "run_active_api_security_checks"):
         scanner.run_active_api_security_checks()
-    scanner.check_statuses["api_active_testing"] = "completed" if getattr(scanner, "active", False) else "passive_only"
+    _finalize_module_status(
+        scanner,
+        "api_active_testing",
+        "completed" if getattr(scanner, "active", False) else "passive_only",
+    )
 
 
 def _exec_js_and_sourcemap(scanner: Any) -> None:
@@ -255,7 +271,7 @@ def _exec_browser_dom_security(scanner: Any) -> None:
     scanner.analyze_dns_and_mixed_content()
     if hasattr(scanner, "run_browser_and_dom_security_checks"):
         scanner.run_browser_and_dom_security_checks()
-    scanner.check_statuses["browser_dom_security"] = "completed"
+    _finalize_module_status(scanner, "browser_dom_security")
 
 
 def _exec_tls_certificate(scanner: Any) -> None:
@@ -280,9 +296,17 @@ def _exec_form_security(scanner: Any) -> None:
         pages = scanner._inspected_pages()
         for _page_url, resp in pages:
             extract_form_constraints_from_html(getattr(resp, "text", "") or "")
-    except Exception:
-        pass
-    scanner.check_statuses["form_security_testing"] = "completed"
+    except KeyboardInterrupt:
+        raise
+    except Exception as err:
+        scanner.add_error(f"Form Security Assessment Error: {err}")
+        scanner.check_statuses["form_security_testing"] = "error"
+        return
+    forms_status = str(scanner.check_statuses.get("forms", "")).lower()
+    if forms_status in ("error", "aborted"):
+        scanner.check_statuses["form_security_testing"] = forms_status
+        return
+    _finalize_module_status(scanner, "form_security_testing")
 
 
 def _exec_business_logic(scanner: Any) -> None:
@@ -333,9 +357,13 @@ def _exec_business_logic(scanner: Any) -> None:
                         validation_status=ValidationStatus.NEEDS_REVIEW,
                         deduplication_key=f"biz_tamperable_hidden:{page_url}:{inp_name}",
                     )
-    except Exception:
-        pass
-    scanner.check_statuses["business_logic_assessment"] = "completed"
+    except KeyboardInterrupt:
+        raise
+    except Exception as err:
+        scanner.add_error(f"Business Logic Assessment Error: {err}")
+        scanner.check_statuses["business_logic_assessment"] = "error"
+        return
+    _finalize_module_status(scanner, "business_logic_assessment")
 
 
 def _exec_secret_and_credential_scan(scanner: Any) -> None:
@@ -351,7 +379,7 @@ def _exec_dns_security_assessment(scanner: Any) -> None:
         scanner.run_dns_security_check()
     else:
         scanner.analyze_dns_and_mixed_content()
-    scanner.check_statuses["dns_security_assessment"] = "completed"
+    _finalize_module_status(scanner, "dns_security_assessment")
 
 
 def _exec_graphql_security_assessment(scanner: Any) -> None:
@@ -359,7 +387,7 @@ def _exec_graphql_security_assessment(scanner: Any) -> None:
         scanner.run_graphql_discovery_check()
     else:
         scanner.discover_apis()
-    scanner.check_statuses["graphql_security_assessment"] = "completed"
+    _finalize_module_status(scanner, "graphql_security_assessment")
 
 
 def _exec_advanced_tls_assessment(scanner: Any) -> None:
@@ -367,7 +395,7 @@ def _exec_advanced_tls_assessment(scanner: Any) -> None:
         scanner.analyze_tls()
     if hasattr(scanner, "run_advanced_tls_check"):
         scanner.run_advanced_tls_check()
-    scanner.check_statuses["advanced_tls_assessment"] = "completed"
+    _finalize_module_status(scanner, "advanced_tls_assessment")
 
 
 def _exec_cross_origin_boundary_assessment(scanner: Any) -> None:
@@ -375,13 +403,13 @@ def _exec_cross_origin_boundary_assessment(scanner: Any) -> None:
         scanner.run_cross_origin_boundary_check()
     else:
         scanner.analyze_cors()
-    scanner.check_statuses["cross_origin_boundary_assessment"] = "completed"
+    _finalize_module_status(scanner, "cross_origin_boundary_assessment")
 
 
 def _exec_dependency_security(scanner: Any) -> None:
     if scanner.check_statuses.get("app_intelligence") != "completed":
         scanner.analyze_app_intelligence()
-    scanner.check_statuses["dependency_security"] = "completed"
+    _finalize_module_status(scanner, "dependency_security")
 
 
 def _exec_attack_path_correlation(scanner: Any) -> None:
@@ -397,13 +425,16 @@ def _exec_attack_path_correlation(scanner: Any) -> None:
             js_api_routes=js_routes,
             api_spec_routes=api_spec_routes,
         )
-    except Exception:
-        pass
-    scanner.check_statuses["attack_path_correlation"] = "completed"
+        _finalize_module_status(scanner, "attack_path_correlation")
+    except KeyboardInterrupt:
+        raise
+    except Exception as err:
+        scanner.add_error(f"Attack-Path Correlation Error: {err}")
+        scanner.check_statuses["attack_path_correlation"] = "error"
 
 
 def _exec_remediation_and_baseline(scanner: Any) -> None:
-    scanner.check_statuses["remediation_and_baseline"] = "completed"
+    _finalize_module_status(scanner, "remediation_and_baseline")
 
 
 REGISTERED_MODULES: Tuple[AssessmentModuleDefinition, ...] = (

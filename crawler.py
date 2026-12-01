@@ -4,7 +4,7 @@ import hashlib
 import ipaddress
 import posixpath
 import re
-from typing import Any, Callable, Deque, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup
@@ -82,6 +82,10 @@ class CrawlResult:
 
     pages_discovered: List[str] = field(default_factory=list)
     pages_inspected: List[Tuple[str, Any]] = field(default_factory=list)
+    pages_skipped: List[str] = field(default_factory=list)
+    pages_rejected_by_scope: List[str] = field(default_factory=list)
+    pages_failed: List[str] = field(default_factory=list)
+    skipped_reasons: Dict[str, int] = field(default_factory=dict)
     resources_discovered: List[str] = field(default_factory=list)
     same_origin_scripts: List[str] = field(default_factory=list)
     forms: List[DiscoveredForm] = field(default_factory=list)
@@ -151,7 +155,12 @@ def normalize_crawl_url(
 
 def _is_html_response(response) -> bool:
     content_type = (response.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-    return content_type in ("text/html", "application/xhtml+xml")
+    if content_type in ("text/html", "application/xhtml+xml"):
+        return True
+    if content_type:
+        return False
+    snippet = (getattr(response, "text", "") or "")[:2048].lower()
+    return any(marker in snippet for marker in ("<!doctype html", "<html", "<body", "<a ", "<form"))
 
 
 def _looks_like_non_html_asset(url: str) -> bool:
@@ -249,8 +258,35 @@ def run_bounded_crawl(
     resources_set: Set[str] = set()
     scripts_set: Set[str] = set()
     api_hints_set: Set[str] = set()
+    skipped_set: Set[str] = set()
+    rejected_set: Set[str] = set()
+    failed_set: Set[str] = set()
 
     result.pages_discovered.append(start_norm)
+
+    def record_page_skipped(url: str, reason_key: str) -> None:
+        result.skipped_reasons[reason_key] = result.skipped_reasons.get(reason_key, 0) + 1
+        if url and url not in skipped_set and len(result.pages_skipped) < 100:
+            skipped_set.add(url)
+            result.pages_skipped.append(url)
+
+    def record_scope_rejected(base: str, raw_ref: str) -> None:
+        result.skipped_external_urls_count += 1
+        try:
+            resolved = urljoin(base, (raw_ref or "").strip())
+            parts = urlsplit(resolved)
+            safe_netloc = parts.netloc.rsplit("@", 1)[-1].lower()
+            safe_label = urlunsplit((parts.scheme.lower(), safe_netloc, _normalize_url_path(parts.path or "/"), "", ""))
+        except ValueError:
+            safe_label = "(malformed-url)"
+        if safe_label and safe_label not in rejected_set and len(result.pages_rejected_by_scope) < 100:
+            rejected_set.add(safe_label)
+            result.pages_rejected_by_scope.append(safe_label)
+
+    def record_page_failed(url: str) -> None:
+        if url and url not in failed_set and len(result.pages_failed) < 100:
+            failed_set.add(url)
+            result.pages_failed.append(url)
 
     def add_resource(raw_url: str, *, base_url: str = start_norm, is_script: bool = False) -> None:
         nonlocal resources_set
@@ -276,7 +312,7 @@ def run_bounded_crawl(
         if is_script:
             norm_script, external = normalize_crawl_url(base_url, cleaned, scope_policy)
             if external:
-                result.skipped_external_urls_count += 1
+                record_scope_rejected(base_url, cleaned)
             elif norm_script and norm_script not in scripts_set:
                 scripts_set.add(norm_script)
                 result.same_origin_scripts.append(norm_script)
@@ -289,7 +325,7 @@ def run_bounded_crawl(
                 break
             norm_seed, is_ext = normalize_crawl_url(start_norm, str(raw_seed), scope_policy)
             if is_ext:
-                result.skipped_external_urls_count += 1
+                record_scope_rejected(start_norm, str(raw_seed))
                 continue
             if not norm_seed or _looks_like_non_html_asset(norm_seed) or norm_seed in queued_urls:
                 continue
@@ -297,17 +333,24 @@ def run_bounded_crawl(
             result.pages_discovered.append(norm_seed)
             if 1 + len(queue) < max_pages:
                 queue.append((norm_seed, 1, None))
+            else:
+                record_page_skipped(norm_seed, "page_limit")
 
     while queue:
         current_url, depth, prefetched_response = queue.popleft()
         if current_url in visited_urls:
             result.duplicate_urls_skipped += 1
+            record_page_skipped(current_url, "duplicate_url")
             continue
 
         if len(result.pages_inspected) >= max_pages:
             reason = f"page limit ({max_pages}) reached"
             if reason not in result.truncated_reasons:
                 result.truncated_reasons.append(reason)
+            record_page_skipped(current_url, "page_limit")
+            while queue:
+                rem_url, _d, _r = queue.popleft()
+                record_page_skipped(rem_url, "page_limit")
             break
 
         if prefetched_response is None:
@@ -315,6 +358,10 @@ def run_bounded_crawl(
                 reason = "HTTP request budget reserved/reached during crawl"
                 if reason not in result.truncated_reasons:
                     result.truncated_reasons.append(reason)
+                record_page_skipped(current_url, "budget_limit")
+                while queue:
+                    rem_url, _d, _r = queue.popleft()
+                    record_page_skipped(rem_url, "budget_limit")
                 break
             try:
                 response = request_fn("GET", current_url)
@@ -324,10 +371,15 @@ def run_bounded_crawl(
                 reason = "HTTP request budget reached during crawl"
                 if reason not in result.truncated_reasons:
                     result.truncated_reasons.append(reason)
+                record_page_skipped(current_url, "budget_limit")
+                while queue:
+                    rem_url, _d, _r = queue.popleft()
+                    record_page_skipped(rem_url, "budget_limit")
                 break
             except Exception as error:
                 if on_error:
                     on_error(f"Crawl fetch error for {current_url}: {error}")
+                record_page_failed(current_url)
                 visited_urls.add(current_url)
                 continue
         else:
@@ -343,6 +395,7 @@ def run_bounded_crawl(
                 result.pages_discovered.append(final_url)
             if final_url in visited_urls:
                 result.duplicate_urls_skipped += 1
+                record_page_skipped(final_url, "duplicate_url")
                 continue
             visited_urls.add(final_url)
 
@@ -354,6 +407,7 @@ def run_bounded_crawl(
         is_duplicate_body = body_sig in seen_hashes and len(result.pages_inspected) > 0
         if is_duplicate_body:
             result.duplicate_content_skipped += 1
+            record_page_skipped(final_url if (final_url and not final_out) else current_url, "duplicate_content")
             continue
         seen_hashes.add(body_sig)
 
@@ -361,6 +415,7 @@ def run_bounded_crawl(
         result.pages_inspected.append((inspected_url, response))
 
         if not _is_html_response(response):
+            record_page_skipped(inspected_url, "non_html")
             continue
 
         soup = BeautifulSoup(response.text or "", "html.parser")
@@ -391,13 +446,19 @@ def run_bounded_crawl(
                 if isinstance(raw_val, str) and raw_val.strip():
                     add_resource(raw_val, base_url=page_base_url, is_script=False)
 
-        for link_tag in soup.find_all(["a", "area"]):
+        candidate_page_tags = list(soup.find_all(["a", "area"]))
+        for link_el in soup.find_all("link", href=True):
+            rels = [r.lower() for r in (link_el.get("rel") or [])]
+            if any(r in ("next", "prev") for r in rels):
+                candidate_page_tags.append(link_el)
+
+        for link_tag in candidate_page_tags:
             href = link_tag.get("href")
             if not isinstance(href, str) or not href.strip():
                 continue
             norm_link, is_external = normalize_crawl_url(page_base_url, href, scope_policy)
             if is_external:
-                result.skipped_external_urls_count += 1
+                record_scope_rejected(page_base_url, href)
                 continue
             if not norm_link:
                 continue
@@ -425,6 +486,7 @@ def run_bounded_crawl(
                 reason = f"depth limit ({max_depth}) reached"
                 if reason not in result.truncated_reasons:
                     result.truncated_reasons.append(reason)
+                record_page_skipped(norm_link, "depth_limit")
                 continue
 
             if len(result.pages_inspected) + len(queue) < max_pages:
@@ -433,5 +495,6 @@ def run_bounded_crawl(
                 reason = f"page limit ({max_pages}) reached"
                 if reason not in result.truncated_reasons:
                     result.truncated_reasons.append(reason)
+                record_page_skipped(norm_link, "page_limit")
 
     return result

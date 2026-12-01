@@ -32,6 +32,13 @@ def default_coverage_summary() -> Dict[str, Any]:
         "pages_discovered": [],
         "pages_inspected_count": 0,
         "pages_inspected": [],
+        "pages_skipped_count": 0,
+        "pages_skipped": [],
+        "pages_rejected_by_scope_count": 0,
+        "pages_rejected_by_scope": [],
+        "pages_failed_count": 0,
+        "pages_failed": [],
+        "skipped_reasons": {},
         "resources_discovered_count": 0,
         "forms_discovered_count": 0,
         "js_files_analyzed_count": 0,
@@ -117,6 +124,7 @@ def build_scan_summary(
     discovered_unauthorized_assets: Optional[Sequence[Any]] = None,
     tests_executed: Optional[Sequence[Any]] = None,
     tests_skipped: Optional[Sequence[Dict[str, Any]]] = None,
+    tests_failed: Optional[Sequence[Dict[str, Any]]] = None,
     test_prerequisites_not_supplied: Optional[Sequence[Dict[str, Any]]] = None,
     security_control_ledger: Optional[Sequence[Dict[str, Any]]] = None,
     cross_origin_boundaries: Optional[Dict[str, Any]] = None,
@@ -187,13 +195,22 @@ def build_scan_summary(
         if tests_executed is not None
         else [name for name, st in checks_map.items() if str(st).lower() in ("completed", "ran", "evaluated")]
     )
+    computed_tests_failed = (
+        list(tests_failed)
+        if tests_failed is not None
+        else [
+            {"module": name, "status": str(st)}
+            for name, st in checks_map.items()
+            if str(st).lower() in ("error", "aborted")
+        ]
+    )
     computed_tests_skipped = (
         list(tests_skipped)
         if tests_skipped is not None
         else [
             {"module": name, "reason": f"Check status: {st}"}
             for name, st in checks_map.items()
-            if str(st).lower() not in ("completed", "ran", "evaluated")
+            if str(st).lower() not in ("completed", "ran", "evaluated", "error", "aborted")
         ]
     )
 
@@ -226,6 +243,7 @@ def build_scan_summary(
         "discovered_unauthorized_assets": list(discovered_unauthorized_assets or []),
         "tests_executed": computed_tests_executed,
         "tests_skipped": computed_tests_skipped,
+        "tests_failed": computed_tests_failed,
         "test_prerequisites_not_supplied": list(test_prerequisites_not_supplied or []),
         "checks": checks_map,
         "coverage": merged_coverage,
@@ -331,6 +349,9 @@ def format_txt_footer(
         (
             f"Discovery Coverage: pages_discovered={cov['pages_discovered_count']}, "
             f"pages_inspected={cov['pages_inspected_count']}, "
+            f"pages_skipped={cov.get('pages_skipped_count', 0)}, "
+            f"pages_rejected_by_scope={cov.get('pages_rejected_by_scope_count', cov.get('skipped_external_urls_count', 0))}, "
+            f"pages_failed={cov.get('pages_failed_count', 0)}, "
             f"resources={cov['resources_discovered_count']}, "
             f"forms={cov['forms_discovered_count']}, "
             f"js_files={cov['js_files_analyzed_count']}, "
@@ -340,6 +361,12 @@ def format_txt_footer(
             f"api_routes_untested={cov['api_routes_discovered_count']}"
         ),
     ]
+    if summary.get("tests_failed"):
+        failed_names = ", ".join(
+            str(item.get("module_id") or item.get("module") or "unknown")
+            for item in summary["tests_failed"]
+        )
+        lines.append(f"Failed Modules ({len(summary['tests_failed'])}): {failed_names}")
     if cov.get("crawl_limits_reached"):
         lines.append(f"Limits Reached: {', '.join(cov['crawl_limits_reached'])}")
     if summary.get("findings_truncated"):
@@ -729,6 +756,9 @@ def build_markdown_report(
             "| --- | ---: |",
             f"| Pages discovered | {cov['pages_discovered_count']} |",
             f"| Pages actually inspected | {cov['pages_inspected_count']} |",
+            f"| Pages skipped | {cov.get('pages_skipped_count', 0)} |",
+            f"| Pages rejected by scope | {cov.get('pages_rejected_by_scope_count', cov.get('skipped_external_urls_count', 0))} |",
+            f"| Pages failed to load | {cov.get('pages_failed_count', 0)} |",
             f"| Resources discovered | {cov['resources_discovered_count']} |",
             f"| HTML forms discovered (never submitted) | {cov['forms_discovered_count']} |",
             f"| External JS files analyzed | {cov['js_files_analyzed_count']} |",
@@ -737,6 +767,9 @@ def build_markdown_report(
             f"| API specifications discovered & parsed | {cov['api_specs_discovered_count']} |",
             f"| API routes extracted from specs (not invoked) | {cov['api_routes_discovered_count']} |",
             f"| External links skipped out of scope | {cov['skipped_external_urls_count']} |",
+            f"| Modules completed | {len(summary.get('tests_executed') or ())} |",
+            f"| Modules skipped | {len(summary.get('tests_skipped') or ())} |",
+            f"| Modules failed | {len(summary.get('tests_failed') or ())} |",
         ]
     )
 
@@ -1130,24 +1163,30 @@ def build_html_report(
         <tr>
           <th>Pages Discovered</th>
           <th>Pages Inspected</th>
+          <th>Pages Skipped</th>
+          <th>Scope Rejected</th>
+          <th>Pages Failed</th>
           <th>Forms</th>
           <th>JS Files</th>
           <th>Source Maps</th>
           <th>API Specs</th>
           <th>API Routes</th>
-          <th>External Skipped</th>
+          <th>Modules Failed</th>
         </tr>
       </thead>
       <tbody>
         <tr>
           <td>{_esc(cov.get('pages_discovered_count', 0))}</td>
           <td>{_esc(cov.get('pages_inspected_count', 0))}</td>
+          <td>{_esc(cov.get('pages_skipped_count', 0))}</td>
+          <td>{_esc(cov.get('pages_rejected_by_scope_count', cov.get('skipped_external_urls_count', 0)))}</td>
+          <td>{_esc(cov.get('pages_failed_count', 0))}</td>
           <td>{_esc(cov.get('forms_discovered_count', 0))}</td>
           <td>{_esc(cov.get('js_files_analyzed_count', 0))}</td>
           <td>{_esc(cov.get('source_maps_analyzed_count', 0))}</td>
           <td>{_esc(cov.get('api_specs_discovered_count', 0))}</td>
           <td>{_esc(cov.get('api_routes_discovered_count', 0))}</td>
-          <td>{_esc(cov.get('skipped_external_urls_count', 0))}</td>
+          <td>{_esc(len(summary.get('tests_failed') or ()))}</td>
         </tr>
       </tbody>
     </table>

@@ -1168,6 +1168,192 @@ class Prompt3AssessmentInterfaceTests(unittest.TestCase):
         self.assertIn("idempotency_behavior", domain_ids)
         self.assertIn("privilege_boundaries", domain_ids)
 
+    def test_11_all_profile_multipage_crawl_integration_and_failure_tracking(self):
+        """Verify AppIntelligenceReport.third_party_inventory, assess_dns_security, ALL multi-page crawl, and failure tracking."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from app_intelligence import AppIntelligenceReport
+        from asset_discovery import assess_dns_security
+        from module_registry import AssessmentModuleDefinition, _finalize_module_status
+        from scanner import VulnScanner
+
+        # 1. Direct unit verification of the two fixed interfaces
+        intel = AppIntelligenceReport(
+            third_party_origins=[{"origin": "https://cdn.example.net", "count": 1}],
+            sri_total_external_assets=1,
+            sri_protected_assets=0,
+            sri_coverage_percent=0.0,
+        )
+        self.assertEqual(intel.third_party_inventory["external_origin_count"], 1)
+        self.assertEqual(intel.third_party_inventory["origins"][0]["origin"], "https://cdn.example.net")
+
+        dns_summary, _dns_findings = assess_dns_security(
+            hostname="127.0.0.1",
+            target_url="https://127.0.0.1",
+            resolved_addresses=["127.0.0.1"],
+        )
+        self.assertEqual(dns_summary["status"], "skipped")
+        self.assertEqual(dns_summary["target_url"], "https://127.0.0.1")
+
+        # 2. Multi-page local HTTP server with nested links, pagination, sitemap, forms, JS, and external links
+        class MultiPageHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                routes = {
+                    "/": (
+                        200,
+                        "text/html",
+                        '<html><head><script src="/app.js"></script>'
+                        '<script src="https://cdn.thirdparty.example/lib.js"></script></head>'
+                        '<body><a href="/about">About</a> <a href="/about">About Dup</a> '
+                        '<a href="/products?page=1">Products</a> '
+                        '<a href="https://external.example/escape">External</a></body></html>',
+                    ),
+                    "/about": (
+                        200,
+                        "text/html",
+                        '<html><body><a href="team/lead">Team Lead</a></body></html>',
+                    ),
+                    "/team/lead": (
+                        200,
+                        "text/html",
+                        '<html><body><form method="POST" action="/contact">'
+                        '<input type="text" name="email"></form></body></html>',
+                    ),
+                    "/products?page=1": (
+                        200,
+                        "text/html",
+                        '<html><head><link rel="next" href="/products?page=2"></head>'
+                        '<body>Page 1</body></html>',
+                    ),
+                    "/products?page=2": (
+                        200,
+                        "text/html",
+                        "<html><body>Page 2</body></html>",
+                    ),
+                    "/from-sitemap": (
+                        200,
+                        "text/html",
+                        "<html><body>Sitemap Page</body></html>",
+                    ),
+                    "/app.js": (
+                        200,
+                        "application/javascript",
+                        "console.log('app loaded');",
+                    ),
+                    "/sitemap.xml": (
+                        200,
+                        "application/xml",
+                        '<?xml version="1.0" encoding="UTF-8"?>'
+                        "<urlset>"
+                        f"<url><loc>http://example.test:{port}/from-sitemap</loc></url>"
+                        "<url><loc>https://outofscope.example/secret</loc></url>"
+                        "</urlset>",
+                    ),
+                }
+                if self.path in routes:
+                    code, ctype, body = routes[self.path]
+                else:
+                    code, ctype, body = 404, "text/html", "<html><body>Not Found</body></html>"
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.end_headers()
+                self.wfile.write(body.encode("utf-8"))
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), MultiPageHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with patch.object(
+                    VulnScanner,
+                    "resolve_target",
+                    return_value={"127.0.0.1"},
+                ), patch.object(ScopePolicy, "_validate_single_ip", return_value=None):
+                    scanner = VulnScanner(
+                        f"http://example.test:{port}/",
+                        authorized=True,
+                        allow_private=True,
+                        active=False,
+                        output_dir=tmpdir,
+                        report_formats=("txt", "json", "md", "html"),
+                        max_requests=40,
+                        crawl_max_depth=3,
+                        crawl_max_pages=10,
+                        quiet_console=True,
+                    )
+                    scanner.selected_scan_mode = "ALL — ADVANCED AUTHORIZED RED-TEAM ASSESSMENT"
+                    scanner.execute_selected_modules(get_all_mode_modules())
+
+                self.assertEqual(
+                    scanner.check_statuses.get("cross_origin_boundary_assessment"),
+                    "completed",
+                    scanner.errors,
+                )
+                self.assertEqual(
+                    scanner.check_statuses.get("dns_security_assessment"),
+                    "completed",
+                    scanner.errors,
+                )
+                self.assertFalse(
+                    any("third_party_inventory" in e or "target_url" in e for e in scanner.errors),
+                    scanner.errors,
+                )
+                cov = (scanner.last_summary or {}).get("coverage") or {}
+                self.assertGreaterEqual(cov.get("pages_discovered_count", 0), 5)
+                self.assertGreaterEqual(cov.get("pages_inspected_count", 0), 4)
+                self.assertGreaterEqual(cov.get("forms_discovered_count", 0), 1)
+                self.assertGreaterEqual(cov.get("pages_rejected_by_scope_count", 0), 2)
+                self.assertGreaterEqual(cov.get("js_files_analyzed_count", 0), 1)
+                self.assertIn("tests_failed", scanner.last_summary)
+                self.assertEqual(scanner.last_summary["tests_failed"], [])
+
+                with open(scanner.md_report_file if hasattr(scanner, "md_report_file") else scanner.markdown_report_file, encoding="utf-8") as mf:
+                    md_text = mf.read()
+                self.assertIn("Pages skipped", md_text)
+                self.assertIn("Pages rejected by scope", md_text)
+                self.assertIn("Pages failed to load", md_text)
+                self.assertIn("Modules failed", md_text)
+
+                # 3. Verify failed module is recorded in tests_failed and NOT marked completed
+                def _failing_handler(sc):
+                    sc.check_statuses["failing_stage"] = "error"
+                    sc.add_error("Simulated module failure")
+
+                failing_mod = AssessmentModuleDefinition(
+                    module_id="simulated_failing_module",
+                    display_name="Simulated Failing Module",
+                    category="others",
+                    short_description="Test module failure tracking.",
+                    execution_handler=lambda sc: (_failing_handler(sc), _finalize_module_status(sc, "failing_stage"))[0],
+                    scanner_stage_key="failing_stage",
+                    classification="passive",
+                )
+                with patch.object(
+                    VulnScanner, "resolve_target", return_value={"127.0.0.1"}
+                ), patch.object(ScopePolicy, "_validate_single_ip", return_value=None):
+                    fail_scanner = VulnScanner(
+                        f"http://example.test:{port}/",
+                        authorized=True,
+                        allow_private=True,
+                        active=False,
+                        output_dir=tmpdir,
+                        report_formats=("json",),
+                        quiet_console=True,
+                    )
+                    fail_scanner.execute_selected_modules([failing_mod])
+                self.assertEqual(fail_scanner.check_statuses.get("failing_stage"), "error")
+                self.assertNotIn("simulated_failing_module", fail_scanner.tests_executed_list)
+                self.assertEqual(len(fail_scanner.tests_failed_list), 1)
+                self.assertEqual(fail_scanner.tests_failed_list[0]["module_id"], "simulated_failing_module")
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -582,6 +582,7 @@ class VulnScanner:
         self.selected_modules_list: List[str] = []
         self.tests_executed_list: List[str] = []
         self.tests_skipped_list: List[Dict[str, Any]] = []
+        self.tests_failed_list: List[Dict[str, Any]] = []
         self.test_prerequisites_not_supplied: List[Dict[str, Any]] = []
         self.security_control_ledger: List[Dict[str, Any]] = []
         self.cross_origin_boundary_summary: Optional[Dict[str, Any]] = None
@@ -886,6 +887,27 @@ class VulnScanner:
                 + " [message truncated]"
             )
         self.errors.append(safe_message)
+
+    def _append_structured_finding(self, finding: Finding) -> bool:
+        """Record a pre-built Finding instance through the standard redaction, deduplication, and cap pipeline."""
+        return self.record_finding(
+            title=finding.title,
+            description=finding.description,
+            category=finding.category,
+            severity=finding.severity,
+            confidence=finding.confidence,
+            evidence={str(k): str(v) for k, v in dict(finding.evidence).items()},
+            expected_behavior=finding.expected_behavior,
+            observed_behavior=finding.observed_behavior,
+            potential_impact=finding.potential_impact,
+            remediation=finding.remediation,
+            affected_url=finding.affected_url,
+            http_method=finding.http_method,
+            cwe=finding.cwe,
+            references=tuple(finding.references),
+            validation_status=finding.validation_status,
+            deduplication_key=finding.finding_id,
+        )
 
     def record_finding(
         self,
@@ -4529,10 +4551,22 @@ class VulnScanner:
         if self._crawl_result is not None:
             pages_disc = [self._page_label(u) for u in self._crawl_result.pages_discovered]
             pages_insp = [self._page_label(u) for u, _ in self._crawl_result.pages_inspected]
+            pages_skip = [self._page_label(u) for u in getattr(self._crawl_result, "pages_skipped", ())]
+            pages_rej = [self._page_label(u) for u in getattr(self._crawl_result, "pages_rejected_by_scope", ())]
+            pages_fail = [self._page_label(u) for u in getattr(self._crawl_result, "pages_failed", ())]
             cov["pages_discovered_count"] = len(pages_disc)
             cov["pages_discovered"] = pages_disc[:30]
             cov["pages_inspected_count"] = len(pages_insp)
             cov["pages_inspected"] = pages_insp[:30]
+            cov["pages_skipped_count"] = len(pages_skip)
+            cov["pages_skipped"] = pages_skip[:30]
+            cov["pages_rejected_by_scope_count"] = max(
+                len(pages_rej), self._crawl_result.skipped_external_urls_count
+            )
+            cov["pages_rejected_by_scope"] = pages_rej[:30]
+            cov["pages_failed_count"] = len(pages_fail)
+            cov["pages_failed"] = pages_fail[:30]
+            cov["skipped_reasons"] = dict(getattr(self._crawl_result, "skipped_reasons", {}))
             cov["resources_discovered_count"] = len(self._crawl_result.resources_discovered)
             cov["forms_discovered_count"] = len(self._crawl_result.forms)
             cov["skipped_external_urls_count"] = self._crawl_result.skipped_external_urls_count
@@ -4569,6 +4603,19 @@ class VulnScanner:
         ]
         if not self.active:
             limitations.append("Active port scanning, SQLMap, and built-in path checks were disabled (--active not set).")
+        if cov.get("crawl_limits_reached"):
+            limitations.append(f"Crawl/analysis bounds reached: {'; '.join(cov['crawl_limits_reached'])}.")
+        if cov.get("pages_failed_count"):
+            limitations.append(f"{cov['pages_failed_count']} discovered page(s) failed to load during crawl.")
+        if cov.get("pages_rejected_by_scope_count"):
+            limitations.append(
+                f"{cov['pages_rejected_by_scope_count']} out-of-scope URL(s) were rejected by ScopePolicy."
+            )
+        if self.tests_failed_list:
+            limitations.append(
+                f"{len(self.tests_failed_list)} assessment module(s) failed during execution: "
+                f"{', '.join(item['module_id'] for item in self.tests_failed_list[:10])}."
+            )
         if self._aborted_reason:
             limitations.append(f"Scan terminated early: {self._aborted_reason}")
         return cov, limitations
@@ -4763,8 +4810,8 @@ class VulnScanner:
     def run_cross_origin_boundary_check(self) -> None:
         """Execute Section 5 cross-origin, cross-domain, and connected-asset boundary assessment."""
         try:
-            if self._app_intelligence and self._app_intelligence.third_party_inventory:
-                for orig_entry in self._app_intelligence.third_party_inventory.get("origins", []):
+            if self._app_intelligence and getattr(self._app_intelligence, "third_party_origins", None):
+                for orig_entry in self._app_intelligence.third_party_origins:
                     orig_url = orig_entry.get("origin")
                     if orig_url:
                         self.asset_boundary_manager.register_discovered_url(
@@ -4838,6 +4885,9 @@ class VulnScanner:
             for fnd in dns_findings:
                 self._append_structured_finding(fnd)
             self.check_statuses["dns_security_assessment"] = "completed"
+        except FATAL_SCAN_ERRORS:
+            self.check_statuses["dns_security_assessment"] = "aborted"
+            raise
         except Exception as err:
             self.check_statuses["dns_security_assessment"] = "error"
             self.add_error(f"DNS Security Check Error: {err}")
@@ -4987,6 +5037,45 @@ class VulnScanner:
         self.selected_modules_list = [mod.module_id for mod in selected_modules]
         self.tests_executed_list = []
         self.tests_skipped_list = []
+        self.tests_failed_list = []
+
+        _EXECUTION_PHASE_PRIORITY = {
+            "discovery_metadata_files": 10,
+            "bounded_web_crawler": 20,
+            "tls_certificate_security": 25,
+            "headers_and_cookies": 30,
+            "cors_trust_policy": 35,
+            "mixed_content_and_sri": 40,
+            "credential_exposure_verification": 45,
+            "form_security_testing": 50,
+            "javascript_sourcemap_analysis": 55,
+            "browser_dom_storage_security": 60,
+            "api_spec_discovery": 65,
+            "graphql_security_assessment": 70,
+            "api_security_testing": 75,
+            "app_intelligence": 80,
+            "app_fingerprinting": 80,
+            "dependency_security_audit": 85,
+            "cross_origin_boundary_assessment": 90,
+            "dns_security_assessment": 95,
+            "advanced_tls_assessment": 100,
+            "auth_session_management": 105,
+            "mfa_workflow_assessment": 110,
+            "rbac_access_control": 115,
+            "business_logic_assessment": 120,
+            "network_port_service_scan": 125,
+            "sql_injection_assessment": 130,
+            "infrastructure_path_exposure": 135,
+            "attack_path_correlation": 190,
+            "historical_remediation_verification": 200,
+        }
+        ordered_modules = [
+            mod
+            for _, mod in sorted(
+                enumerate(selected_modules),
+                key=lambda item: (_EXECUTION_PHASE_PRIORITY.get(item[1].module_id, 150), item[0]),
+            )
+        ]
 
         # Build progress stages dynamically from the selected modules
         self._progress_stages = [
@@ -4997,7 +5086,7 @@ class VulnScanner:
                 "status": "pending",
             }
         ]
-        for mod in selected_modules:
+        for mod in ordered_modules:
             avail = mod.get_availability()
             is_enabled, skip_reason = self._is_module_enabled_for_scanner(mod, avail)
             self._progress_stages.append(
@@ -5061,7 +5150,7 @@ class VulnScanner:
         unexpected_error: Optional[Exception] = None
         active_stage_key: Optional[str] = None
         try:
-            for mod in selected_modules:
+            for mod in ordered_modules:
                 if self.cancellation_token.is_cancelled:
                     raise KeyboardInterrupt("Emergency stop triggered via cancellation token.")
                 active_stage_key = mod.module_id
@@ -5087,6 +5176,14 @@ class VulnScanner:
                 recorded_status = str(self.check_statuses.get(mod.scanner_stage_key, "")).lower()
                 if recorded_status in ("error", "aborted"):
                     self._set_stage_status(mod.module_id, "failed")
+                    self.tests_failed_list.append(
+                        {
+                            "module_id": mod.module_id,
+                            "module": mod.display_name,
+                            "stage_key": mod.scanner_stage_key,
+                            "status": recorded_status,
+                        }
+                    )
                 elif recorded_status.startswith("skipped") or recorded_status in ("disabled", "unavailable"):
                     self._set_stage_status(mod.module_id, "skipped")
                     self.tests_skipped_list.append(
@@ -5122,6 +5219,14 @@ class VulnScanner:
             unexpected_error = err
             if active_stage_key:
                 self._set_stage_status(active_stage_key, "failed")
+                self.tests_failed_list.append(
+                    {
+                        "module_id": active_stage_key,
+                        "module": active_stage_key,
+                        "stage_key": active_stage_key,
+                        "status": "error",
+                    }
+                )
             self._aborted_reason = self.redact_sensitive_text(str(err))
             self.scan_status = "partial" if self.structured_findings else "failed"
             self.add_error(f"Scan stopped early due to unexpected error: {self._aborted_reason}")
@@ -5194,6 +5299,9 @@ class VulnScanner:
         self._api_result = None
         self._app_intelligence = None
         self._sitemap_seed_urls = []
+        self.tests_executed_list = []
+        self.tests_skipped_list = []
+        self.tests_failed_list = []
         self._init_progress_stages()
         self.scan_status = "scanning"
 
@@ -5288,6 +5396,14 @@ class VulnScanner:
             unexpected_error = err
             if active_stage_key:
                 self._set_stage_status(active_stage_key, "failed")
+                self.tests_failed_list.append(
+                    {
+                        "module_id": active_stage_key,
+                        "module": active_stage_key,
+                        "stage_key": active_stage_key,
+                        "status": "error",
+                    }
+                )
             self._aborted_reason = self.redact_sensitive_text(str(err))
             self.scan_status = "partial" if self.structured_findings else "failed"
             self.add_error(f"Scan stopped early due to unexpected error: {self._aborted_reason}")
@@ -5477,6 +5593,7 @@ class VulnScanner:
             discovered_unauthorized_assets=asset_summary.get("discovered_unauthorized_assets", []),
             tests_executed=self.tests_executed_list or None,
             tests_skipped=self.tests_skipped_list or None,
+            tests_failed=self.tests_failed_list or None,
             test_prerequisites_not_supplied=self.test_prerequisites_not_supplied,
             security_control_ledger=self.security_control_ledger or None,
             cross_origin_boundaries=self.cross_origin_boundary_summary,

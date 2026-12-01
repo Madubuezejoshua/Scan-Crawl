@@ -3516,3 +3516,41 @@ Author: Hydrogen (Chief Release Engineer & Final QA Authority)
     - **Engineering Implementation**: **100%** (all 27 modules, 9-option menu, Phase 2.1–2.5 capabilities, 5 report formats, and 182 automated tests implemented).
     - **Verified Release Readiness**: **96%** (all locally runnable Windows, Ubuntu, and 10/10 GitHub Actions CI checks pass with `0` failures and `0` errors; remaining `4%` consists of the external physical device, Kali host, live credential/TOTP, and optional binary validations above).
     - **Release Sign-Off**: **TECHNICALLY READY FOR RELEASE** (pending only external device/target prerequisites listed in Sections 6–9).
+
+================================================================================
+PART XI — ALL-PROFILE CRAWLING, INTEGRATION REPAIR & REPORTING CLOSURE (2026-12-01)
+================================================================================
+
+1. **Integration Defects Resolved**:
+   - **`AppIntelligenceReport.third_party_inventory` (`app_intelligence.py`, `scanner.py`)**:
+     Added `@property def third_party_inventory` on `AppIntelligenceReport` (reused by `to_dict()`) and updated `VulnScanner.run_cross_origin_boundary_check()` to read `self._app_intelligence.third_party_origins` without `AttributeError`.
+   - **`assess_dns_security()` Signature Mismatch (`asset_discovery.py`, `scanner.py`)**:
+     Updated `assess_dns_security()` to accept optional `target_url` and `resolved_addresses` keyword arguments matching `VulnScanner.run_dns_security_check()`, and re-raised `FATAL_SCAN_ERRORS` before `except Exception` in `run_dns_security_check()`.
+   - **`VulnScanner._append_structured_finding()` Missing Method (`scanner.py`)**:
+     Discovered during `ALL`-profile integration testing that 6 call sites in `scanner.py` (`run_cross_origin_boundary_check`, `run_dns_security_check`, `run_graphql_discovery_check`, `run_advanced_tls_check`, `run_controlled_form_security_checks`, `run_business_logic_security_checks`) called `self._append_structured_finding(fnd)`, which did not exist. Implemented `_append_structured_finding()` delegating through `self.record_finding()` (preserving redaction, deduplication, 500-finding severity cap, audit ledger, and progress events).
+
+2. **ALL-Profile & Module Status Tracking Fixes (`module_registry.py`, `scanner.py`)**:
+   - Added `_finalize_module_status()` in `module_registry.py` so execution handlers never overwrite `"error"`, `"aborted"`, `"disabled"`, `"unavailable"`, or `"skipped*"` statuses with `"completed"`.
+   - Removed silent `except Exception: pass` swallowing in `_exec_form_security`, `_exec_business_logic`, and `_exec_attack_path_correlation`; errors now record via `scanner.add_error()` and set `check_statuses[stage_key] = "error"`.
+   - Added dependency-aware phase ordering in `VulnScanner._execute_selected_modules()` (`discovery_metadata_files` -> `bounded_web_crawler` -> passive multi-page analyzers -> `javascript_sourcemap_analysis` -> `browser_dom_storage_security` -> `api_spec_discovery` -> `graphql_security_assessment` -> `app_intelligence` -> `dependency_security_audit` -> `cross_origin_boundary_assessment` -> remaining -> `attack_path_correlation` -> `historical_remediation_verification`), so `ALL` mode crawls multi-page targets before downstream analyzers run.
+   - Added `self.tests_failed_list` in `scanner.py` so failed modules are recorded as failed and never listed in `tests_executed`.
+
+3. **Multi-Page Crawling & Coverage Reporting Improvements (`crawler.py`, `scanner.py`, `reporting.py`)**:
+   - Extended `CrawlResult` with `pages_skipped`, `pages_rejected_by_scope`, `pages_failed`, and `skipped_reasons` (tracking duplicate URLs, duplicate content, non-HTML, depth/page/budget limits, scope rejections, and fetch failures).
+   - Added HTML content sniffing in `_is_html_response()` when `Content-Type` is absent, and `<link rel="next|prev">` pagination discovery in `run_bounded_crawl()`.
+   - Updated `reporting.py` (`default_coverage_summary`, `build_scan_summary`, `format_txt_footer`, `build_markdown_report`, `build_html_report`) and `scanner.py` (`_build_coverage_and_limitations`, `_write_reports`) to report `pages_discovered`, `pages_inspected`, `pages_skipped`, `pages_rejected_by_scope`, `pages_failed`, `crawl_limits_reached`, and `tests_executed` / `tests_skipped` / `tests_failed`.
+
+4. **Files Modified**:
+   - `app_intelligence.py`, `asset_discovery.py`, `crawler.py`, `module_registry.py`, `reporting.py`, `scanner.py`, `test_prompt3_assessment_interface.py`, `all.txt`.
+
+5. **Verification & Actual Test Results (Post-Final-Code-Edit)**:
+   - Added `test_11_all_profile_multipage_crawl_integration_and_failure_tracking` in `test_prompt3_assessment_interface.py` verifying `ALL`-mode multi-page crawling (`pages_discovered_count >= 5`, `pages_inspected_count >= 4`, `forms_discovered_count >= 1`, `pages_rejected_by_scope_count >= 2`, `js_files_analyzed_count >= 1`), zero `AttributeError`/`TypeError`, and accurate failed-module tracking.
+   - **Windows 11 (`.venv`, Python `3.13.16`)**:
+     * `.\.venv\Scripts\python.exe -m compileall -q -x "[\\/]\.venv[\\/]|scan-crawl-dec-1-2026-1-49-37-pm" .` -> exit `0` (`OK`).
+     * `.\.venv\Scripts\python.exe -m unittest discover -s . -p "test_*.py"` -> **`Ran 183 tests in 255.081s — OK (skipped=6)`** (`177` passed, `6` POSIX-only skipped on Windows, `0` failures, `0` errors).
+   - **Ubuntu `24.04.5 LTS` (WSL 2, `.venv`, Python `3.12.3`)**:
+     * `.venv/bin/python -m compileall -q -x '/\.venv/' .` -> exit `0` (`OK`).
+     * `.venv/bin/python -m unittest discover -s . -p 'test_*.py'` -> **`Ran 183 tests in 157.715s — OK (skipped=3)`** (`180` passed, `3` Windows-only skipped on Linux, `0` failures, `0` errors).
+
+6. **Remaining Limitations**:
+   - Physical Android Termux device, live Kali Linux host, live company-issued test accounts/TOTP seeds, and optional external binaries (`playwright` Chromium, `sqlmap`, `toilet`/`figlet`/`lolcat`, Windows `nmap`) remain externally pending.

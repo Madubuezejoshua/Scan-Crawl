@@ -88,6 +88,8 @@ def _default_dns_txt_lookup(qname: str, record_type: str = "TXT", timeout: float
 def assess_dns_security(
     hostname: str,
     *,
+    target_url: Optional[str] = None,
+    resolved_addresses: Optional[Sequence[str]] = None,
     resolver: Optional[Callable[[str, str], Tuple[List[str], bool]]] = None,
     perform_network_lookup: bool = True,
 ) -> Tuple[Dict[str, Any], List[Finding]]:
@@ -98,6 +100,8 @@ def assess_dns_security(
         return (
             {
                 "hostname": clean_host,
+                "target_url": target_url,
+                "resolved_addresses": list(resolved_addresses or ()),
                 "status": "skipped",
                 "reason": "IP literal or local hostname does not carry public SPF/DMARC/CAA/DNSSEC records.",
                 "spf": {"present": False, "record": None, "policy": "not_applicable"},
